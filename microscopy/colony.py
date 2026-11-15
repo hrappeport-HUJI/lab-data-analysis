@@ -27,6 +27,10 @@ DEFAULTS = {
     "dent_solidity": 0.8,  # an object less convex than this counts as two cells ...
     "dent_min_growth": 1.7,  # ... once it is this much larger than the founder
     "static_split_growth": 1.4,  # touching colonies both below this growth are split, not fused
+    "follow_nongrower_contact": True,
+    "nongrower_max_growth": 1.35,
+    "nongrower_overlap": 0.65,
+    "nongrower_dark_fraction": 0.65,
     "rescue_division_at_contact": True,
     "contact_division_growth": 1.7,  # stronger growth evidence for a single pre-contact candidate
     "contact_max_area_step": 1.3,  # reject an arriving neighbour counted as a daughter
@@ -88,7 +92,7 @@ class ColonyEvents:
         self.founders = {}
         self.frames = []
 
-    def start(self, frame, labels, nodes, founders):
+    def start(self, frame, labels, nodes, founders, image=None):
         bylabel = {n["label"]: n for n in nodes}
         byobs = {f["observation_id"]: f for f in founders}
         self.K = np.asarray(labels, np.int64).copy()  # pixel -> colony id; founders keep their label
@@ -96,6 +100,7 @@ class ColonyEvents:
         self.next_id = int(labels.max()) + 1
         self.frames = [frame]
         self.skipped_after_last_use = False
+        contrast = None if image is None else ndimage.gaussian_filter(np.asarray(image, float), 8) - image
         boxes = ndimage.find_objects(np.asarray(labels))
         for label, node in bylabel.items():
             founder = byobs.get(node["id"])
@@ -118,6 +123,8 @@ class ColonyEvents:
                 "last_area": node["area_px"],  # last observed area (dropouts and skipped frames keep it)
                 "gap": False,  # an unusable frame fell inside the observed window
                 "contact": None,
+                "followed": [],
+                "dark0": None if contrast is None else float(np.median(contrast[box][labels[box] == label])),
             }
 
     def skip(self, frame):
@@ -126,13 +133,15 @@ class ColonyEvents:
         self.frames.append(frame)
         for f in self.founders.values():
             if f["stop"] is None:
+                if f["followed"]:
+                    f["stop"] = (frame, "contact_evidence_failed")
                 f["gap"] = True
                 f["counts"].append(0)
                 f["areas"].append(0)
                 f["shapes"].append([])
                 f["observations"].append([])
 
-    def update(self, frame, labels, nodes):
+    def update(self, frame, labels, nodes, image=None):
         p = self.p
         labels = np.asarray(labels)
         self.frames.append(frame)
@@ -148,6 +157,42 @@ class ColonyEvents:
             for o, c in np.unique(np.stack([L[both], K[both]]), axis=1).T:
                 owners.setdefault(int(o), set()).add(int(c))
         piece_of = {}
+        # A static founder may share a blob with an arbitrarily large neighbour.
+        # Validate a free dark component, rather than measuring a fixed carved area.
+        candidates = {c for ow in owners.values() if len(ow) > 1
+                      and not all(self._static(k) for k in ow) for c in ow}
+        candidates |= {c for c, f in self.founders.items() if f["followed"] and f["stop"] is None}
+        for c in sorted(candidates):
+            f = self.founders.get(c)
+            if f is None or f["stop"] is not None:
+                continue
+            active = bool(f["followed"])
+            if not active and (not p["follow_nongrower_contact"] or not f["eligible"]
+                    or f["gap"] or f["solidity0"] < p["doublet_solidity"]
+                    or max(f["areas"]) >= p["nongrower_max_growth"] * f["area0"]
+                    or max(f["counts"]) > 1):
+                continue
+            prior = K == c
+            result = self._nongrower_piece(image, labels, prior, f)
+            if result is None:
+                if active:
+                    f["stop"] = (frame, "contact_evidence_failed")
+                continue
+            piece, evidence = result
+            if np.any(L[piece] > labels.max()):
+                # Never let a second claimant overwrite an accepted component.
+                if active:
+                    f["stop"] = (frame, "contact_evidence_failed")
+                continue
+            n += 1
+            L[piece] = n
+            owners[n] = {c}
+            piece_of[n] = int(np.bincount(labels[piece]).argmax())
+            for o in list(owners):
+                if o != n:
+                    owners[o].discard(c)
+            f["followed"].append({"frame": int(frame), **evidence})
+
         original_boxes = ndimage.find_objects(labels)
         for o, ow in list(owners.items()):
             if len(ow) < 2 or not all(self._static(c) for c in ow):
@@ -222,6 +267,37 @@ class ColonyEvents:
             keep = np.isin(K, carry) & (newK == 0)
             newK[keep] = K[keep]
         self.K = newK
+
+    def _nongrower_piece(self, image, labels, prior, f):
+        if image is None or f["dark0"] is None or f["dark0"] <= 0 or not prior.any():
+            return None
+        yy, xx = np.nonzero(prior)
+        # Include space to detect elongation beyond the previous footprint.
+        pad = max(8, int(np.sqrt(f["area0"])))
+        box = (slice(max(0, yy.min()-pad), min(labels.shape[0], yy.max()+pad+1)),
+               slice(max(0, xx.min()-pad), min(labels.shape[1], xx.max()+pad+1)))
+        raw = np.asarray(image[box], float)
+        contrast = ndimage.gaussian_filter(raw, 8) - raw
+        old = prior[box]
+        dark = (contrast >= self.p["nongrower_dark_fraction"] * f["dark0"]) & (labels[box] > 0)
+        components, _ = ndimage.label(dark)
+        hits = np.bincount(components[old].ravel())
+        hits[0] = 0
+        if not hits.any():
+            return None
+        part = components == hits.argmax()
+        overlap = float((part & old).sum() / old.sum())
+        growth = float(part.sum() / f["area0"])
+        # A component reaching the crop boundary has unmeasured size.
+        if (overlap < self.p["nongrower_overlap"] or not 0.65 <= growth < self.p["nongrower_max_growth"]
+                or part[0].any() or part[-1].any() or part[:, 0].any() or part[:, -1].any()):
+            return None
+        piece = np.zeros_like(prior)
+        piece[box] = part
+        y, x = np.nonzero(piece)
+        return piece, {"overlap": overlap, "area_ratio": growth,
+                       "dark_threshold": float(self.p["nongrower_dark_fraction"] * f["dark0"]),
+                       "pixels_yx": np.column_stack([y, x]).tolist()}
 
     def _static(self, c):
         f = self.founders.get(c)
@@ -300,6 +376,8 @@ class ColonyEvents:
                 flags.append("possible_doublet")
             if f["contact"] is not None:
                 flags.append("touched_neighbour")
+            if f["followed"]:
+                flags.append("followed_through_contact")
             if division is not None and (stop_frame is None or frames[division] < stop_frame):
                 decision, reason = "division", "division"
                 lower, upper = before(division), frames[division]
@@ -335,6 +413,7 @@ class ColonyEvents:
                 "tracking_end_reason": reason,
                 "flags": flags,
                 "contains_gap": bool(f["gap"]),
+                "contact_following": f["followed"],
                 "observation_ids": shown,
             }
         return events

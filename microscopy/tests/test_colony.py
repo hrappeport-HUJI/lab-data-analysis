@@ -417,3 +417,75 @@ def test_contact_area_drop_is_not_reliable_split_evidence():
     seq = contact_scene()
     rod(seq[1], 1, 30, 20, 45)
     assert feed(seq)['f0-t0-o1']['decision'] == 'lost'
+
+
+def nongrower_contact_sequence(fail=None, disabled=False, shift=False, excluded=False, doublet=False):
+    events = ColonyEvents({"follow_nongrower_contact": not disabled})
+    for t in range(6):
+        labels = np.zeros(SHAPE, np.int32)
+        rod(labels, 1, 30, 20, 29)
+        rod(labels, 2, 30, 45 if t == 0 else 34, 54)
+        image = np.full(SHAPE, 1000.0)
+        image[labels > 0] = 400
+        if t >= 2:
+            rod(labels, 2, 30, 20, 54)  # segmentation fuses; bright septum remains in raw
+        if fail == 'growth' and t >= 4:
+            image[26:35, 12:20] = 400
+            labels[26:35, 12:20] = 2
+        if fail == 'bright' and t >= 4:
+            image[26:35, 20:30] = 1000
+        if fail == 'overlap' and t >= 4:
+            labels[26:35, 20:30] = 0
+        if shift:
+            # Three additional static anchors permit mutual-nearest drift estimation.
+            for k, (y, x) in enumerate([(70, 20), (90, 70), (70, 120)], 3):
+                rod(labels, k, y, x, x+9)
+                image[y-4:y+5, x:x+10] = 400
+            labels = np.roll(labels, (t, t), axis=(0, 1))
+            image = np.roll(image, (t, t), axis=(0, 1))
+        nodes = nodes_for(labels, t)
+        if t == 0:
+            events.start(t, labels, nodes, [{"id": n["id"], "observation_id": n["id"], "excluded_reason": "manual" if excluded else ""} for n in nodes], image=image)
+            if doublet:
+                events.founders[1]["solidity0"] = 0.8
+        elif fail == "skip" and t == 4:
+            events.skip(t)
+        else:
+            events.update(t, labels, nodes, image=image)
+    return events.finish(5)['f0-t0-o1']
+
+
+def test_nongrower_contact_requires_image_and_tracks_stable_dark_component():
+    e = nongrower_contact_sequence()
+    assert e['decision'] == 'no_division'
+    assert 'followed_through_contact' in e['flags']
+    assert [r['frame'] for r in e['contact_following']] == [2, 3, 4, 5]
+    assert all(r['pixels_yx'] and r['area_ratio'] < 1.35 for r in e['contact_following'])
+    assert nongrower_contact_sequence(disabled=True)['tracking_end_reason'] == 'fused'
+
+
+@pytest.mark.parametrize('failure', ['growth', 'bright', 'overlap', 'skip'])
+def test_embedded_growth_or_failed_identity_censors_without_division(failure):
+    e = nongrower_contact_sequence(fail=failure)
+    assert e['decision'] == 'lost'
+    assert e['tracking_end_reason'] == 'contact_evidence_failed'
+    assert (e['lower_frame'], e['upper_frame'], e['last_identity_frame']) == (3, 4, 3)
+    assert [r['frame'] for r in e['contact_following']] == [2, 3]
+
+
+def test_nongrower_contact_uses_drift_corrected_footprint():
+    e = nongrower_contact_sequence(shift=True)
+    assert e['decision'] == 'no_division'
+    assert len(e['contact_following']) == 4
+
+
+def test_excluded_founder_cannot_enter_asymmetric_following():
+    e = nongrower_contact_sequence(excluded=True)
+    assert e['tracking_end_reason'] == 'fused'
+    assert e['contact_following'] == []
+
+
+def test_baseline_doublet_cannot_enter_asymmetric_following():
+    e = nongrower_contact_sequence(doublet=True)
+    assert e['tracking_end_reason'] == 'fused'
+    assert e['contact_following'] == []

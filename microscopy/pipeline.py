@@ -253,6 +253,7 @@ def _follow_field(job):
     threshold_used = plan["threshold_used"]
     colony = ColonyEvents(tp.get("colony")) if tp.get("events") == "colony" else None
     colony_started = False
+    colony_project = Project(directory.parent.parent) if colony is not None else None
 
     for record in records:
         frame = record["frame"]
@@ -302,10 +303,11 @@ def _follow_field(job):
                     }
                 )
         if colony is not None:
+            image = read_frame(colony_project, field, frame, cfg["structure_channel"])
             if colony_started:
-                colony.update(frame, labels, current)
+                colony.update(frame, labels, current, image=image)
             elif baseline == frame:
-                colony.start(frame, labels, current, founders)
+                colony.start(frame, labels, current, founders, image=image)
                 colony_started = True
         step = int(cfg.get("expected_frame_step", 1))
         if previous and last_frame is not None and frame == last_frame + step:
