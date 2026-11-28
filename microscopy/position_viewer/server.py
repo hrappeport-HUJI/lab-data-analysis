@@ -17,10 +17,12 @@ from ._format import (
     LEVELS, NATIVE, PIXEL_DTYPE, box_resize, channel_name, component,
     natural_key, overview_pixels, overview_shape,
 )
+from .explorer import build_explorer_bundle
 
 WEB = Path(__file__).parent / "web"
 LOOPBACK = {"127.0.0.1", "localhost"}
 COOKIE = "rawview_v2"
+PLOTLY_CDN = "https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"
 STATIC = {
     "/": ("position.html", "text/html"),
     "/position": ("position.html", "text/html"),
@@ -28,7 +30,22 @@ STATIC = {
     "/position.css": ("position.css", "text/css"),
 }
 DATA_PREFIX = "/position-data/"
-DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom"}
+DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer"}
+
+
+@lru_cache(maxsize=1)
+def _find_plotly_js():
+    try:
+        import plotly
+        bundled = Path(plotly.__file__).resolve().parent / "package_data" / "plotly.min.js"
+        if bundled.is_file():
+            return bundled
+    except Exception:
+        pass
+    cached = Path.home() / ".cache" / "data-viewer" / "plotly-2.27.0.min.js"
+    if cached.is_file():
+        return cached
+    return None
 
 _BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
 _POP_COUNTS = {
@@ -55,7 +72,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, cache_dirs, *, positions_file=None, host="127.0.0.1",
+    def __init__(self, cache_dirs, *, positions_file=None, metrics_csv=None, host="127.0.0.1",
                  port=0, allow_clients=(), no_auth=False):
         network = host not in LOOPBACK
         if network and no_auth:
@@ -66,11 +83,13 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         self.cache_roots = tuple(Path(root).resolve() for root in cache_dirs)
         if not any(root.is_dir() for root in self.cache_roots):
             raise ValueError("Provide at least one existing cache directory")
+        self.metrics_csv = self._resolve_metrics_csv(metrics_csv)
         # Bind bounded caches to this server's lifetime, including its open memory maps.
         self.pixel_path = lru_cache(maxsize=2048)(self._pixel_path)
         self.stack = lru_cache(maxsize=128)(lambda path: np.load(path, mmap_mode="r"))
         self.position_data = lru_cache(maxsize=16)(self._position_data)
         self.overlay = lru_cache(maxsize=1024)(self._overlay)
+        self.explorer_bundle = lru_cache(maxsize=1)(self._explorer_bundle)
         self.positions = self._load_positions(positions_file)
         self.position_ids = {p["pos"] for p in self.positions}
         self.key = None if no_auth else access_key()
@@ -94,8 +113,33 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def server_close(self):
         super().server_close()
-        for cached in (self.pixel_path, self.stack, self.position_data, self.overlay):
+        for cached in (self.pixel_path, self.stack, self.position_data, self.overlay, self.explorer_bundle):
             cached.cache_clear()
+
+    def _resolve_metrics_csv(self, metrics_csv):
+        if metrics_csv is not None:
+            path = Path(metrics_csv).resolve()
+            if not path.is_file():
+                raise ValueError(f"Metrics CSV not found: {path}")
+            return path
+        for root in self.cache_roots:
+            candidate = root / "explorer_metrics.csv"
+            if candidate.is_file():
+                return candidate.resolve()
+        return None
+
+    def _explorer_bundle(self):
+        tracking_by_pos = {}
+        for entry in self.positions:
+            pos = entry["pos"]
+            path = self.pixel_path(pos, "tracking.json")
+            if path is not None:
+                tracking_by_pos[pos] = json.loads(path.read_bytes())
+        return build_explorer_bundle(
+            self.positions,
+            tracking_by_pos,
+            metrics_csv=self.metrics_csv,
+        )
 
     def _pixel_path(self, pos, filename):
         for root in self.cache_roots:
@@ -277,6 +321,23 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in STATIC:
             name, mime = STATIC[url.path]
             return self.reply(200, mime + "; charset=utf-8", (WEB / name).read_bytes())
+        if url.path == "/data-explorer":
+            plotly_src = "/plotly.min.js" if _find_plotly_js() is not None else PLOTLY_CDN
+            html = (WEB / "explorer.html").read_text(encoding="utf-8").replace(
+                "<!--PLOTLY-->",
+                f'<script src="{plotly_src}"></script>',
+            )
+            return self.reply(200, "text/html; charset=utf-8", html.encode("utf-8"))
+        if url.path == "/plotly.min.js":
+            plotly_path = _find_plotly_js()
+            if plotly_path is None:
+                return self.reply(404)
+            return self.reply(
+                200,
+                "application/javascript; charset=utf-8",
+                plotly_path.read_bytes(),
+                cache_control="private, max-age=86400",
+            )
         if url.path.startswith(DATA_PREFIX):
             route = url.path[len(DATA_PREFIX):]
             if route in DATA_ROUTES:
@@ -287,6 +348,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if route == "list":
             return self.json_reply(s.positions)
+        if route == "explorer":
+            return self.json_reply(s.explorer_bundle())
         pos = query["pos"]
         if pos not in s.position_ids:
             raise ValueError("Unknown position")

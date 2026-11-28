@@ -1,0 +1,590 @@
+"""Build a Data Explorer bundle from loaded Position Viewer caches."""
+
+import csv
+import math
+from pathlib import Path
+
+from ._format import natural_key
+
+OUTCOME_MAP = {
+    "divided": "division",
+    "division": "division",
+    "unresolved": "loss",
+    "lost": "loss",
+    "ghost_lysis": "loss",
+    "excluded": "exclusion",
+    "not_grown": "no division",
+    "no_division": "no division",
+    "pi_positive_death": "probably dead (PI)",
+    "not_assessed": "not assessed",
+}
+
+OUTCOME_ORDER = [
+    "division",
+    "probably dead (PI)",
+    "no division",
+    "loss",
+    "exclusion",
+    "not assessed",
+]
+
+OUTCOME_COLORS = {
+    "division": "#69e9ae",
+    "probably dead (PI)": "#ff4d8d",
+    "no division": "#7db8ff",
+    "loss": "#ffa257",
+    "exclusion": "#b0a2f3",
+    "not assessed": "#bccbd1",
+}
+
+STRAIN_PALETTE = [
+    "#53b3ff",
+    "#ff9f43",
+    "#69e9ae",
+    "#ff6b8b",
+    "#c084fc",
+    "#2dd4bf",
+    "#facc15",
+    "#f472b6",
+    "#a3e635",
+    "#818cf8",
+]
+
+FOUNDER_TYPE_ORDER = ["singlet", "doublet", "excluded"]
+FOUNDER_TYPE_COLORS = {
+    "singlet": "#69e9ae",
+    "doublet": "#facc15",
+    "excluded": "#b0a2f3",
+}
+
+# Known optional per-founder metrics CSV columns (e.g. klyepec_v2_calls.csv).
+CSV_METRIC_SPECS = {
+    "area0": {"label": "Initial area (px²)", "short": "initial area", "scale": "linear"},
+    "max_area": {"label": "Max area (px²)", "short": "max area", "scale": "linear"},
+    "last_area": {"label": "Final area (px²)", "short": "final area", "scale": "linear"},
+    "growth_ratio": {"label": "Area growth (max / initial)", "short": "growth ratio", "scale": "log", "zone": 1},
+    "elongation_ratio": {"label": "Elongation ratio", "short": "elongation", "scale": "linear"},
+    "pi_surge_max": {"label": "PI surge max (ADU)", "short": "PI surge max", "scale": "log", "zone": 100},
+    "r_0": {"label": "Initial phase ratio (r₀)", "short": "r₀", "scale": "linear"},
+    "r_last": {"label": "Final phase ratio (r_last)", "short": "r_last", "scale": "linear"},
+    "r_post": {"label": "Post-event phase ratio (r_post)", "short": "r_post", "scale": "linear"},
+    "delta_r": {"label": "Phase ratio change (Δr)", "short": "Δr", "scale": "linear"},
+    "f0_length_px": {"label": "Initial length (px)", "short": "initial length", "scale": "linear"},
+    "f0_solidity0": {"label": "Initial solidity", "short": "solidity", "scale": "linear"},
+    "f0_notch_ratio": {"label": "Initial notch ratio", "short": "notch ratio", "scale": "linear"},
+    "f0_refractility0": {"label": "Initial refractility", "short": "refractility", "scale": "linear"},
+    "f0_baseline_yfp_net": {"label": "Initial YFP (net ADU)", "short": "initial YFP", "scale": "log", "zone": 100},
+    "f0_doublet_score": {"label": "Doublet score", "short": "doublet score", "scale": "linear"},
+}
+
+CSV_SKIP_COLUMNS = {
+    "founder_id", "id", "pos", "position", "field", "condition", "strain", "label",
+    "decision", "outcome", "event_frame", "lower_frame", "upper_frame",
+    "last_identity_frame", "last_single_frame", "last_valid_frame", "division_frame",
+    "tracking_end_reason", "label0", "f0_label_id", "f0_area0", "f0_is_doublet",
+    "f0_is_debris", "f0_touching_neighbour", "f0_touching_count",
+    "f0_length_z", "f0_area_z", "pi_0", "pi_max", "pi_last", "flags",
+    "contains_gap", "contains_defocus_pause", "used_transient_contact_split",
+    "pipe_decision", "pipe_upper_frame", "pipe_end_reason",
+    "dec_89", "ev_89", "end_reason_89",
+}
+
+
+def _finite_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v if math.isfinite(v) else None
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null", "inf", "-inf"}:
+        return None
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _int_or_none(value):
+    v = _finite_float(value)
+    if v is None:
+        return None
+    return int(round(v))
+
+
+def _time_at(times, frame):
+    if frame is None or times is None:
+        return None
+    idx = _int_or_none(frame)
+    if idx is None or idx < 0:
+        return None
+    if isinstance(times, dict):
+        raw = times.get(str(idx), times.get(idx))
+        return _finite_float(raw)
+    if isinstance(times, (list, tuple)) and idx < len(times):
+        return _finite_float(times[idx])
+    return None
+
+
+def record_outcome(rec):
+    decision = str(rec.get("decision") or "").strip()
+    pi_status = str(rec.get("pi_status") or "").strip()
+    if decision in {"not_grown", "no_division"} and pi_status == "probably_dead":
+        return "probably dead (PI)"
+    return OUTCOME_MAP.get(decision, decision or "unknown")
+
+
+def record_event_frame(rec, outcome=None):
+    kind = record_outcome(rec) if outcome is None else outcome
+    if kind == "division":
+        return _int_or_none(rec.get("division_frame"))
+    if kind == "probably dead (PI)":
+        for key in ("pi_surge_frame", "pi_high_frame", "event_frame", "last_valid_frame"):
+            val = _int_or_none(rec.get(key))
+            if val is not None:
+                return val
+        return None
+    if kind == "loss":
+        return _int_or_none(rec.get("last_valid_frame"))
+    if kind == "exclusion":
+        val = _int_or_none(rec.get("baseline_frame"))
+        return 0 if val is None else val
+    for key in ("event_frame", "last_valid_frame", "baseline_frame"):
+        val = _int_or_none(rec.get(key))
+        if val is not None:
+            return val
+    return 0
+
+
+def _founder_type(rec, outcome):
+    if outcome == "exclusion" or str(rec.get("decision") or "") == "excluded":
+        return "excluded"
+    if rec.get("is_doublet") or (_int_or_none(rec.get("initial_count")) or 1) > 1:
+        return "doublet"
+    return "singlet"
+
+
+def _load_metrics_csv(path):
+    """Load optional per-founder metrics CSV into lookup tables."""
+    if path is None:
+        return {}, {}, []
+    csv_path = Path(path)
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Metrics CSV not found: {csv_path}")
+    by_id = {}
+    by_pos_label = {}
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        for row in reader:
+            fid = (row.get("founder_id") or row.get("id") or "").strip()
+            if fid:
+                by_id[fid] = row
+            pos_val = (row.get("pos") or row.get("position") or row.get("field") or "").strip()
+            lbl_val = (row.get("label0") or row.get("f0_label_id") or "").strip()
+            if pos_val and lbl_val:
+                by_pos_label[(pos_val, lbl_val)] = row
+    return by_id, by_pos_label, fieldnames
+
+
+def _match_csv_row(pos, rec, by_id, by_pos_label):
+    if not by_id and not by_pos_label:
+        return None
+    rec_id = str(rec.get("id") or "").strip()
+    if rec_id and rec_id in by_id:
+        return by_id[rec_id]
+    fid = str(rec.get("founder_id") or "").strip()
+    if fid and fid in by_id:
+        return by_id[fid]
+    pos_keys = [str(pos)]
+    if str(pos).lower().startswith("pos"):
+        pos_keys.append(str(pos)[3:])
+    label_candidates = []
+    label0_ids = rec.get("label0_ids")
+    if isinstance(label0_ids, list) and label0_ids:
+        label_candidates.append(str(label0_ids[0]))
+    if fid:
+        label_candidates.append(fid)
+    for pk in pos_keys:
+        for lk in label_candidates:
+            hit = by_pos_label.get((pk, lk))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _round_num(value):
+    if value is None:
+        return None
+    return round(value, 6)
+
+
+def _order_values(values, preferred=()):
+    present = {v for v in values if v is not None}
+    ordered = [v for v in preferred if v in present]
+    rest = sorted(present - set(ordered), key=lambda s: (natural_key(str(s)), str(s)))
+    return ordered + rest
+
+
+def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title=None):
+    """Aggregate all loaded positions into a Data Viewer bundle."""
+    by_id, by_pos_label, csv_fields = _load_metrics_csv(metrics_csv)
+    extra_csv_cols = [
+        col for col in csv_fields
+        if col in CSV_METRIC_SPECS or (col not in CSV_SKIP_COLUMNS and not col.startswith("_"))
+    ]
+
+    rows = []
+    pos_order = []
+    strain_order = []
+    csv_matched = 0
+
+    for entry in positions:
+        pos = str(entry["pos"])
+        tracking = tracking_by_pos.get(pos)
+        if not tracking:
+            continue
+        records = tracking.get("records") or []
+        times = tracking.get("times") or []
+        t0 = _time_at(times, 0)
+        strain = str(
+            entry.get("strain")
+            or tracking.get("condition")
+            or tracking.get("strain")
+            or f"Pos {pos}"
+        ).strip()
+        pos_short = f"Pos {pos}"
+        if pos_short not in pos_order:
+            pos_order.append(pos_short)
+        if strain not in strain_order:
+            strain_order.append(strain)
+
+        for idx, rec in enumerate(records):
+            outcome = record_outcome(rec)
+            ev_frame = record_event_frame(rec, outcome)
+            founder_id = str(rec.get("founder_id") if rec.get("founder_id") is not None else idx)
+            row_id = f"{pos}:{idx}"
+            label_text = f"{strain} · {pos_short} · #{founder_id}"
+
+            div_frame = _int_or_none(rec.get("division_frame"))
+            last_single = _int_or_none(rec.get("last_single_frame"))
+            last_valid = _int_or_none(rec.get("last_valid_frame"))
+
+            lag_h = None
+            if outcome == "division" and div_frame is not None and t0 is not None:
+                t_div = _time_at(times, div_frame)
+                t_prev = _time_at(times, last_single) if last_single is not None else None
+                if t_div is not None and t_prev is not None:
+                    lag_h = ((t_div + t_prev) * 0.5 - t0) / 3600.0
+                elif t_div is not None:
+                    lag_h = (t_div - t0) / 3600.0
+
+            event_h = None
+            if ev_frame is not None and t0 is not None:
+                t_ev = _time_at(times, ev_frame)
+                if t_ev is not None:
+                    event_h = (t_ev - t0) / 3600.0
+
+            followed_h = None
+            if last_valid is not None and t0 is not None:
+                t_lv = _time_at(times, last_valid)
+                if t_lv is not None:
+                    followed_h = (t_lv - t0) / 3600.0
+
+            pi_0 = _finite_float(rec.get("pi_0"))
+            pi_max = _finite_float(rec.get("pi_max"))
+            pi_last = _finite_float(rec.get("pi_last"))
+            pi_ratio = (pi_max / pi_0) if (pi_0 is not None and pi_0 > 0 and pi_max is not None) else None
+            pi_delta = (pi_last - pi_0) if (pi_0 is not None and pi_last is not None) else None
+
+            row = {
+                "id": row_id,
+                "_label": label_text,
+                "_pos": pos,
+                "_record_index": idx,
+                "_founder_id": founder_id,
+                "_event_frame": ev_frame if ev_frame is not None else 0,
+                "strain": strain,
+                "position": pos_short,
+                "outcome": outcome,
+                "founder_type": _founder_type(rec, outcome),
+                "pi_status": str(rec.get("pi_status") or "").strip() or "none",
+                "tracking_end_reason": str(rec.get("tracking_end_reason") or "").strip() or "none",
+                "reviewed": "yes" if rec.get("reviewed") else "no",
+                "lag_h": _round_num(lag_h),
+                "event_h": _round_num(event_h),
+                "followed_h": _round_num(followed_h),
+                "pi_0": _round_num(pi_0),
+                "pi_max": _round_num(pi_max),
+                "pi_last": _round_num(pi_last),
+                "pi_ratio": _round_num(pi_ratio),
+                "pi_delta": _round_num(pi_delta),
+                "division_frame": float(div_frame) if div_frame is not None else None,
+                "event_frame": float(ev_frame) if ev_frame is not None else None,
+                "last_valid_frame": float(last_valid) if last_valid is not None else None,
+                "x_px": _round_num(_finite_float(rec.get("x"))),
+                "y_px": _round_num(_finite_float(rec.get("y"))),
+            }
+
+            csv_row = _match_csv_row(pos, rec, by_id, by_pos_label)
+            if csv_row is not None:
+                csv_matched += 1
+                for col in extra_csv_cols:
+                    val = _finite_float(csv_row.get(col))
+                    if val is not None:
+                        row[col] = _round_num(val)
+            rows.append(row)
+
+    n = len(rows)
+    if n == 0:
+        return {
+            "n": 0,
+            "ids": [],
+            "data": {},
+            "spec": {
+                "title": title or "Founder Data Explorer",
+                "subtitle": "No founder records in the loaded positions",
+                "columns": {},
+                "filters": [],
+                "views": [],
+                "features": {},
+            },
+        }
+
+    # Build category column definitions
+    columns = {}
+    strain_vals = _order_values([r["strain"] for r in rows], strain_order)
+    columns["strain"] = {
+        "kind": "category",
+        "label": "Strain / condition",
+        "short": "strain",
+        "order": strain_vals,
+        "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(strain_vals)},
+    }
+
+    outcome_vals = _order_values([r["outcome"] for r in rows], OUTCOME_ORDER)
+    columns["outcome"] = {
+        "kind": "category",
+        "label": "Outcome",
+        "short": "outcome",
+        "order": outcome_vals,
+        "colors": {v: OUTCOME_COLORS.get(v, "#94a3b8") for v in outcome_vals},
+    }
+
+    pos_vals = _order_values([r["position"] for r in rows], pos_order)
+    columns["position"] = {
+        "kind": "category",
+        "label": "Position",
+        "short": "position",
+        "order": pos_vals,
+        "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(pos_vals)},
+    }
+
+    ftype_vals = _order_values([r["founder_type"] for r in rows], FOUNDER_TYPE_ORDER)
+    columns["founder_type"] = {
+        "kind": "category",
+        "label": "Founder type",
+        "short": "type",
+        "order": ftype_vals,
+        "colors": {v: FOUNDER_TYPE_COLORS.get(v, "#94a3b8") for v in ftype_vals},
+    }
+
+    pi_status_vals = _order_values([r["pi_status"] for r in rows])
+    if any(v != "none" for v in pi_status_vals):
+        columns["pi_status"] = {
+            "kind": "category",
+            "label": "PI status",
+            "short": "PI status",
+            "order": pi_status_vals,
+        }
+
+    end_reason_vals = _order_values([r["tracking_end_reason"] for r in rows])
+    if any(v != "none" for v in end_reason_vals):
+        columns["tracking_end_reason"] = {
+            "kind": "category",
+            "label": "Tracking end reason",
+            "short": "end reason",
+            "order": end_reason_vals,
+        }
+
+    rev_vals = _order_values([r["reviewed"] for r in rows], ["yes", "no"])
+    if len(rev_vals) > 1:
+        columns["reviewed"] = {
+            "kind": "category",
+            "label": "Reviewed",
+            "short": "reviewed",
+            "order": rev_vals,
+            "colors": {"yes": "#69e9ae", "no": "#f0c68a"},
+        }
+
+    # Build numeric column definitions (only include columns with >= 1 non-null value)
+    base_num_defs = [
+        ("lag_h", {"label": "Division lag (h)", "short": "lag (h)", "scale": "linear", "missing": "did not divide"}),
+        ("pi_0", {"label": "Initial PI (ADU)", "short": "initial PI", "scale": "log", "zone": 100}),
+        ("pi_max", {"label": "Peak PI (ADU)", "short": "peak PI", "scale": "log", "zone": 100}),
+        ("pi_last", {"label": "Final PI (ADU)", "short": "final PI", "scale": "log", "zone": 100}),
+        ("pi_ratio", {"label": "Peak / initial PI", "short": "PI ratio", "scale": "log", "zone": 1}),
+        ("pi_delta", {"label": "PI change (final − initial, ADU)", "short": "ΔPI", "scale": "linear"}),
+        ("event_h", {"label": "Event time (h)", "short": "event (h)", "scale": "linear"}),
+        ("followed_h", {"label": "Followed time (h)", "short": "followed (h)", "scale": "linear"}),
+        ("division_frame", {"label": "Division frame", "short": "div frame", "scale": "linear", "missing": "did not divide"}),
+        ("event_frame", {"label": "Event frame", "short": "event frame", "scale": "linear"}),
+        ("last_valid_frame", {"label": "Last tracked frame", "short": "last frame", "scale": "linear"}),
+        ("x_px", {"label": "Field X (px)", "short": "X (px)", "scale": "linear", "never_outlier": True}),
+        ("y_px", {"label": "Field Y (px)", "short": "Y (px)", "scale": "linear", "never_outlier": True}),
+    ]
+
+    num_keys = []
+    for key, meta in base_num_defs:
+        if any(r.get(key) is not None for r in rows):
+            columns[key] = {"kind": "number", **meta}
+            num_keys.append(key)
+
+    for col in extra_csv_cols:
+        if col in columns:
+            continue
+        if any(r.get(col) is not None for r in rows):
+            spec = CSV_METRIC_SPECS.get(col) or {
+                "label": col.replace("_", " "),
+                "short": col.replace("_", " "),
+                "scale": "linear",
+            }
+            columns[col] = {"kind": "number", **spec}
+            num_keys.append(col)
+
+    # Filter checkboxes on the left rail
+    filters = []
+    if len(strain_vals) > 1:
+        filters.append("strain")
+    if len(outcome_vals) > 1:
+        filters.append("outcome")
+    if len(ftype_vals) > 1:
+        filters.append("founder_type")
+    if 1 < len(pos_vals) <= 16:
+        filters.append("position")
+    if not filters:
+        filters.append("outcome" if "outcome" in columns else "strain")
+
+    default_color = "strain" if len(strain_vals) > 1 else "outcome"
+    non_excluded_types = [t for t in ftype_vals if t != "excluded"] or ftype_vals
+    non_excluded_outcomes = [o for o in outcome_vals if o != "exclusion"] or outcome_vals
+
+    views = []
+    if "pi_0" in columns and "lag_h" in columns:
+        views.append({
+            "name": "Initial PI vs lag",
+            "x": "pi_0",
+            "x_scale": "log",
+            "y": "lag_h",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "filters": {
+                **({"founder_type": non_excluded_types} if "founder_type" in filters else {}),
+                **({"outcome": non_excluded_outcomes} if "outcome" in filters else {}),
+            },
+            "band": True,
+            "outliers": True,
+        })
+    if "pi_0" in columns and "pi_max" in columns:
+        views.append({
+            "name": "Initial vs peak PI",
+            "x": "pi_0",
+            "x_scale": "log",
+            "y": "pi_max",
+            "y_scale": "log",
+            "color_by": "outcome",
+            "filters": {
+                **({"founder_type": non_excluded_types} if "founder_type" in filters else {}),
+            },
+            "band": False,
+            "outliers": True,
+        })
+    if "growth_ratio" in columns and "lag_h" in columns:
+        views.append({
+            "name": "Growth vs lag",
+            "x": "growth_ratio",
+            "x_scale": "log",
+            "y": "lag_h",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "band": True,
+            "outliers": True,
+        })
+    if "area0" in columns and "lag_h" in columns:
+        views.append({
+            "name": "Initial area vs lag",
+            "x": "area0",
+            "x_scale": "linear",
+            "y": "lag_h",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "band": True,
+            "outliers": True,
+        })
+    if "followed_h" in columns and "lag_h" in columns and "pi_0" not in columns:
+        views.append({
+            "name": "Followed time vs lag",
+            "x": "followed_h",
+            "x_scale": "linear",
+            "y": "lag_h",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "band": True,
+            "outliers": True,
+        })
+    if "x_px" in columns and "y_px" in columns:
+        views.append({
+            "name": "Field map (X vs Y)",
+            "x": "x_px",
+            "x_scale": "linear",
+            "y": "y_px",
+            "y_scale": "linear",
+            "color_by": "outcome",
+            "filters": {
+                **({"founder_type": ftype_vals} if "founder_type" in filters else {}),
+                **({"outcome": outcome_vals} if "outcome" in filters else {}),
+            },
+            "band": False,
+            "outliers": False,
+            "trend": False,
+        })
+
+    hover_cols = [c for c in ("strain", "position", "outcome", "founder_type", "lag_h", "pi_0", "pi_max") if c in columns]
+    hollow_vals = [v for v in outcome_vals if v != "division"]
+
+    subtitle_parts = [f"{n} founders across {len(pos_vals)} position{'s' if len(pos_vals) != 1 else ''}"]
+    if len(strain_vals) > 1:
+        subtitle_parts.append(f"{len(strain_vals)} conditions")
+    if csv_matched:
+        subtitle_parts.append(f"+{csv_matched} enriched from {Path(metrics_csv).name}")
+
+    # Pack columnar arrays
+    data_keys = list(columns.keys()) + ["_label", "_pos", "_record_index", "_founder_id", "_event_frame"]
+    data = {k: [r.get(k) for r in rows] for k in data_keys}
+    ids = [r["id"] for r in rows]
+
+    cdf_col = "lag_h" if "lag_h" in columns else (num_keys[0] if num_keys else None)
+    features = {"position_bridge": {"enabled": True}}
+    if cdf_col is not None:
+        features["cdf"] = {
+            "column": cdf_col,
+            "scale": "log",
+            "x_scale": "linear",
+            "title": "Survival curves (1 − CDF)",
+        }
+
+    spec = {
+        "title": title or "Founder Data Explorer",
+        "subtitle": " · ".join(subtitle_parts),
+        "label": "{_label}",
+        "columns": columns,
+        "filters": filters,
+        "color_by": default_color,
+        "hover": hover_cols,
+        "hollow_when": {"column": "outcome", "values": hollow_vals} if hollow_vals else None,
+        "views": views,
+        "notes": "Click any point to jump the microscopy viewer above to that position and focus on that founder. Solid points = divided; hollow points = non-divided / PI-dead / lost / excluded.",
+        "features": features,
+    }
+    return {"n": n, "ids": ids, "data": data, "spec": spec}

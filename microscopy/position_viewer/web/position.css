@@ -10,12 +10,15 @@ body {
     BlinkMacSystemFont,
     "Segoe UI",
     sans-serif;
+  --line: #344049;
+  --accent: #89decb;
+}
+.viewer-shell {
   display: flex;
   flex-direction: column;
   height: 100vh;
   height: 100dvh;
-  --line: #344049;
-  --accent: #89decb;
+  min-height: 540px;
 }
 header,
 .toolbar,
@@ -364,3 +367,29 @@ footer {
 #fatekey[hidden] { display: none; }
 #fatekey .fate::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px;
   margin-right: 4px; vertical-align: -1px; border: 2px solid var(--tone); }
+#to-explorer {
+  border-color: rgba(137, 222, 203, 0.45);
+  color: var(--accent);
+  background: rgba(137, 222, 203, 0.08);
+}
+#to-explorer:hover {
+  border-color: var(--accent);
+  background: rgba(137, 222, 203, 0.16);
+}
+.event.selected {
+  background: rgba(137, 222, 203, 0.14);
+  color: var(--accent);
+}
+#data-explorer {
+  border-top: 2px solid var(--line);
+  background: #10151a;
+  width: 100%;
+}
+#explorer-frame {
+  display: block;
+  width: 100%;
+  min-height: 760px;
+  height: 1200px;
+  border: 0;
+  background: #10151a;
+}

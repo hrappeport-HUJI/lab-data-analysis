@@ -17,6 +17,8 @@ def main(argv=None):
     serve.add_argument("--cache-dir", type=Path, action="append", required=True,
                        help="Cache root, repeatable in search order")
     serve.add_argument("--positions-file", type=Path)
+    serve.add_argument("--metrics-csv", type=Path,
+                       help="Optional per-founder metrics CSV to enrich the Data Explorer")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8896)
     serve.add_argument("--allow-client", action="append", default=[], metavar="IP_OR_CIDR")
@@ -38,7 +40,8 @@ def main(argv=None):
         if not 0 <= args.port <= 65535:
             raise ValueError("--port must be between 0 and 65535")
         with FastThreadingHTTPServer(
-            args.cache_dir, positions_file=args.positions_file, host=args.host, port=args.port,
+            args.cache_dir, positions_file=args.positions_file, metrics_csv=args.metrics_csv,
+            host=args.host, port=args.port,
             allow_clients=args.allow_client, no_auth=args.no_auth,
         ) as server:
             for link in server.links:

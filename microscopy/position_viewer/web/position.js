@@ -389,6 +389,24 @@ function overlays(id, assigned, unassigned, box) {
             el,
           );
         }
+    if (chosen != null && meta.records[chosen]) {
+      const pt = anchor(chosen, assigned);
+      if (pt) {
+        svg(
+          "circle",
+          {
+            cx: pt[0],
+            cy: pt[1],
+            r: (whole ? 14 : 18) * unit,
+            fill: "none",
+            stroke: "#89decb",
+            "stroke-width": Math.max(1.8, lw) * unit,
+            "stroke-dasharray": 5 * unit + " " + 3 * unit,
+          },
+          el,
+        );
+      }
+    }
   }
   if (whole)
     svg(
@@ -600,6 +618,8 @@ async function jump(e) {
   if (meta !== m || id !== epoch) return;
   [cx, cy] = anchor(e.i, assigned);
   card();
+  highlightSelectedEvent();
+  notifyExplorerSelection();
   await render();
 }
 async function advance(target, check = false) {
@@ -717,6 +737,8 @@ function sidebar() {
       continue;
     const b = button("", () => jump(e).catch(failure), list);
     b.className = "event";
+    b.dataset.rec = String(i);
+    if (i === chosen) b.classList.add("selected");
     const dot = document.createElement("i");
     dot.className = "dot";
     dot.style.setProperty("--tone", color);
@@ -1184,6 +1206,8 @@ function controls() {
       chosen = null;
       editing = false;
       card();
+      highlightSelectedEvent();
+      notifyExplorerSelection();
     }
     resize();
   };
@@ -1321,6 +1345,8 @@ function interactions(id) {
           chosen = i;
           editing = false;
           card();
+          highlightSelectedEvent();
+          notifyExplorerSelection();
           repaintOverlaysOnly();
         }
       }
@@ -1358,7 +1384,26 @@ function resize() {
   sizeFields();
   redraw();
 }
-async function selectPosition() {
+function highlightSelectedEvent(scrollList = false) {
+  const list = $("list");
+  if (!list) return;
+  let active = null;
+  for (const btn of list.children) {
+    const match = chosen != null && btn.dataset.rec === String(chosen);
+    btn.classList.toggle("selected", match);
+    if (match) active = btn;
+  }
+  if (scrollList && active) {
+    active.scrollIntoView({ block: "nearest" });
+  }
+}
+function notifyExplorerSelection() {
+  const frame = $("explorer-frame");
+  if (!frame || !frame.contentWindow) return;
+  const rowId = chosen != null && pos != null ? `${pos}:${chosen}` : null;
+  frame.contentWindow.postMessage({ type: "viewer:selected", rowId }, window.location.origin);
+}
+async function selectPosition(opts = {}) {
   stop();
   epoch++;
   pos = $("pos").value;
@@ -1392,12 +1437,85 @@ async function selectPosition() {
   factor = 1;
   sizeFields();
   sidebar();
+  if (!opts.skipInitialRender) {
+    notifyExplorerSelection();
+    await render();
+  }
+}
+let focusSeq = 0;
+async function focusFounder(req) {
+  if (!req || req.pos == null) return;
+  const mySeq = ++focusSeq;
+  const targetPos = String(req.pos);
+  const posSelect = $("pos");
+  const hasOption = Array.from(posSelect.options).some((opt) => opt.value === targetPos);
+  if (!hasOption) return;
+  if (!$("review").checked) {
+    $("review").checked = true;
+    document.body.classList.remove("raw");
+    sizeFields();
+  }
+  if (pos !== targetPos || !meta) {
+    posSelect.value = targetPos;
+    await selectPosition({ skipInitialRender: true });
+    if (mySeq !== focusSeq || !meta || pos !== targetPos) return;
+  }
+  let idx = Number.isInteger(req.recordIndex) ? req.recordIndex : -1;
+  if (
+    idx < 0 ||
+    idx >= meta.records.length ||
+    (req.founderId && String(meta.records[idx].founder_id) !== String(req.founderId))
+  ) {
+    idx = meta.records.findIndex((r) => String(r.founder_id) === String(req.founderId));
+  }
+  if (idx < 0 || idx >= meta.records.length) return;
+  stop();
+  const r = record(idx);
+  const rawFrame = when(r) ?? (Number.isFinite(req.eventFrame) ? req.eventFrame : 0);
+  f = clamp(Math.round(rawFrame ?? 0), 0, maxFrame());
+  chosen = idx;
+  editing = false;
+  factor = Math.max(factor, 4);
+  const m = meta;
+  const id = ++epoch;
+  const assigned = await get("a", { f });
+  if (mySeq !== focusSeq || meta !== m || id !== epoch) return;
+  const pt = anchor(idx, assigned);
+  if (pt) [cx, cy] = pt;
+  card();
+  highlightSelectedEvent(true);
+  notifyExplorerSelection();
   await render();
+  if (req.scroll !== false) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+}
+function setupExplorerBridge() {
+  const jumpBtn = $("to-explorer");
+  if (jumpBtn) {
+    jumpBtn.onclick = () => {
+      $("data-explorer")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  }
+  window.addEventListener("message", (ev) => {
+    const frame = $("explorer-frame");
+    if (ev.origin !== window.location.origin || !frame || ev.source !== frame.contentWindow) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "explorer:height" && Number.isFinite(msg.height)) {
+      frame.style.height = Math.max(700, Math.ceil(msg.height) + 16) + "px";
+    } else if (msg.type === "explorer:scroll-top") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } else if (msg.type === "explorer:focus") {
+      focusFounder(msg).catch(failure);
+    }
+  });
 }
 async function init() {
   controls();
   interactions("overview");
   interactions("zoom");
+  setupExplorerBridge();
   resize();
   const observer = new ResizeObserver(resize);
   observer.observe($("zoom").parentElement);

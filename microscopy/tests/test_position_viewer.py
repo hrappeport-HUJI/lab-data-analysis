@@ -352,3 +352,121 @@ def test_project_builder_uses_run_graph_and_label_planes(tmp_path, mode):
         assert payload(server, "zoom?pos=7&f=1&x=0&y=0&n=2&ch=FarRed") == b"\x08\x00" * 4
         mask = payload(server, "overview?pos=7&f=2&ch=&mask=1")
         assert sum(mask) == 16
+
+
+def test_explorer_bundle_endpoints_and_csv_enrichment(tmp_path):
+    root = tmp_path / "cache"
+    tracking(
+        root,
+        "22",
+        strain="EPEC Tol",
+        times={"0": 60.0, "1": 1860.0, "2": 3660.0, "3": 5460.0},
+        records=[
+            {
+                "id": "f22-t0-o2",
+                "founder_id": "2",
+                "x": 120.5,
+                "y": 340.2,
+                "decision": "divided",
+                "last_single_frame": 1,
+                "division_frame": 2,
+                "last_valid_frame": 3,
+                "pi_0": 200.0,
+                "pi_max": 400.0,
+                "pi_last": 150.0,
+                "pi_status": "divided",
+                "tracking_end_reason": "division",
+                "reviewed": True,
+                "is_doublet": False,
+                "label0_ids": [2],
+            },
+            {
+                "id": "f22-t0-o5",
+                "founder_id": "5",
+                "x": 510.0,
+                "y": 90.0,
+                "decision": "not_grown",
+                "last_valid_frame": 3,
+                "pi_0": 800.0,
+                "pi_max": 2400.0,
+                "pi_last": 2200.0,
+                "pi_status": "probably_dead",
+                "pi_surge_frame": 2,
+                "tracking_end_reason": "pi_positive_death",
+                "reviewed": False,
+                "is_doublet": True,
+                "label0_ids": [5],
+            },
+        ],
+    )
+    tracking(
+        root,
+        "p3_10",
+        strain="Pilot_3",
+        times=[0.0, 3600.0, 7200.0],
+        records=[
+            {
+                "founder_id": "9",
+                "x": 20.0,
+                "y": 40.0,
+                "decision": "excluded",
+                "excluded_reason": "edge",
+                "reviewed": False,
+            }
+        ],
+    )
+    csv_path = tmp_path / "metrics.csv"
+    csv_path.write_text(
+        "founder_id,pos,label0,area0,growth_ratio,custom_metric\n"
+        "f22-t0-o2,22,2,420,2.5,11.5\n"
+        "other-id,22,5,310,1.1,4.2\n",
+        encoding="utf-8",
+    )
+    with listening(root, metrics_csv=csv_path, no_auth=True) as server:
+        status, headers, html = request(server.server_port, "/data-explorer")
+        assert status == 200 and headers["Content-Type"].startswith("text/html")
+        assert b"bootViewer" in html and b"explorer:focus" in html
+
+        if viewer._find_plotly_js() is not None:
+            assert b"/plotly.min.js" in html
+            p_status, p_headers, p_body = request(server.server_port, "/plotly.min.js", method="HEAD")
+            assert p_status == 200 and p_headers["Content-Type"].startswith("application/javascript")
+            assert int(p_headers["Content-Length"]) > 100_000 and not p_body
+        else:
+            assert viewer.PLOTLY_CDN.encode() in html
+
+        bundle = read(server, "explorer")
+        assert bundle["n"] == 3
+        assert bundle["ids"] == ["22:0", "22:1", "p3_10:0"]
+        data = bundle["data"]
+        assert data["_pos"] == ["22", "22", "p3_10"]
+        assert data["_record_index"] == [0, 1, 0]
+        assert data["_founder_id"] == ["2", "5", "9"]
+        assert data["_event_frame"] == [2, 2, 0]
+        assert data["outcome"] == ["division", "probably dead (PI)", "exclusion"]
+        assert data["founder_type"] == ["singlet", "doublet", "excluded"]
+        assert data["lag_h"] == [0.75, None, None]
+        assert data["pi_ratio"] == [2.0, 3.0, None]
+        assert data["area0"] == [420.0, 310.0, None]
+        assert data["growth_ratio"] == [2.5, 1.1, None]
+        assert data["custom_metric"] == [11.5, 4.2, None]
+        assert bundle["spec"]["views"][0]["name"] == "Initial PI vs lag"
+        assert bundle["spec"]["features"]["cdf"]["column"] == "lag_h"
+
+
+def test_explorer_empty_cache_and_auth_enforcement(tmp_path, monkeypatch):
+    tracking(tmp_path, "1", records=[])
+    monkeypatch.setattr(viewer, "access_key", lambda: "b" * 32)
+    with listening(tmp_path) as server:
+        port = server.server_port
+        assert request(port, "/data-explorer")[0] == 403
+        assert request(port, DATA + "explorer")[0] == 403
+        status, headers, _ = request(port, "/position?key=" + "b" * 32)
+        assert status == 303
+        cookie = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        assert request(port, "/data-explorer", cookie)[0] == 200
+        status, _, body = request(port, DATA + "explorer", cookie)
+        assert status == 200
+        bundle = json.loads(body)
+        assert bundle["n"] == 0 and bundle["ids"] == []
+
