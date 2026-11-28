@@ -327,13 +327,26 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
                 "y_px": _round_num(_finite_float(rec.get("y"))),
             }
 
+            for metric_key in CSV_METRIC_SPECS:
+                val = _finite_float(rec.get(metric_key))
+                if val is not None:
+                    row[metric_key] = _round_num(val)
+
             csv_row = _match_csv_row(pos, rec, by_id, by_pos_label)
             if csv_row is not None:
                 csv_matched += 1
                 for col in extra_csv_cols:
-                    val = _finite_float(csv_row.get(col))
+                    raw = csv_row.get(col)
+                    if raw is None:
+                        continue
+                    text = str(raw).strip()
+                    if not text or text.lower() in {"nan", "none", "null"}:
+                        continue
+                    val = _finite_float(text)
                     if val is not None:
                         row[col] = _round_num(val)
+                    else:
+                        row.setdefault("_csv_str", {})[col] = text
             rows.append(row)
 
     n = len(rows)
@@ -441,10 +454,31 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
             columns[key] = {"kind": "number", **meta}
             num_keys.append(key)
 
-    for col in extra_csv_cols:
+    extra_cat_filters = []
+    candidate_extra_cols = list(dict.fromkeys([*CSV_METRIC_SPECS.keys(), *extra_csv_cols]))
+    for col in candidate_extra_cols:
         if col in columns:
             continue
-        if any(r.get(col) is not None for r in rows):
+        str_vals = [r.get("_csv_str", {}).get(col) for r in rows]
+        non_empty_str = [v for v in str_vals if v is not None]
+        has_num = any(r.get(col) is not None for r in rows)
+        if non_empty_str and not has_num:
+            unique_str = set(non_empty_str)
+            if 2 <= len(unique_str) <= 40:
+                for r in rows:
+                    r[col] = r.get("_csv_str", {}).get(col) or "none"
+                cat_vals = _order_values([r[col] for r in rows])
+                columns[col] = {
+                    "kind": "category",
+                    "label": col.replace("_", " "),
+                    "short": col.replace("_", " "),
+                    "order": cat_vals,
+                    "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(cat_vals)},
+                }
+                if len(cat_vals) <= 12:
+                    extra_cat_filters.append(col)
+            continue
+        if has_num:
             spec = CSV_METRIC_SPECS.get(col) or {
                 "label": col.replace("_", " "),
                 "short": col.replace("_", " "),
@@ -463,6 +497,7 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
         filters.append("founder_type")
     if 1 < len(pos_vals) <= 16:
         filters.append("position")
+    filters.extend(extra_cat_filters)
     if not filters:
         filters.append("outcome" if "outcome" in columns else "strain")
 

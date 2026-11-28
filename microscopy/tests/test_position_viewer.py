@@ -322,6 +322,9 @@ def test_project_builder_uses_run_graph_and_label_planes(tmp_path, mode):
             "root": {"decision": "pi_positive_death", "lower_frame": 7, "upper_frame": 9,
                      "event_frame": 9, "pi_surge_frame": 9, "last_identity_frame": 9,
                      "tracking_end_reason": "pi_positive_death",
+                     "pi_0": 150.0, "pi_max": 1200.0, "pi_last": 1100.0,
+                     "growth_ratio": 1.4, "elongation_ratio": 1.2,
+                     "frame0_scores": {"area0": 320, "baseline_yfp_net": 45.5},
                      "observation_ids": ["root", "daughter-a", "daughter-b"]},
         })
     write_json(run_dir / "run.json", run)
@@ -352,6 +355,14 @@ def test_project_builder_uses_run_graph_and_label_planes(tmp_path, mode):
         assert payload(server, "zoom?pos=7&f=1&x=0&y=0&n=2&ch=FarRed") == b"\x08\x00" * 4
         mask = payload(server, "overview?pos=7&f=2&ch=&mask=1")
         assert sum(mask) == 16
+        if mode == "founder_v2":
+            bundle = read(server, "explorer")
+            assert bundle["n"] == 1
+            assert bundle["data"]["pi_0"] == [150.0]
+            assert bundle["data"]["pi_max"] == [1200.0]
+            assert bundle["data"]["growth_ratio"] == [1.4]
+            assert bundle["data"]["area0"] == [320.0]
+            assert bundle["data"]["f0_baseline_yfp_net"] == [45.5]
 
 
 def test_explorer_bundle_endpoints_and_csv_enrichment(tmp_path):
@@ -417,9 +428,9 @@ def test_explorer_bundle_endpoints_and_csv_enrichment(tmp_path):
     )
     csv_path = tmp_path / "metrics.csv"
     csv_path.write_text(
-        "founder_id,pos,label0,area0,growth_ratio,custom_metric\n"
-        "f22-t0-o2,22,2,420,2.5,11.5\n"
-        "other-id,22,5,310,1.1,4.2\n",
+        "founder_id,pos,label0,area0,growth_ratio,custom_metric,treatment\n"
+        "f22-t0-o2,22,2,420,2.5,11.5,ampicillin\n"
+        "other-id,22,5,310,1.1,4.2,control\n",
         encoding="utf-8",
     )
     with listening(root, metrics_csv=csv_path, no_auth=True) as server:
@@ -450,6 +461,9 @@ def test_explorer_bundle_endpoints_and_csv_enrichment(tmp_path):
         assert data["area0"] == [420.0, 310.0, None]
         assert data["growth_ratio"] == [2.5, 1.1, None]
         assert data["custom_metric"] == [11.5, 4.2, None]
+        assert data["treatment"] == ["ampicillin", "control", "none"]
+        assert bundle["spec"]["columns"]["treatment"]["kind"] == "category"
+        assert "treatment" in bundle["spec"]["filters"]
         assert bundle["spec"]["views"][0]["name"] == "Initial PI vs lag"
         assert bundle["spec"]["features"]["cdf"]["column"] == "lag_h"
 

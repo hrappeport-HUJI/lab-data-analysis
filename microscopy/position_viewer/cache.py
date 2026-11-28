@@ -184,13 +184,37 @@ def _entry(pos, strain, label=None):
     return {"pos": pos, "strain": strain, "label": label or f"Pos {pos}"}
 
 
-def _record(row, event, timeline):
+_EVENT_NUMERIC_FIELDS = (
+    "area0", "max_area", "last_area", "growth_ratio", "elongation_ratio",
+    "pi_0", "pi_max", "pi_last", "pi_surge_max",
+    "r_0", "r_last", "r_post", "delta_r", "initial_count",
+)
+_FRAME0_SCORE_MAP = {
+    "area0": "area0",
+    "length_px": "f0_length_px",
+    "solidity0": "f0_solidity0",
+    "notch_ratio": "f0_notch_ratio",
+    "refractility0": "f0_refractility0",
+    "baseline_yfp_net": "f0_baseline_yfp_net",
+    "doublet_score": "f0_doublet_score",
+}
+
+
+def _finite_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and np.isfinite(value):
+        return value
+    return None
+
+
+def _record(row, event, timeline, obs_list=()):
     decision = {
         "division": "divided", "lost": "unresolved",
         "exclude": "excluded", "no_division": "not_grown",
     }.get(row["decision"], row["decision"])
     divided = decision == "divided"
-    return dict(
+    rec = dict(
         founder_id=row["id"], x=row["initial_x"], y=row["initial_y"],
         decision=decision, reviewed=False, excluded_reason=row.get("excluded_reason"),
         tracking_end_reason=row["tracking_end_reason"], is_doublet=bool(event.get("is_doublet")),
@@ -203,6 +227,26 @@ def _record(row, event, timeline):
         pi_high_frame=timeline.get(event.get("pi_high_frame")),
         baseline_frame=timeline[row["baseline_frame"]],
     )
+    for key in _EVENT_NUMERIC_FIELDS:
+        val = _finite_number(event.get(key))
+        if val is not None:
+            rec[key] = val
+    f0_scores = event.get("frame0_scores")
+    if isinstance(f0_scores, Mapping):
+        for src, dst in _FRAME0_SCORE_MAP.items():
+            if dst in rec:
+                continue
+            val = _finite_number(f0_scores.get(src))
+            if val is not None:
+                rec[dst] = val
+    areas = [float(o["area"]) for o in obs_list if _finite_number(o.get("area")) is not None]
+    if areas:
+        rec.setdefault("area0", areas[0])
+        rec.setdefault("max_area", max(areas))
+        rec.setdefault("last_area", areas[-1])
+        if "growth_ratio" not in rec and areas[0] > 0:
+            rec["growth_ratio"] = round(max(areas) / areas[0], 4)
+    return rec
 
 
 def _label_polygons(labels):
@@ -256,9 +300,9 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
     for row in rows:
         idx = len(records)
         event = run.get("founder_events", {}).get(row["id"], {})
-        records.append(_record(row, event, timeline))
-        for oid in row["observation_ids"]:
-            node = nodes[oid]
+        obs_list = [nodes[oid] for oid in row["observation_ids"] if oid in nodes]
+        records.append(_record(row, event, timeline, obs_list))
+        for node in obs_list:
             assignments[node["frame"]][node["label"]].append(idx)
 
     field_index = run["fields"].index(field)
