@@ -1,0 +1,240 @@
+"""Standalone SQLite review store for Position Viewer caches without a full Project."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+
+from ..review import _normalize_event_metadata
+from ..storage import Conflict, utc
+
+_CANONICAL_TO_VIEWER_DECISION = {
+    "division": "divided",
+    "lost": "unresolved",
+    "exclude": "excluded",
+    "no_division": "not_grown",
+    "not_assessed": "not_assessed",
+}
+
+
+class StandaloneReviewStore:
+    """Append-only audited SQLite review store keyed by (pos, founder_id).
+
+    Shares the exact operation vocabulary (decisions, failure_tags, primary_tag,
+    doublet_override, pi_override, note, exclude_reason, actor, optimistic
+    concurrency via integer revisions) with :class:`microscopy.storage.Project`.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect():
+            pass
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revisions (
+                revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                pos TEXT NOT NULL,
+                founder_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS current_reviews (
+                pos TEXT NOT NULL,
+                founder_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (pos, founder_id)
+            )
+            """
+        )
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def revision(self):
+        with self.connect() as db:
+            row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
+        return int(row[0]) if row else 0
+
+    def snapshot(self):
+        """Return (revision, {(pos, founder_id): operation_dict})."""
+        with self.connect() as db:
+            rev_row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
+            rev = int(rev_row[0]) if rev_row else 0
+            rows = db.execute(
+                "SELECT pos, founder_id, operation FROM current_reviews"
+            ).fetchall()
+        by_key = {(str(pos), str(fid)): json.loads(op) for pos, fid, op in rows}
+        return rev, by_key
+
+    def history(self, *, pos=None, founder_id=None):
+        """Return chronological list of saved review revisions."""
+        clauses, params = [], []
+        if pos is not None:
+            clauses.append("pos=?")
+            params.append(str(pos))
+        if founder_id is not None:
+            clauses.append("founder_id=?")
+            params.append(str(founder_id))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT revision, pos, founder_id, operation, created_at FROM revisions{where} ORDER BY revision ASC",
+                params,
+            ).fetchall()
+        return [
+            {
+                "revision": int(r[0]),
+                "pos": str(r[1]),
+                "founder_id": str(r[2]),
+                "operation": json.loads(r[3]),
+                "created_at": r[4],
+            }
+            for r in rows
+        ]
+
+    def save(self, pos, founder_id, operation, expected_revision):
+        pos = str(pos)
+        founder_id = str(founder_id)
+        if not pos or not founder_id:
+            raise ValueError("pos and founder_id are required")
+        kind = operation.get("type")
+        if kind not in {"set_event", "clear_event"}:
+            raise ValueError("Standalone review store supports 'set_event' and 'clear_event'")
+        if kind == "set_event":
+            decision = operation.get("decision")
+            if decision not in {"division", "lost", "no_division", "exclude"}:
+                raise ValueError(f"Unsupported review decision: {decision!r}")
+            clean = _normalize_event_metadata(operation)
+        else:
+            clean = _normalize_event_metadata(operation)
+
+        encoded = json.dumps(clean, separators=(",", ":"), allow_nan=False)
+        now = utc()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
+            current_rev = int(row[0]) if row else 0
+            if type(expected_revision) is not int or expected_revision != current_rev:
+                raise Conflict("Reviews changed in another tab. Reload before saving.")
+            if kind == "clear_event":
+                existing = db.execute(
+                    "SELECT 1 FROM current_reviews WHERE pos=? AND founder_id=?",
+                    (pos, founder_id),
+                ).fetchone()
+                if existing is None:
+                    raise ValueError("This founder has no saved review to revert")
+            cur = db.execute(
+                "INSERT INTO revisions (pos, founder_id, operation, created_at) VALUES (?,?,?,?)",
+                (pos, founder_id, encoded, now),
+            )
+            new_rev = int(cur.lastrowid)
+            if kind == "clear_event":
+                db.execute(
+                    "DELETE FROM current_reviews WHERE pos=? AND founder_id=?",
+                    (pos, founder_id),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO current_reviews (pos, founder_id, operation, revision, updated_at)
+                    VALUES (?,?,?,?,?)
+                    ON CONFLICT(pos, founder_id) DO UPDATE SET
+                        operation=excluded.operation,
+                        revision=excluded.revision,
+                        updated_at=excluded.updated_at
+                    """,
+                    (pos, founder_id, encoded, new_rev, now),
+                )
+        return new_rev
+
+
+def apply_standalone_review(rec, op, frames=None):
+    """Merge a standalone review operation onto a tracking.json founder record."""
+    merged = dict(rec)
+    raw_dec = rec.get("decision")
+    merged["raw_decision"] = raw_dec
+    merged["raw_division_frame"] = rec.get("division_frame")
+    merged["raw_last_single_frame"] = rec.get("last_single_frame")
+    merged["raw_last_valid_frame"] = rec.get("last_valid_frame")
+    merged["raw_event_frame"] = rec.get("event_frame")
+    merged["raw_is_doublet"] = bool(rec.get("is_doublet"))
+    merged["raw_pi_status"] = rec.get("pi_status")
+
+    if op is None:
+        merged["reviewed"] = False
+        return merged
+
+    frame_to_idx = (
+        {int(frame): idx for idx, frame in enumerate(frames)}
+        if isinstance(frames, list)
+        else None
+    )
+
+    def to_idx(frame_val):
+        if frame_val is None:
+            return None
+        if frame_to_idx is None:
+            return int(frame_val)
+        return frame_to_idx.get(int(frame_val), int(frame_val))
+
+    eff_dec = _CANONICAL_TO_VIEWER_DECISION.get(op["decision"], op["decision"])
+    merged["decision"] = eff_dec
+    merged["reviewed"] = True
+    if eff_dec == "divided":
+        lo = to_idx(op.get("lower_frame"))
+        up = to_idx(op.get("upper_frame"))
+        merged["last_single_frame"] = lo
+        merged["division_frame"] = up
+        merged["event_frame"] = up
+    elif eff_dec == "unresolved":
+        lo = to_idx(op.get("lower_frame"))
+        up = to_idx(op.get("upper_frame"))
+        merged["last_single_frame"] = None
+        merged["division_frame"] = None
+        merged["last_valid_frame"] = lo
+        merged["event_frame"] = up if up is not None else lo
+    elif eff_dec == "not_grown":
+        merged["last_single_frame"] = None
+        merged["division_frame"] = None
+        merged["event_frame"] = merged.get("last_valid_frame")
+    elif eff_dec == "excluded":
+        merged["last_single_frame"] = None
+        merged["division_frame"] = None
+        merged["event_frame"] = merged.get("baseline_frame", 0)
+
+    if op.get("exclude_reason"):
+        merged["exclude_reason"] = op["exclude_reason"]
+        merged["reason"] = op["exclude_reason"]
+    if op.get("note"):
+        merged["note"] = op["note"]
+    if op.get("confidence"):
+        merged["confidence"] = op["confidence"]
+    if op.get("doublet_override") is not None:
+        merged["is_doublet"] = bool(op["doublet_override"])
+    merged["doublet_override"] = op.get("doublet_override")
+    if op.get("pi_override") is not None:
+        merged["pi_override"] = op["pi_override"]
+        merged["pi_status"] = (
+            "probably_dead" if op["pi_override"] == "positive" else op["pi_override"]
+        )
+    merged["failure_tags"] = list(op.get("failure_tags") or [])
+    merged["primary_tag"] = op.get("primary_tag")
+    merged["review_actor"] = op.get("actor", "")
+    merged["review_source"] = op.get("source_viewer", "")
+    return merged

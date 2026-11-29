@@ -1,6 +1,7 @@
 """Serve Position Viewer caches over HTTP/1.1."""
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import getpass
 from http.cookies import CookieError, SimpleCookie
@@ -26,6 +27,7 @@ from ._format import (
     natural_key, overview_pixels, overview_shape,
 )
 from .explorer import build_explorer_bundle
+from .review_store import StandaloneReviewStore, apply_standalone_review
 
 WEB = Path(__file__).parent / "web"
 LOOPBACK = {"127.0.0.1", "localhost"}
@@ -41,6 +43,7 @@ DATA_PREFIX = "/position-data/"
 DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer"}
 MAX_REVIEW_BODY_BYTES = 64 * 1024
 RAM_PRELOAD_MIN_BYTES = 32 * 2**30
+RAM_EAGER_PRELOAD_MAX_BYTES = 32 * 2**20
 RAM_PRELOAD_MAX_FILE_BYTES = 2 * 2**30
 
 _CANONICAL_TO_VIEWER_DECISION = {
@@ -102,6 +105,14 @@ class _BoundedCache:
                         self._data.popitem(last=False)
             return value
 
+    def set_if_present(self, key, value):
+        with self._guard:
+            if key in self._data:
+                self._data[key] = value
+                self._data.move_to_end(key)
+                return True
+            return False
+
     def invalidate(self, key=None):
         with self._guard:
             if key is None:
@@ -155,13 +166,15 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, cache_dirs, *, positions_file=None, metrics_csv=None,
-                 project_dir=None, run_id=None, preload_ram=None,
+                 project_dir=None, run_id=None, reviews_db=None, preload_ram=None,
                  host="127.0.0.1", port=0, allow_clients=(), no_auth=False):
         network = host not in LOOPBACK
         if network and no_auth:
             raise ValueError("--no-auth is available only on loopback")
         if network and not allow_clients:
             raise ValueError("Network mode requires --allow-client")
+        if project_dir is not None and reviews_db is not None:
+            raise ValueError("Specify either --project-dir or --reviews-db, not both")
         self.networks = tuple(ipaddress.ip_network(net, strict=False) for net in allow_clients)
         self.cache_roots = tuple(Path(root).resolve() for root in cache_dirs)
         if not any(root.is_dir() for root in self.cache_roots):
@@ -174,22 +187,35 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
         # Thread-safe bounded caches with single-flight loading and no negative caching.
         self._pixel_path_cache = _BoundedCache(2048)
-        self._stack_cache = _BoundedCache(12 if self.preload_ram else 128)
-        self._position_base_cache = _BoundedCache(16)
-        self._position_data_cache = _BoundedCache(16)
+        self._stack_cache = _BoundedCache(16 if self.preload_ram else 128)
+        self._position_base_cache = _BoundedCache(32)
+        self._position_data_cache = _BoundedCache(32)
         self._overlay_cache = _BoundedCache(1024)
         self._explorer_cache = _BoundedCache(4)
+
+        self._preload_lock = threading.Lock()
+        self._preload_pending = set()
+        self._preload_hits = set()
+        self._preload_closed = False
+        self._preload_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="pv-ram-preload")
+            if self.preload_ram
+            else None
+        )
 
         self.positions = self._load_positions(positions_file)
         self.position_ids = {p["pos"] for p in self.positions}
 
         self.project = None
         self.run_id = None
+        self.review_store = None
         self._review_lock = threading.Lock()
-        self._review_state_cache = None  # (revision, rows_by_id, valid_frames_by_field)
+        self._review_state_cache = None  # (revision, payload)
         self._actor = self._default_actor()
         if project_dir is not None:
             self._bind_project(project_dir, run_id)
+        elif reviews_db is not None:
+            self.review_store = StandaloneReviewStore(reviews_db)
 
         self.key = None if no_auth else access_key()
         self.token = secrets.token_urlsafe(32)
@@ -246,31 +272,36 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     @property
     def review_enabled(self):
-        return self.project is not None and self.run_id is not None
+        return (self.project is not None and self.run_id is not None) or (self.review_store is not None)
 
     def _current_review_revision(self):
-        if not self.review_enabled:
-            return 0
-        with self.project.connect() as db:
-            row = db.execute(
-                "SELECT revision FROM revisions WHERE run_id=? ORDER BY revision DESC LIMIT 1",
-                (self.run_id,),
-            ).fetchone()
-        return int(row[0]) if row else 0
+        if self.project is not None and self.run_id is not None:
+            with self.project.connect() as db:
+                row = db.execute(
+                    "SELECT revision FROM revisions WHERE run_id=? ORDER BY revision DESC LIMIT 1",
+                    (self.run_id,),
+                ).fetchone()
+            return int(row[0]) if row else 0
+        if self.review_store is not None:
+            return self.review_store.revision()
+        return 0
 
     def _review_snapshot(self):
-        """Return (revision, summary_rows_by_id) synchronized with reviews.sqlite."""
+        """Return (revision, review_map) synchronized with SQLite."""
         if not self.review_enabled:
             return 0, {}
         revision = self._current_review_revision()
         with self._review_lock:
             if self._review_state_cache is not None and self._review_state_cache[0] == revision:
                 return self._review_state_cache
-            review = self.project.review(self.run_id)
-            data = materialize(self.project, self.run_id, review["operations"])
-            rows = summarize(self.project, data)
-            by_id = {row["id"]: row for row in rows}
-            state = (int(review["revision"]), by_id)
+            if self.project is not None:
+                review = self.project.review(self.run_id)
+                data = materialize(self.project, self.run_id, review["operations"])
+                rows = summarize(self.project, data)
+                by_id = {row["id"]: row for row in rows}
+                state = (int(review["revision"]), by_id)
+            else:
+                state = self.review_store.snapshot()
             self._review_state_cache = state
             return state
 
@@ -285,6 +316,12 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         return [f"http://{host}/position{query}" for host in hosts]
 
     def server_close(self):
+        with self._preload_lock:
+            self._preload_closed = True
+            self._preload_pending.clear()
+            self._preload_hits.clear()
+        if self._preload_executor is not None:
+            self._preload_executor.shutdown(wait=False, cancel_futures=True)
         super().server_close()
         for cached in (
             self._pixel_path_cache,
@@ -327,19 +364,63 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def stack(self, path):
         path = Path(path)
-        return self._stack_cache.get_or_load(path, lambda: self._load_stack(path))
+        arr = self._stack_cache.get_or_load(path, lambda: self._load_stack(path))
+        if self.preload_ram and isinstance(arr, np.memmap):
+            self._maybe_schedule_ram_preload(path)
+        return arr
 
     def _load_stack(self, path):
         if self.preload_ram:
             try:
                 size = path.stat().st_size
             except OSError:
-                size = RAM_PRELOAD_MAX_FILE_BYTES + 1
-            if size <= RAM_PRELOAD_MAX_FILE_BYTES:
+                size = RAM_EAGER_PRELOAD_MAX_BYTES + 1
+            if size <= RAM_EAGER_PRELOAD_MAX_BYTES:
                 arr = np.load(path, mmap_mode=None, allow_pickle=False)
                 arr.setflags(write=False)
                 return arr
         return np.load(path, mmap_mode="r", allow_pickle=False)
+
+    def _maybe_schedule_ram_preload(self, path):
+        """Promote a memmap stack into RAM on its second access without blocking requests."""
+        if self._preload_executor is None:
+            return
+        with self._preload_lock:
+            if self._preload_closed or path in self._preload_pending:
+                return
+            # First hit serves via instant mmap_mode="r" with zero disk contention;
+            # second hit (e.g. prefetch / scrubbing / playback) warms RAM in background.
+            if path not in self._preload_hits:
+                self._preload_hits.add(path)
+                return
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return
+            if size > RAM_PRELOAD_MAX_FILE_BYTES:
+                return
+            self._preload_pending.add(path)
+        try:
+            self._preload_executor.submit(self._warm_stack_ram, path)
+        except RuntimeError:
+            with self._preload_lock:
+                self._preload_pending.discard(path)
+
+    def _warm_stack_ram(self, path):
+        try:
+            with self._preload_lock:
+                if self._preload_closed:
+                    return
+            arr = np.load(path, mmap_mode=None, allow_pickle=False)
+            arr.setflags(write=False)
+            with self._preload_lock:
+                if not self._preload_closed:
+                    self._stack_cache.set_if_present(path, arr)
+        except Exception:
+            pass
+        finally:
+            with self._preload_lock:
+                self._preload_pending.discard(path)
 
     def overlay(self, pos, kind, frame):
         path = self.pixel_path(pos, f"{kind}-{frame}.json")
@@ -399,13 +480,32 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         height, width = int(height), int(width)
         if min(height, width) < 1:
             raise ValueError("Invalid frame dimensions")
-        previous = [[record["x"], record["y"]] for record in data["records"]]
-        anchors = []
-        for frame in range(len(data["times"])):
-            for i, polys in json.loads(self.overlay(pos, "a", frame)).items():
-                if polys and polys[0]:
-                    previous[int(i)] = np.mean(polys[0], axis=0).round(1).tolist()
-            anchors.append(previous.copy())
+        n_frames = len(data["times"])
+        anchors = None
+        anchors_path = self.pixel_path(pos, "anchors.json")
+        if anchors_path is not None:
+            try:
+                loaded_anchors = json.loads(anchors_path.read_bytes())
+                if isinstance(loaded_anchors, list) and len(loaded_anchors) == n_frames:
+                    anchors = loaded_anchors
+            except Exception:
+                anchors = None
+        if anchors is None and isinstance(data.get("anchors"), list) and len(data["anchors"]) == n_frames:
+            anchors = data["anchors"]
+        if anchors is None:
+            # Read per-frame overlays concurrently when anchors.json is absent.
+            if n_frames > 16:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    raw_frames = list(pool.map(lambda fr: self.overlay(pos, "a", fr), range(n_frames)))
+            else:
+                raw_frames = [self.overlay(pos, "a", fr) for fr in range(n_frames)]
+            previous = [[record["x"], record["y"]] for record in data["records"]]
+            anchors = []
+            for raw in raw_frames:
+                for i, polys in json.loads(raw).items():
+                    if polys and polys[0]:
+                        previous[int(i)] = np.mean(polys[0], axis=0).round(1).tolist()
+                anchors.append(previous.copy())
         return dict(data, anchors=anchors, channels=channels, height=height, width=width), acquired
 
     def _apply_review_overlay(self, base_meta, revision, rows_by_id):
@@ -497,6 +597,22 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             pi_override_choices=list(PI_OVERRIDES),
         )
 
+    def _apply_standalone_overlay(self, pos, base_meta, revision, ops_by_key):
+        frames = base_meta.get("frames")
+        records = [
+            apply_standalone_review(rec, ops_by_key.get((str(pos), str(rec.get("founder_id")))), frames=frames)
+            for rec in base_meta["records"]
+        ]
+        return dict(
+            base_meta,
+            records=records,
+            review_enabled=True,
+            review_revision=revision,
+            run_id=None,
+            failure_tag_choices=list(FAILURE_TAGS),
+            pi_override_choices=list(PI_OVERRIDES),
+        )
+
     def position_data(self, pos):
         revision = self._current_review_revision() if self.review_enabled else 0
         key = (pos, revision)
@@ -509,8 +625,10 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         base_meta, acquired = self._position_base(pos)
         if not self.review_enabled:
             return base_meta, acquired
-        revision, rows_by_id = self._review_snapshot()
-        return self._apply_review_overlay(base_meta, revision, rows_by_id), acquired
+        revision, review_map = self._review_snapshot()
+        if self.project is not None:
+            return self._apply_review_overlay(base_meta, revision, review_map), acquired
+        return self._apply_standalone_overlay(pos, base_meta, revision, review_map), acquired
 
     def explorer_bundle(self, review_mode="adjudicated"):
         if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
@@ -523,15 +641,19 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def _build_explorer_bundle(self, review_mode, revision):
         tracking_by_pos = {}
+        snap = self._review_snapshot() if self.review_enabled else (0, {})
         for entry in self.positions:
             pos = entry["pos"]
-            if self.review_enabled:
-                meta, _ = self.position_data(pos)
-                tracking_by_pos[pos] = meta
+            path = self.pixel_path(pos, "tracking.json")
+            if path is None:
+                continue
+            raw_tracking = json.loads(path.read_bytes())
+            if self.project is not None:
+                tracking_by_pos[pos] = self._apply_review_overlay(raw_tracking, snap[0], snap[1])
+            elif self.review_store is not None:
+                tracking_by_pos[pos] = self._apply_standalone_overlay(pos, raw_tracking, snap[0], snap[1])
             else:
-                path = self.pixel_path(pos, "tracking.json")
-                if path is not None:
-                    tracking_by_pos[pos] = json.loads(path.read_bytes())
+                tracking_by_pos[pos] = raw_tracking
         return build_explorer_bundle(
             self.positions,
             tracking_by_pos,
@@ -545,7 +667,9 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def save_review(self, payload):
         if not self.review_enabled:
-            raise PermissionError("This viewer is read-only; start with --project-dir to persist reviews")
+            raise PermissionError(
+                "This viewer is read-only; start with --reviews-db or --project-dir to persist reviews"
+            )
         if not isinstance(payload, dict):
             raise ValueError("Review payload must be a JSON object")
         pos = str(payload.get("pos") or "")
@@ -563,15 +687,16 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
         base_meta, _ = self._position_base(pos)
         frames = base_meta.get("frames")
+        n_frames = len(base_meta["times"])
 
         def to_manifest_frame(idx_key, raw_key):
             if raw_key in payload and payload[raw_key] is not None:
                 return int(payload[raw_key])
             if idx_key in payload and payload[idx_key] is not None:
                 idx = int(payload[idx_key])
+                if not 0 <= idx < n_frames:
+                    raise ValueError(f"Frame index out of range: {idx}")
                 if isinstance(frames, list):
-                    if not 0 <= idx < len(frames):
-                        raise ValueError(f"Frame index out of range: {idx}")
                     return int(frames[idx])
                 return idx
             return None
@@ -601,7 +726,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 op["lower_frame"] = to_manifest_frame("lower_frame_idx", "lower_frame")
                 op["upper_frame"] = to_manifest_frame("upper_frame_idx", "upper_frame")
             elif decision == "no_division":
-                op["full_window_verified"] = bool(payload.get("full_window_verified"))
+                op["full_window_verified"] = bool(payload.get("full_window_verified", True))
             for opt_key in (
                 "failure_tags",
                 "primary_tag",
@@ -615,12 +740,31 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                     op[opt_key] = payload[opt_key]
 
         try:
-            saved = self.project.save_review(
-                self.run_id,
-                op,
-                expected_revision,
-                lambda ops: materialize(self.project, self.run_id, ops),
-            )
+            if self.project is not None:
+                saved = self.project.save_review(
+                    self.run_id,
+                    op,
+                    expected_revision,
+                    lambda ops: materialize(self.project, self.run_id, ops),
+                )
+                new_revision = int(saved["revision"])
+            else:
+                rec = next(
+                    (r for r in base_meta["records"] if str(r.get("founder_id")) == founder_id),
+                    None,
+                )
+                if rec is None:
+                    raise ValueError(f"Unknown founder {founder_id!r} in position {pos!r}")
+                if action == "set_event" and op["decision"] in {"division", "lost"}:
+                    lo, up = op.get("lower_frame"), op.get("upper_frame")
+                    base_fr = rec.get("baseline_frame", 0)
+                    if isinstance(frames, list) and isinstance(base_fr, int) and 0 <= base_fr < len(frames):
+                        min_fr = int(frames[base_fr])
+                    else:
+                        min_fr = int(base_fr or 0)
+                    if type(lo) is not int or type(up) is not int or lo >= up or lo < min_fr:
+                        raise ValueError("Event needs a valid frame within the movie range")
+                new_revision = self.review_store.save(pos, founder_id, op, expected_revision)
         except Conflict as exc:
             current_rev = self._current_review_revision()
             meta, _ = self.position_data(pos)
@@ -647,7 +791,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         )
         bundle = self.explorer_bundle("adjudicated")
         return 200, {
-            "revision": int(saved["revision"]),
+            "revision": new_revision,
             "pos": pos,
             "founder": updated_rec,
             "review_summary": bundle.get("review_summary"),

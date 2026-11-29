@@ -1,0 +1,885 @@
+"""Zero-agent onboarding & extensible analysis preset runner.
+
+Lets any lab member (or an AI agent) drop a folder of raw 2D TIFFs plus a
+free-form position→condition map (CSV or JSON with arbitrary user columns),
+pick one or more analysis presets, and produce a ready-to-serve Position
+Viewer cache + persistent SQLite review store.
+
+Built-in presets
+----------------
+- ``raw_viewer``: Build a fast Position Viewer cache directly from raw TIFFs
+  and position metadata (no segmentation required).
+- ``colony_fluorescence``: Segment colonies per frame (from an optional mask
+  directory or contrast thresholding), export per-frame colony area and
+  background-subtracted fluorescence across all fluorescence channels
+  (``colony_fluorescence.csv``), and populate the viewer's colony mask layer.
+- ``founder_v2``: Run ``FieldTracker`` + ``group_frame0_founders`` (using
+  either ``--masks-dir`` or Omnipose) to call division lag times, PI-positive
+  deaths, losses, doublets, and exclusions, writing full founder overlays,
+  ``explorer_metrics.csv``, and an initialized ``reviews.sqlite``.
+
+Agents and scripts can add custom analyses with :func:`register_preset`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import csv
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, Callable
+
+import numpy as np
+from scipy import ndimage
+import tifffile
+
+from . import micromanager
+from .founder_tracker import FieldTracker, TrackerConfig, group_frame0_founders
+from .position_viewer._format import component, natural_key
+from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _write_position
+from .position_viewer.review_store import StandaloneReviewStore
+
+_DEFAULT_PATTERNS = (
+    # Pos0/Phase/img_000000000_Phase_000.tif  OR  Pos0/Phase/img_000.tif
+    re.compile(r"(?:Pos|pos|Field|field|P)?(?P<field>[A-Za-z0-9_-]+)/(?P<channel>[^/]+)/[^/]*?(?P<frame>\d+)[^/]*\.tiff?$", re.IGNORECASE),
+    # Pos0/img_000000000_Phase_000.tif (Micro-Manager flat per-position layout)
+    re.compile(r"(?:Pos|pos|Field|field|P)?(?P<field>[A-Za-z0-9_-]+)/img_(?P<frame>\d+)_(?P<channel>[A-Za-z0-9_-]+?)(?:_\d+)?\.tiff?$", re.IGNORECASE),
+)
+_POS_KEY_CANDIDATES = ("pos", "position", "field", "well", "site")
+_COND_KEY_CANDIDATES = ("condition", "strain", "treatment", "group", "sample")
+
+
+def _normalize_pos_id(raw: Any) -> str:
+    text = str(raw).strip()
+    m = re.fullmatch(r"(?:pos|position|field)\s*[-_]?(\d+)", text, flags=re.IGNORECASE)
+    if m:
+        text = m.group(1)
+    return component(text)
+
+
+def load_position_map(path: str | Path) -> list[dict[str, Any]]:
+    """Load a free-form position→condition map from CSV, TSV, or JSON.
+
+    Every extra column supplied by the user (e.g. ``antibiotic``,
+    ``concentration``, ``replicate``, ``media``, ``clone``) is preserved
+    verbatim into ``positions.json`` and surfaced automatically as interactive
+    filters/axes in the Data Explorer.
+    """
+    map_path = Path(path).resolve()
+    if not map_path.is_file():
+        raise FileNotFoundError(f"Position map not found: {map_path}")
+
+    suffix = map_path.suffix.lower()
+    raw_rows: list[dict[str, Any]] = []
+    if suffix == ".json":
+        payload = json.loads(map_path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    raise ValueError("JSON list position map must contain objects")
+                raw_rows.append(dict(item))
+        elif isinstance(payload, dict):
+            for key, val in payload.items():
+                if isinstance(val, dict):
+                    raw_rows.append({"pos": key, **val})
+                else:
+                    raw_rows.append({"pos": key, "condition": str(val)})
+        else:
+            raise ValueError("JSON position map must be a list of objects or a {pos: condition} dict")
+    else:
+        delimiter = "\t" if suffix == ".tsv" else ","
+        with map_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter=delimiter)
+            if not reader.fieldnames:
+                raise ValueError(f"Empty position map: {map_path}")
+            for row in reader:
+                if any((v or "").strip() for v in row.values()):
+                    raw_rows.append({k.strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k})
+
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in raw_rows:
+        lower_map = {k.lower(): k for k in row}
+        pos_key = next((lower_map[c] for c in _POS_KEY_CANDIDATES if c in lower_map), None)
+        if pos_key is None or not str(row[pos_key]).strip():
+            raise ValueError(
+                f"Position map row is missing a position column ({', '.join(_POS_KEY_CANDIDATES)}): {row}"
+            )
+        pos = _normalize_pos_id(row[pos_key])
+        if pos in seen:
+            raise ValueError(f"Duplicate position {pos!r} in position map {map_path}")
+        seen.add(pos)
+
+        cond_key = next((lower_map[c] for c in _COND_KEY_CANDIDATES if c in lower_map), None)
+        condition = str(row[cond_key]).strip() if cond_key is not None and row[cond_key] is not None else ""
+        label_key = lower_map.get("label")
+        label = str(row[label_key]).strip() if label_key and row[label_key] else (
+            f"Pos {pos} · {condition}" if condition else f"Pos {pos}"
+        )
+
+        extras = {}
+        skip_keys = {pos_key, label_key} - {None}
+        for k, v in row.items():
+            if k in skip_keys or v is None or v == "":
+                continue
+            if k == cond_key and k.lower() in {"strain", "condition"}:
+                continue
+            extras[k] = v
+
+        entry = {
+            "pos": pos,
+            "strain": condition,
+            "label": label,
+            **extras,
+        }
+        entries.append(entry)
+
+    entries.sort(key=lambda e: (natural_key(e["pos"]), e["pos"]))
+    return entries
+
+
+def discover_raw_experiment(
+    raw_root: str | Path,
+    *,
+    file_pattern: str | None = None,
+    structure_channel: str | None = None,
+    frame_interval_s: float | None = None,
+) -> dict[str, Any]:
+    """Discover positions, channels, frames, and timestamps under ``raw_root``.
+
+    Supports Micro-Manager ``Pos*/metadata.txt`` (using exact ``ElapsedTime-ms``),
+    standard ``Pos<N>/<Channel>/img_<T>.tif`` trees, flat
+    ``Pos<N>/img_<T>_<Channel>_*.tif``, or an explicit regex ``file_pattern``
+    with named ``field``, ``frame``, and ``channel`` groups.
+    """
+    root = Path(raw_root).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Raw folder not found: {root}")
+
+    patterns = [re.compile(file_pattern)] if file_pattern else list(_DEFAULT_PATTERNS)
+    if file_pattern:
+        if not {"field", "frame", "channel"} <= patterns[0].groupindex.keys():
+            raise ValueError("file_pattern must define named (?P<field>...), (?P<frame>...), and (?P<channel>...) groups")
+
+    # 1. Read Micro-Manager metadata.txt files when present (authoritative paths + ElapsedTime-ms)
+    mm_files = sorted(root.glob("Pos*/metadata.txt"), key=lambda p: natural_key(p.parent.name))
+    by_field: dict[str, dict[str, dict[int, Path]]] = defaultdict(lambda: defaultdict(dict))
+    times_by_field_ch: dict[str, dict[str, dict[int, float]]] = defaultdict(lambda: defaultdict(dict))
+    used_mm = False
+
+    if mm_files and not file_pattern:
+        for mf in mm_files:
+            rows = micromanager.read_position(mf)
+            for r in rows:
+                img_path = root / r["file"]
+                if img_path.is_file():
+                    pos = _normalize_pos_id(r["field"])
+                    by_field[pos][r["channel"]][int(r["frame"])] = img_path
+                    times_by_field_ch[pos][r["channel"]][int(r["frame"])] = float(r["time_s"])
+                    used_mm = True
+
+    if not by_field:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".tif", ".tiff"}:
+                continue
+            rel = path.relative_to(root).as_posix()
+            match = None
+            for pat in patterns:
+                match = pat.fullmatch(rel)
+                if match:
+                    break
+            if not match:
+                continue
+            pos = _normalize_pos_id(match["field"])
+            ch = match["channel"].strip()
+            frame = int(match["frame"])
+            if frame in by_field[pos][ch]:
+                raise ValueError(f"Duplicate frame {frame} for Pos {pos} channel {ch!r}: {rel}")
+            by_field[pos][ch][frame] = path
+
+    if not by_field:
+        raise ValueError(
+            f"No 2D TIFFs matched in {root}. Provide --file-pattern with (?P<field>...), (?P<frame>...), (?P<channel>...)."
+        )
+
+    all_channels = sorted({ch for ch_map in by_field.values() for ch in ch_map})
+    if structure_channel is None:
+        structure = next(
+            (ch for ch in all_channels if ch.lower() in {"phase", "bf", "brightfield", "trans", "dic", "ph"}),
+            all_channels[0],
+        )
+    else:
+        if structure_channel not in all_channels:
+            raise ValueError(f"Structure channel {structure_channel!r} not found (discovered: {all_channels})")
+        structure = structure_channel
+
+    fields_sorted = sorted(by_field.keys(), key=lambda p: (natural_key(p), p))
+    field_summaries = {}
+    for pos in fields_sorted:
+        ch_map = by_field[pos]
+        frames = sorted({fr for fr_map in ch_map.values() for fr in fr_map})
+        t_list: list[float | None] = []
+        for idx, fr in enumerate(frames):
+            t_val = None
+            if used_mm:
+                t_val = times_by_field_ch[pos].get(structure, {}).get(fr)
+                if t_val is None:
+                    for ch in ch_map:
+                        t_val = times_by_field_ch[pos].get(ch, {}).get(fr)
+                        if t_val is not None:
+                            break
+            elif frame_interval_s is not None:
+                t_val = float(idx * frame_interval_s)
+            t_list.append(t_val)
+        field_summaries[pos] = {
+            "frames": frames,
+            "times": t_list,
+            "channels": {ch: sorted(fr_map.keys()) for ch, fr_map in ch_map.items()},
+            "paths": {ch: dict(fr_map) for ch, fr_map in ch_map.items()},
+        }
+
+    return {
+        "raw_root": str(root),
+        "structure_channel": structure,
+        "channels": all_channels,
+        "fields": fields_sorted,
+        "field_data": field_summaries,
+        "used_micromanager_metadata": used_mm,
+    }
+
+
+def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int]) -> list[np.ndarray] | None:
+    """Load precomputed integer label masks for ``pos`` if available."""
+    if masks_dir is None:
+        return None
+    root = Path(masks_dir)
+    for cand in (root / f"Pos{pos}.npz", root / f"{pos}.npz", root / f"Pos{pos}.npy", root / f"{pos}.npy"):
+        if cand.is_file():
+            loaded = np.load(cand, allow_pickle=False)
+            arr = loaded["labels"] if isinstance(loaded, np.lib.npyio.NpzFile) else loaded
+            if len(arr) >= len(frames):
+                return [np.asarray(arr[i], dtype=np.int32) for i in range(len(frames))]
+    for folder in (root / f"Pos{pos}", root / pos):
+        if folder.is_dir():
+            out = []
+            for idx, fr in enumerate(frames):
+                hits = (
+                    list(folder.glob(f"*_{fr:09d}*.npy"))
+                    or list(folder.glob(f"*_{fr:04d}*.npy"))
+                    or list(folder.glob(f"*_{idx:04d}*.npy"))
+                    or list(folder.glob(f"*{fr}*.tif*"))
+                )
+                if not hits:
+                    return None
+                p = hits[0]
+                img = np.load(p, allow_pickle=False) if p.suffix == ".npy" else tifffile.imread(p)
+                out.append(np.asarray(img, dtype=np.int32))
+            return out
+    return None
+
+
+def _threshold_colony_mask(plane: np.ndarray, *, dark_cells: bool = True) -> np.ndarray:
+    """Fast background-subtracted colony mask for phase-contrast frames."""
+    arr = np.asarray(plane, dtype=np.float32)
+    bg = ndimage.gaussian_filter(arr, sigma=12.0)
+    diff = (bg - arr) if dark_cells else (arr - bg)
+    mad = float(np.median(np.abs(diff - np.median(diff)))) * 1.4826
+    thresh = max(float(np.median(diff)) + 3.5 * max(mad, 1.0), 1e-3)
+    mask = diff > thresh
+    mask = ndimage.binary_opening(mask, iterations=1)
+    mask = ndimage.binary_closing(mask, iterations=1)
+    return mask
+
+
+def _build_sources(field_info: dict[str, Any], structure: str):
+    frames = field_info["frames"]
+    frame_to_idx = {fr: idx for idx, fr in enumerate(frames)}
+    channels_ordered = list(dict.fromkeys([structure, *field_info["channels"].keys()]))
+    sources = {}
+    for ch in channels_ordered:
+        if ch not in field_info["paths"]:
+            continue
+        fr_paths = field_info["paths"][ch]
+        acquired_idx = sorted(frame_to_idx[fr] for fr in fr_paths)
+        idx_to_path = {frame_to_idx[fr]: p for fr, p in fr_paths.items()}
+        sources[ch] = (acquired_idx, lambda idx, m=idx_to_path: tifffile.imread(m[idx]))
+    return sources
+
+
+@dataclass(frozen=True)
+class PresetSpec:
+    name: str
+    description: str
+    runner: Callable[..., dict[str, Any]]
+    requires_masks: bool = False
+
+
+PRESETS: dict[str, PresetSpec] = {}
+
+
+def register_preset(
+    name: str,
+    runner: Callable[..., dict[str, Any]],
+    *,
+    description: str,
+    requires_masks: bool = False,
+) -> PresetSpec:
+    """Register a built-in or custom (agent-supplied) onboarding analysis preset."""
+    spec = PresetSpec(name=name, description=description, runner=runner, requires_masks=requires_masks)
+    PRESETS[name] = spec
+    return spec
+
+
+def list_presets() -> list[dict[str, Any]]:
+    return [
+        {"name": p.name, "description": p.description, "requires_masks": p.requires_masks}
+        for p in PRESETS.values()
+    ]
+
+
+def _run_raw_viewer(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Preset: build a raw Position Viewer cache with zero segmentation."""
+    out_dir = Path(ctx["cache_dir"])
+    structure = ctx["discovery"]["structure_channel"]
+    entries_out = []
+    with _new_cache(out_dir) as root:
+        for entry in ctx["entries"]:
+            pos = entry["pos"]
+            finfo = ctx["discovery"]["field_data"][pos]
+            sources = _build_sources(finfo, structure)
+            _write_position(
+                root,
+                entry,
+                finfo["times"],
+                [],
+                sources,
+                lambda _frame: ({}, [], None),
+                tracking={
+                    "frames": finfo["frames"],
+                    "structure_channel": structure,
+                    "preset": "raw_viewer",
+                },
+            )
+            entries_out.append(entry)
+        _write_json(root / "positions.json", entries_out)
+    return {"preset": "raw_viewer", "cache_dir": str(out_dir), "positions": len(entries_out)}
+
+
+def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Preset: segment colonies per frame, export fluorescence CSV + colony mask overlays."""
+    out_dir = Path(ctx["cache_dir"])
+    metrics_out = Path(ctx["out_dir"]) / "colony_fluorescence.csv"
+    structure = ctx["discovery"]["structure_channel"]
+    masks_dir = ctx.get("masks_dir")
+    entries_out = []
+    csv_rows: list[dict[str, Any]] = []
+    fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
+
+    with _new_cache(out_dir) as root:
+        for entry in ctx["entries"]:
+            pos = entry["pos"]
+            finfo = ctx["discovery"]["field_data"][pos]
+            frames = finfo["frames"]
+            times = finfo["times"]
+            sources = _build_sources(finfo, structure)
+            pre_masks = _load_mask_stack(masks_dir, pos, frames)
+            colony_stack: list[np.ndarray] = []
+
+            for idx, fr in enumerate(frames):
+                if pre_masks is not None:
+                    mask = pre_masks[idx] > 0
+                else:
+                    phase_path = finfo["paths"][structure][fr]
+                    mask = _threshold_colony_mask(tifffile.imread(phase_path))
+                colony_stack.append(mask)
+                area_px = int(mask.sum())
+                bg_mask = ~ndimage.binary_dilation(mask, iterations=4)
+                row: dict[str, Any] = {
+                    "pos": pos,
+                    "condition": entry.get("strain", ""),
+                    "frame_idx": idx,
+                    "frame": fr,
+                    "time_s": times[idx] if times[idx] is not None else "",
+                    "colony_area_px": area_px,
+                }
+                for ch in fluor_channels:
+                    path = finfo["paths"].get(ch, {}).get(fr)
+                    if path is None:
+                        continue
+                    img = tifffile.imread(path).astype(np.float64)
+                    bg_med = float(np.median(img[bg_mask])) if bg_mask.any() else float(np.median(img))
+                    if area_px > 0:
+                        vals = img[mask]
+                        mean_net = float(vals.mean() - bg_med)
+                        sum_net = float((vals - bg_med).sum())
+                    else:
+                        mean_net = 0.0
+                        sum_net = 0.0
+                    row[f"{ch}_bg_median"] = round(bg_med, 3)
+                    row[f"{ch}_mean_net"] = round(mean_net, 3)
+                    row[f"{ch}_sum_net"] = round(sum_net, 3)
+                csv_rows.append(row)
+
+            _write_position(
+                root,
+                entry,
+                times,
+                [],
+                sources,
+                lambda _frame: ({}, [], None),
+                colony_masks=lambda idx, st=colony_stack: st[idx],
+                tracking={
+                    "frames": frames,
+                    "structure_channel": structure,
+                    "preset": "colony_fluorescence",
+                },
+            )
+            entries_out.append(entry)
+        _write_json(root / "positions.json", entries_out)
+
+    if csv_rows:
+        fieldnames = list(dict.fromkeys(k for r in csv_rows for k in r.keys()))
+        with metrics_out.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(csv_rows)
+
+    return {
+        "preset": "colony_fluorescence",
+        "cache_dir": str(out_dir),
+        "positions": len(entries_out),
+        "colony_fluorescence_csv": str(metrics_out),
+        "n_rows": len(csv_rows),
+    }
+
+
+def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Preset: FieldTracker founder tracking, lag times, overlays, and Explorer metrics CSV."""
+    out_dir = Path(ctx["cache_dir"])
+    metrics_out = Path(ctx["out_dir"]) / "explorer_metrics.csv"
+    structure = ctx["discovery"]["structure_channel"]
+    masks_dir = ctx.get("masks_dir")
+    tcfg = ctx.get("tracker_config") or TrackerConfig()
+
+    fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
+    pi_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("pi", "mcherry", "rfp"))), None)
+    yfp_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("yfp", "gfp", "cfp"))), None)
+
+    entries_out = []
+    metric_rows: list[dict[str, Any]] = []
+    total_founders = 0
+
+    with _new_cache(out_dir) as root:
+        for entry in ctx["entries"]:
+            pos = entry["pos"]
+            finfo = ctx["discovery"]["field_data"][pos]
+            frames = finfo["frames"]
+            times = finfo["times"]
+            sources = _build_sources(finfo, structure)
+            phase_seq = [tifffile.imread(finfo["paths"][structure][fr]) for fr in frames]
+
+            labels_seq = _load_mask_stack(masks_dir, pos, frames)
+            if labels_seq is None:
+                if ctx.get("use_omnipose", True):
+                    try:
+                        from .fast_omnipose import segment_stack
+                        labels_seq = [np.asarray(m, dtype=np.int32) for m in segment_stack(phase_seq)]
+                    except Exception as exc:
+                        if not ctx.get("allow_threshold_fallback", False):
+                            raise RuntimeError(
+                                f"founder_v2 requires --masks-dir or Omnipose for Pos {pos}: {exc}"
+                            ) from exc
+                        labels_seq = None
+                if labels_seq is None:
+                    labels_seq = [
+                        ndimage.label(_threshold_colony_mask(img))[0].astype(np.int32)
+                        for img in phase_seq
+                    ]
+
+            pi_seq = None
+            if pi_ch and pi_ch in finfo["paths"]:
+                pi_seq = [
+                    tifffile.imread(finfo["paths"][pi_ch][fr]) if fr in finfo["paths"][pi_ch] else None
+                    for fr in frames
+                ]
+            yfp0 = None
+            if yfp_ch and yfp_ch in finfo["paths"] and frames[0] in finfo["paths"][yfp_ch]:
+                yfp0 = tifffile.imread(finfo["paths"][yfp_ch][frames[0]])
+
+            tracked_items, excluded_items = group_frame0_founders(
+                labels_seq[0],
+                phase0=phase_seq[0],
+                dark_ratio_max=tcfg.dark_ratio_max,
+            )
+            included_map = {}
+            tracked_with_ids = []
+            s_num = 0
+            d_num = 0
+            for item in tracked_items:
+                if item.get("is_doublet"):
+                    d_num += 1
+                    fid = f"D{d_num}"
+                else:
+                    s_num += 1
+                    fid = f"F{s_num}"
+                included_map[fid] = item["seeds"]
+                tracked_with_ids.append((fid, item))
+
+            tracker = FieldTracker(
+                labels_seq[0],
+                included_map,
+                phase0=phase_seq[0],
+                pi0=pi_seq[0] if pi_seq is not None else None,
+                yfp0=yfp0,
+                cfg=tcfg,
+            )
+            assigned_labels_by_frame: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(len(frames))]
+            records: list[dict[str, Any]] = []
+
+            for f_idx in range(1, len(frames)):
+                if not tracker.active_ids():
+                    break
+                tracker.step(
+                    f_idx,
+                    labels_seq[f_idx],
+                    phase_image=phase_seq[f_idx],
+                    pi_image=pi_seq[f_idx] if pi_seq is not None else None,
+                )
+            results = tracker.finish(recording_last_frame=len(frames) - 1)
+
+            dec_map = {
+                "division": "divided",
+                "lost": "unresolved",
+                "no_division": "not_grown",
+                "pi_positive_death": "pi_positive_death",
+                "ghost_lysis": "unresolved",
+            }
+            for fid, item in tracked_with_ids:
+                res = results[fid]
+                rec_idx = len(records)
+                vdec = dec_map.get(res.decision, res.decision)
+                rec = {
+                    "founder_id": fid,
+                    "x": round(float(item["x"]), 1),
+                    "y": round(float(item["y"]), 1),
+                    "decision": vdec,
+                    "reviewed": False,
+                    "is_doublet": bool(item.get("is_doublet")),
+                    "initial_count": int(item.get("initial_count", 1)),
+                    "baseline_frame": 0,
+                    "last_single_frame": res.lower_frame if vdec == "divided" else None,
+                    "division_frame": res.upper_frame if vdec == "divided" else None,
+                    "last_valid_frame": res.last_identity_frame,
+                    "event_frame": res.event_frame,
+                    "tracking_end_reason": res.tracking_end_reason,
+                    "pi_status": res.pi_status,
+                    "pi_0": res.pi_0,
+                    "pi_max": res.pi_max,
+                    "pi_last": res.pi_last,
+                    "area0": res.area0,
+                    "max_area": res.max_area,
+                    "last_area": res.last_area,
+                    "growth_ratio": res.growth_ratio,
+                    "elongation_ratio": res.elongation_ratio,
+                }
+                records.append(rec)
+                for lbl in item.get("label_ids", ()):
+                    assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
+                for f_idx, lbls in (res.frame_labels or {}).items():
+                    if 0 <= int(f_idx) < len(frames):
+                        for lbl in lbls:
+                            assigned_labels_by_frame[int(f_idx)][int(lbl)].append(rec_idx)
+                metric_rows.append({
+                    "pos": pos,
+                    "condition": entry.get("strain", ""),
+                    "founder_id": fid,
+                    "decision": res.decision,
+                    "event_frame": res.event_frame,
+                    "area0": res.area0,
+                    "max_area": res.max_area,
+                    "growth_ratio": res.growth_ratio,
+                    "elongation_ratio": res.elongation_ratio,
+                    "pi_0": res.pi_0,
+                    "pi_max": res.pi_max,
+                })
+
+            for ex_idx, ex in enumerate(excluded_items, start=1):
+                rec_idx = len(records)
+                records.append({
+                    "founder_id": f"E{ex_idx}",
+                    "x": round(float(ex["x"]), 1),
+                    "y": round(float(ex["y"]), 1),
+                    "decision": "excluded",
+                    "reviewed": False,
+                    "is_doublet": False,
+                    "baseline_frame": 0,
+                    "event_frame": 0,
+                    "excluded_reason": ex.get("reason", "excluded"),
+                })
+                for lbl in ex.get("label_ids", ()):
+                    assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
+
+            total_founders += len(records)
+
+            def overlays(idx, lbl_seq=labels_seq, own=assigned_labels_by_frame):
+                labels = lbl_seq[idx]
+                owners = own[idx]
+                assigned = defaultdict(list)
+                unassigned = []
+                for lbl, polys in _label_polygons(labels):
+                    if lbl in owners:
+                        for r_idx in owners[lbl]:
+                            assigned[r_idx].extend(polys)
+                    else:
+                        unassigned.extend(polys)
+                return dict(assigned), unassigned, labels
+
+            _write_position(
+                root,
+                entry,
+                times,
+                records,
+                sources,
+                overlays,
+                tracking={
+                    "frames": frames,
+                    "structure_channel": structure,
+                    "preset": "founder_v2",
+                },
+            )
+            entries_out.append(entry)
+        _write_json(root / "positions.json", entries_out)
+
+    if metric_rows:
+        fieldnames = list(dict.fromkeys(k for r in metric_rows for k in r.keys()))
+        with metrics_out.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(metric_rows)
+
+    return {
+        "preset": "founder_v2",
+        "cache_dir": str(out_dir),
+        "positions": len(entries_out),
+        "total_founders": total_founders,
+        "metrics_csv": str(metrics_out) if metric_rows else None,
+    }
+
+
+register_preset(
+    "raw_viewer",
+    _run_raw_viewer,
+    description="Build an instant Position Viewer cache directly from raw TIFFs + position map (no ML).",
+)
+register_preset(
+    "colony_fluorescence",
+    _run_colony_fluorescence,
+    description="Segment colonies per frame, export colony_fluorescence.csv, and overlay colony masks.",
+)
+register_preset(
+    "founder_v2",
+    _run_founder_v2,
+    description="Run FieldTracker founder lag-time & fate calling with full viewer overlays + Explorer metrics.",
+    requires_masks=True,
+)
+
+
+def validate_onboarding(
+    raw_dir: str | Path,
+    position_map: str | Path | None = None,
+    *,
+    file_pattern: str | None = None,
+    structure_channel: str | None = None,
+    frame_interval_s: float | None = None,
+) -> dict[str, Any]:
+    """Validate raw TIFFs against an optional position map before running presets."""
+    discovery = discover_raw_experiment(
+        raw_dir,
+        file_pattern=file_pattern,
+        structure_channel=structure_channel,
+        frame_interval_s=frame_interval_s,
+    )
+    discovered_set = set(discovery["fields"])
+    if position_map is not None:
+        mapped = load_position_map(position_map)
+        mapped_set = {e["pos"] for e in mapped}
+        missing_in_raw = sorted(mapped_set - discovered_set, key=natural_key)
+        unmapped_in_raw = sorted(discovered_set - mapped_set, key=natural_key)
+        entries = [e for e in mapped if e["pos"] in discovered_set]
+    else:
+        entries = [
+            {"pos": pos, "strain": "", "label": f"Pos {pos}"}
+            for pos in discovery["fields"]
+        ]
+        missing_in_raw = []
+        unmapped_in_raw = []
+
+    return {
+        "ok": len(entries) > 0 and not missing_in_raw,
+        "raw_root": discovery["raw_root"],
+        "structure_channel": discovery["structure_channel"],
+        "channels": discovery["channels"],
+        "discovered_positions": discovery["fields"],
+        "selected_entries": entries,
+        "missing_in_raw": missing_in_raw,
+        "unmapped_in_raw": unmapped_in_raw,
+        "used_micromanager_metadata": discovery["used_micromanager_metadata"],
+        "discovery": discovery,
+    }
+
+
+def run_onboarding(
+    raw_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    position_map: str | Path | None = None,
+    presets: list[str] | tuple[str, ...] = ("raw_viewer",),
+    file_pattern: str | None = None,
+    structure_channel: str | None = None,
+    frame_interval_s: float | None = None,
+    masks_dir: str | Path | None = None,
+    use_omnipose: bool = True,
+    allow_threshold_fallback: bool = False,
+) -> dict[str, Any]:
+    """Validate inputs, run chosen analysis preset(s), and initialize reviews.sqlite."""
+    raw_root = Path(raw_dir).resolve()
+    dest = Path(out_dir).resolve()
+    if dest == raw_root or dest.is_relative_to(raw_root):
+        raise ValueError("Output directory must be outside the raw acquisition folder")
+
+    preset_list = list(dict.fromkeys(presets))
+    if not preset_list:
+        raise ValueError("Select at least one preset")
+    for name in preset_list:
+        if name not in PRESETS:
+            raise ValueError(f"Unknown preset {name!r}. Available: {', '.join(PRESETS)}")
+
+    check = validate_onboarding(
+        raw_root,
+        position_map=position_map,
+        file_pattern=file_pattern,
+        structure_channel=structure_channel,
+        frame_interval_s=frame_interval_s,
+    )
+    if check["missing_in_raw"]:
+        raise ValueError(
+            f"Position map references positions not found in raw folder: {check['missing_in_raw']}"
+        )
+    if not check["selected_entries"]:
+        raise ValueError("No matching positions to process")
+
+    dest.mkdir(parents=True, exist_ok=True)
+    reviews_db = dest / "reviews.sqlite"
+    StandaloneReviewStore(reviews_db)
+
+    results = {}
+    primary_cache_dir = None
+    primary_metrics_csv = None
+    for name in preset_list:
+        cache_dir = dest / ("cache" if len(preset_list) == 1 else f"cache_{name}")
+        ctx = {
+            "raw_dir": raw_root,
+            "out_dir": dest,
+            "cache_dir": cache_dir,
+            "entries": check["selected_entries"],
+            "discovery": check["discovery"],
+            "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
+            "use_omnipose": use_omnipose,
+            "allow_threshold_fallback": allow_threshold_fallback,
+        }
+        res = PRESETS[name].runner(ctx)
+        results[name] = res
+        primary_cache_dir = res.get("cache_dir") or primary_cache_dir
+        if res.get("metrics_csv"):
+            primary_metrics_csv = res["metrics_csv"]
+
+    serve_cmd = [
+        sys.executable, "-m", "microscopy.position_viewer", "serve",
+        "--cache-dir", str(primary_cache_dir),
+        "--reviews-db", str(reviews_db),
+    ]
+    if primary_metrics_csv:
+        serve_cmd.extend(["--metrics-csv", str(primary_metrics_csv)])
+
+    manifest = {
+        "raw_root": str(raw_root),
+        "out_dir": str(dest),
+        "position_map": str(Path(position_map).resolve()) if position_map else None,
+        "presets": preset_list,
+        "structure_channel": check["structure_channel"],
+        "channels": check["channels"],
+        "positions": [e["pos"] for e in check["selected_entries"]],
+        "unmapped_in_raw": check["unmapped_in_raw"],
+        "reviews_db": str(reviews_db),
+        "primary_cache_dir": primary_cache_dir,
+        "results": results,
+        "serve_command": serve_cmd,
+    }
+    _write_json(dest / "onboarding_manifest.json", manifest)
+    return manifest
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("presets", help="List available analysis presets")
+
+    val = sub.add_parser("validate", help="Validate a raw TIFF folder and optional position map")
+    val.add_argument("--raw-dir", type=Path, required=True)
+    val.add_argument("--position-map", type=Path)
+    val.add_argument("--file-pattern")
+    val.add_argument("--structure-channel")
+    val.add_argument("--frame-interval-s", type=float)
+
+    run = sub.add_parser("run", help="Ingest raw TIFFs + position map and build viewer cache(s)")
+    run.add_argument("--raw-dir", type=Path, required=True)
+    run.add_argument("--out-dir", type=Path, required=True)
+    run.add_argument("--position-map", type=Path, help="Free-form CSV, TSV, or JSON position→condition map")
+    run.add_argument("--preset", action="append", dest="presets",
+                     help="Analysis preset to run (repeatable; default: raw_viewer)")
+    run.add_argument("--file-pattern")
+    run.add_argument("--structure-channel")
+    run.add_argument("--frame-interval-s", type=float)
+    run.add_argument("--masks-dir", type=Path, help="Optional folder of precomputed label masks")
+    run.add_argument("--allow-threshold-fallback", action="store_true",
+                     help="Allow simple phase thresholding if Omnipose is unavailable for founder_v2")
+
+    args = parser.parse_args(argv)
+    if args.command == "presets":
+        for p in list_presets():
+            print(f"{p['name']:22s}  {p['description']}")
+        return
+    if args.command == "validate":
+        res = validate_onboarding(
+            args.raw_dir,
+            position_map=args.position_map,
+            file_pattern=args.file_pattern,
+            structure_channel=args.structure_channel,
+            frame_interval_s=args.frame_interval_s,
+        )
+        printable = {k: v for k, v in res.items() if k != "discovery"}
+        print(json.dumps(printable, indent=2))
+        if not res["ok"]:
+            sys.exit(2)
+        return
+    manifest = run_onboarding(
+        args.raw_dir,
+        args.out_dir,
+        position_map=args.position_map,
+        presets=args.presets or ["raw_viewer"],
+        file_pattern=args.file_pattern,
+        structure_channel=args.structure_channel,
+        frame_interval_s=args.frame_interval_s,
+        masks_dir=args.masks_dir,
+        allow_threshold_fallback=args.allow_threshold_fallback,
+    )
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()

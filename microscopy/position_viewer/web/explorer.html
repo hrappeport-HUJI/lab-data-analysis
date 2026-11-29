@@ -118,9 +118,9 @@ td.name { font-family: var(--sans); font-size: 12px; }
 
 <section class="review-bar" id="review-bar" aria-label="Review status and mode" hidden>
   <div class="seg" id="review-mode-seg" role="group" aria-label="Review dataset mode">
-    <button type="button" data-review-mode="adjudicated" aria-pressed="true">Adjudicated</button>
-    <button type="button" data-review-mode="raw" aria-pressed="false">Raw automated</button>
-    <button type="button" data-review-mode="reviewed_only" aria-pressed="false">Reviewed only</button>
+    <button type="button" data-review-mode="adjudicated" aria-pressed="true" title="Human reviews override automated calls; unreviewed founders keep automated calls">With reviews</button>
+    <button type="button" data-review-mode="raw" aria-pressed="false" title="Original automated pipeline calls before human reviews">Raw automated</button>
+    <button type="button" data-review-mode="reviewed_only" aria-pressed="false" title="Show only founders that have been reviewed by a human">Reviewed only</button>
   </div>
   <span class="review-stat" id="review-coverage"></span>
   <span class="review-stat" id="review-agreement"></span>

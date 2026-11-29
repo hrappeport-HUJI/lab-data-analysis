@@ -85,6 +85,31 @@ def _write_channel(folder, channel, frames, load, shape, first=None):
             _write_json(folder / f"{channel}-{frame}-hist.json", [values.tolist(), counts[values].tolist()])
 
 
+def _anchors_from_assigned_frame(previous, assigned):
+    for i, polys in assigned.items():
+        if polys and polys[0]:
+            previous[int(i)] = np.mean(polys[0], axis=0).round(1).tolist()
+    return previous.copy()
+
+
+def write_anchors_index(folder):
+    """Precompute anchors.json for an existing cached position folder."""
+    folder = Path(folder)
+    tracking_path = folder / "tracking.json"
+    if not tracking_path.is_file():
+        raise FileNotFoundError(f"Missing tracking.json in {folder}")
+    data = json.loads(tracking_path.read_bytes())
+    previous = [[rec["x"], rec["y"]] for rec in data["records"]]
+    anchors = []
+    for frame in range(len(data["times"])):
+        a_path = folder / f"a-{frame}.json"
+        assigned = json.loads(a_path.read_bytes()) if a_path.is_file() else {}
+        anchors.append(_anchors_from_assigned_frame(previous, assigned))
+    out = folder / "anchors.json"
+    _write_json(out, anchors)
+    return out
+
+
 def _write_position(root, entry, times, records, channels, overlays, colony_masks=None,
                     tracking=None):
     folder = root / entry["pos"]
@@ -102,6 +127,8 @@ def _write_position(root, entry, times, records, channels, overlays, colony_mask
 
     byte_width = (width + 7) // 8
     empty_mask = bytes(height * byte_width)
+    previous = [[rec["x"], rec["y"]] for rec in records]
+    anchors = []
     with ExitStack() as stack:
         packed = _array_stream(stack, folder / "colony.npy", np.dtype("u1"),
                                (len(times), height, byte_width))
@@ -118,6 +145,8 @@ def _write_position(root, entry, times, records, channels, overlays, colony_mask
                 packed.write(np.packbits(mask != 0, axis=-1).tobytes())
             _write_json(folder / f"a-{frame}.json", assigned)
             _write_json(folder / f"u-{frame}.json", unassigned)
+            anchors.append(_anchors_from_assigned_frame(previous, assigned))
+    _write_json(folder / "anchors.json", anchors)
     _write_json(folder / "channels.json", {name: frames for name, (frames, _) in channels.items()})
     _write_json(folder / "tracking.json", dict(
         tracking or {}, times=times, records=records, height=height, width=width,

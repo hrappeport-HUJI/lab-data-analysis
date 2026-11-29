@@ -22,6 +22,8 @@ def main(argv=None):
     serve.add_argument("--project-dir", type=Path,
                        help="Optional microscopy project directory to persist reviews to reviews.sqlite")
     serve.add_argument("--run-id", help="Run ID within --project-dir (defaults to latest run)")
+    serve.add_argument("--reviews-db", type=Path,
+                       help="Standalone SQLite file to persist reviews for caches without a --project-dir")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8896)
     serve.add_argument("--allow-client", action="append", default=[], metavar="IP_OR_CIDR")
@@ -44,7 +46,7 @@ def main(argv=None):
             raise ValueError("--port must be between 0 and 65535")
         with FastThreadingHTTPServer(
             args.cache_dir, positions_file=args.positions_file, metrics_csv=args.metrics_csv,
-            project_dir=args.project_dir, run_id=args.run_id,
+            project_dir=args.project_dir, run_id=args.run_id, reviews_db=args.reviews_db,
             host=args.host, port=args.port,
             allow_clients=args.allow_client, no_auth=args.no_auth,
         ) as server:

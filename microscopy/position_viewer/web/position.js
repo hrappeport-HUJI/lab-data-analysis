@@ -427,6 +427,7 @@ function overlays(id, assigned, unassigned, box) {
           el,
         );
     }
+    let chosenOverlay = null;
     for (const [idx, polys] of Object.entries(assigned)) {
       const i = Number(idx),
         r = record(i),
@@ -436,9 +437,14 @@ function overlays(id, assigned, unassigned, box) {
             : r.decision === "excluded"
               ? tones.exclusion
               : `hsl(${(i * 137.508) % 360},83%,67%)`;
-      if ($("outlines").checked)
-        for (const p of polys)
-          polygon(p, i === chosen ? "white" : color, i === chosen ? lw + 1.0 : lw, r.decision === "excluded");
+      if ($("outlines").checked) {
+        if (i === chosen) {
+          chosenOverlay = { polys, color, excluded: r.decision === "excluded" };
+        } else {
+          for (const p of polys)
+            polygon(p, color, lw, r.decision === "excluded");
+        }
+      }
       if ($("ids").checked) {
         const [a, b] = anchor(i, assigned);
         svg(
@@ -455,6 +461,12 @@ function overlays(id, assigned, unassigned, box) {
           },
           el,
         ).textContent = r.founder_id;
+      }
+    }
+    if (chosenOverlay) {
+      for (const p of chosenOverlay.polys) {
+        polygon(p, "#ffffff", lw + 2.8, false);
+        polygon(p, chosenOverlay.color, lw + 0.4, chosenOverlay.excluded);
       }
     }
     if ($("events").checked)
@@ -475,24 +487,6 @@ function overlays(id, assigned, unassigned, box) {
             el,
           );
         }
-    if (chosen != null && meta.records[chosen]) {
-      const pt = anchor(chosen, assigned);
-      if (pt) {
-        svg(
-          "circle",
-          {
-            cx: pt[0],
-            cy: pt[1],
-            r: (whole ? 14 : 18) * unit,
-            fill: "none",
-            stroke: "#89decb",
-            "stroke-width": Math.max(1.8, lw) * unit,
-            "stroke-dasharray": 5 * unit + " " + 3 * unit,
-          },
-          el,
-        );
-      }
-    }
   }
   if (whole)
     svg(
@@ -723,12 +717,17 @@ async function jump(e) {
   editing = false;
   reviewConflict = null;
   f = e.t;
-  const id = ++epoch,
-    assigned = await get("a", { f });
-  if (meta !== m || id !== epoch) return;
-  [cx, cy] = anchor(e.i, assigned);
+  const cachedPt = meta?.anchors?.[f]?.[e.i];
+  if (cachedPt) {
+    [cx, cy] = cachedPt;
+  } else {
+    const id = ++epoch,
+      assigned = await get("a", { f });
+    if (meta !== m || id !== epoch) return;
+    [cx, cy] = anchor(e.i, assigned);
+  }
   card();
-  highlightSelectedEvent();
+  highlightSelectedEvent(true);
   notifyExplorerSelection();
   await render();
 }
@@ -871,10 +870,10 @@ function updateReviewHint() {
   if (!hint) return;
   if (meta?.review_enabled) {
     hint.textContent = "Saved to SQLite · rev " + (meta.review_revision ?? 0);
-    hint.title = "Reviews save to reviews.sqlite in the bound microscopy project";
+    hint.title = "Reviews save to SQLite and persist across restarts";
   } else {
     hint.textContent = "Review edits are temporary";
-    hint.title = "Start viewer with --project-dir to persist reviews to reviews.sqlite";
+    hint.title = "Start viewer with --reviews-db or --project-dir to persist reviews to SQLite";
   }
 }
 function notifyExplorerReviewUpdated(revision) {
@@ -929,6 +928,14 @@ function defaultIntervalFor(r, canonical) {
     lo = Math.max(base, mf - 1);
   }
   return [lo, up];
+}
+function defaultEventFrameFor(r, outcomeLabel) {
+  const mf = maxFrame();
+  const base = Number.isInteger(r.baseline_frame) ? r.baseline_frame : 0;
+  if (outcomeLabel === "division") {
+    return clamp(r.division_frame ?? f, Math.min(mf, base + 1), mf);
+  }
+  return clamp(r.last_valid_frame ?? f, base, Math.max(base, mf - 1));
 }
 async function submitReviewPayload(payload, { advanceNext = false } = {}) {
   if (!meta?.review_enabled || reviewSaving) return false;
@@ -990,46 +997,56 @@ function card() {
         : type === "loss"
           ? r.tracking_end_reason
           : "");
-  function line(tag, text) {
+  function line(tag, text, parent = el) {
     const p = document.createElement(tag);
     p.textContent = text;
-    el.append(p);
+    parent.append(p);
     return p;
   }
-  const head = line("strong", "Founder " + r.founder_id + (r.is_doublet ? " (doublet)" : ""));
+
+  const headRow = document.createElement("div");
+  headRow.className = "card-head";
+  line("strong", "Founder " + r.founder_id + (r.is_doublet ? " (doublet)" : ""), headRow);
   const pill = document.createElement("span");
   pill.className = "review-pill" + (persisted ? " persisted" : "");
   pill.textContent = persisted ? "SQLite" : "temp";
-  head.append(pill);
+  headRow.append(pill);
+  const closeBtn = button(
+    "×",
+    () => {
+      chosen = null;
+      editing = false;
+      reviewConflict = null;
+      card();
+      highlightSelectedEvent();
+      notifyExplorerSelection();
+      repaintOverlaysOnly();
+    },
+    headRow,
+  );
+  closeBtn.className = "card-close";
+  closeBtn.title = "Close review card";
+  closeBtn.ariaLabel = "Close review card";
+  el.append(headRow);
 
   line(
     "p",
-    (type === "exclusion" ? "Excluded" : r.is_doublet ? "Included (doublet pair)" : "Included") +
-      " · " +
-      (r.reviewed ? "reviewed" : "unreviewed") +
-      (r.review_actor ? " by " + r.review_actor : ""),
-  );
-  line(
-    "p",
     type +
-      (type === "division"
-        ? " · frames " + r.last_single_frame + " → " + r.division_frame
-        : when(r) != null
-          ? " · frame " + when(r)
-          : ""),
+      (when(r) != null ? " · f " + when(r) : "") +
+      " · " +
+      (r.reviewed ? "reviewed" : "unreviewed"),
   );
   if (r.raw_decision && r.raw_decision !== r.decision) {
-    line("p", "Auto call: " + (outcomes[r.raw_decision] || r.raw_decision));
+    line("p", "Auto: " + (outcomes[r.raw_decision] || r.raw_decision));
   }
-  if (r.pi_override || (r.pi_status && r.pi_status !== "none")) {
-    line("p", "PI: " + (r.pi_override ? r.pi_override + " (human)" : r.pi_status));
-  }
+  if (r.note) line("p", "Comment: " + r.note);
   if (Array.isArray(r.failure_tags) && r.failure_tags.length) {
     line("p", "Tags: " + r.failure_tags.map((t) => (t === r.primary_tag ? "★ " + t : t)).join(", "));
   }
-  if (reason) line("p", (type === "exclusion" ? "Exclusion reason: " : "Reason: ") + reason);
-  if (r.note) line("p", "Note: " + r.note);
-  if (r.confidence) line("p", "Confidence · " + r.confidence);
+  if (r.pi_override) {
+    line("p", "PI: " + r.pi_override + " (human)");
+  }
+  if (reason) line("p", "Reason: " + reason);
 
   if (reviewConflict) {
     const box = document.createElement("div");
@@ -1074,69 +1091,60 @@ function card() {
   const select = document.createElement("select");
   options(select, choices);
   select.value = choices.includes(type) ? type : "no division";
-  function field(label, input) {
+  function field(label, input, parent = el) {
     const l = document.createElement("label");
     l.append(label + " ", input);
-    el.append(l);
+    parent.append(l);
     return l;
   }
   field("Outcome", select);
 
-  const [defLo, defUp] = defaultIntervalFor(r, select.value === "division" ? "division" : "lost");
-  const loWrap = document.createElement("div");
-  loWrap.className = "frame-row";
-  const loIn = document.createElement("input");
-  loIn.type = "number";
-  loIn.min = String(r.baseline_frame ?? 0);
-  loIn.max = String(maxFrame());
-  loIn.value = String(defLo);
-  const loHere = button("Here", () => {
-    loIn.value = String(f);
-  }, loWrap);
-  loHere.title = "Set last-certain frame to current viewer frame";
-  loWrap.prepend(loIn);
-  const loLabel = field("Last certain frame", loWrap);
+  let frameTouched = false;
+  const evWrap = document.createElement("div");
+  evWrap.className = "frame-row";
+  const evIn = document.createElement("input");
+  evIn.type = "number";
+  evIn.min = String(r.baseline_frame ?? 0);
+  evIn.max = String(maxFrame());
+  evIn.value = String(defaultEventFrameFor(r, select.value));
+  evIn.oninput = () => {
+    frameTouched = true;
+  };
+  const evHere = button(
+    "Here",
+    () => {
+      evIn.value = String(f);
+      frameTouched = true;
+    },
+    evWrap,
+  );
+  evHere.title = "Set event frame to current viewer frame";
+  evWrap.prepend(evIn);
+  const evLabel = field("Event frame", evWrap);
 
-  const upWrap = document.createElement("div");
-  upWrap.className = "frame-row";
-  const upIn = document.createElement("input");
-  upIn.type = "number";
-  upIn.min = String(r.baseline_frame ?? 0);
-  upIn.max = String(maxFrame());
-  upIn.value = String(defUp);
-  const upHere = button("Here", () => {
-    upIn.value = String(f);
-  }, upWrap);
-  upHere.title = "Set event frame to current viewer frame";
-  upWrap.prepend(upIn);
-  const upLabel = field("Event frame", upWrap);
+  const noteBox = document.createElement("textarea");
+  noteBox.rows = 2;
+  noteBox.value = r.note || "";
+  noteBox.placeholder = "Optional comment…";
+  field("Comment", noteBox);
 
-  const fullWin = document.createElement("input");
-  fullWin.type = "checkbox";
-  fullWin.checked = true;
-  const fullWinLabel = field("Identity verified across full movie", fullWin);
-
-  const doubletSel = document.createElement("select");
-  doubletSel.add(new Option("Auto (" + (r.is_doublet ? "doublet" : "singlet") + ")", "auto"));
-  doubletSel.add(new Option("Singlet (override)", "singlet"));
-  doubletSel.add(new Option("Doublet (override)", "doublet"));
-  doubletSel.value =
-    r.doublet_override === true ? "doublet" : r.doublet_override === false ? "singlet" : "auto";
-  field("Founder type", doubletSel);
-
-  const piSel = document.createElement("select");
-  piSel.add(new Option("Auto (" + (r.raw_pi_status || r.pi_status || "none") + ")", "auto"));
-  for (const choice of meta?.pi_override_choices || DEFAULT_PI_CHOICES) {
-    piSel.add(new Option(choice, choice));
-  }
-  piSel.value = r.pi_override || "auto";
-  field("PI signal", piSel);
+  // Optional advanced fields tucked inside a collapsed <details>
+  const more = document.createElement("details");
+  more.className = "review-more";
+  const summary = document.createElement("summary");
+  const advCount =
+    (Array.isArray(r.failure_tags) ? r.failure_tags.length : 0) +
+    (r.doublet_override != null ? 1 : 0) +
+    (r.pi_override ? 1 : 0);
+  summary.textContent =
+    "More (tags, doublet, PI)" + (advCount ? " · " + advCount + " set" : "");
+  more.append(summary);
 
   const selectedTags = [...(Array.isArray(r.failure_tags) ? r.failure_tags : [])];
   let primaryTag = r.primary_tag || selectedTags[0] || null;
   const tagTitle = document.createElement("label");
   tagTitle.textContent = "Failure-mode tags (first = ★ primary)";
-  el.append(tagTitle);
+  more.append(tagTitle);
   const chipBox = document.createElement("div");
   chipBox.className = "tag-chips";
   const renderChips = () => {
@@ -1163,30 +1171,55 @@ function card() {
     }
   };
   renderChips();
-  el.append(chipBox);
+  more.append(chipBox);
+
+  const doubletSel = document.createElement("select");
+  doubletSel.add(new Option("Auto (" + (r.is_doublet ? "doublet" : "singlet") + ")", "auto"));
+  doubletSel.add(new Option("Singlet (override)", "singlet"));
+  doubletSel.add(new Option("Doublet (override)", "doublet"));
+  doubletSel.value =
+    r.doublet_override === true ? "doublet" : r.doublet_override === false ? "singlet" : "auto";
+  field("Founder type", doubletSel, more);
+
+  const piSel = document.createElement("select");
+  piSel.add(new Option("Auto (" + (r.raw_pi_status || r.pi_status || "none") + ")", "auto"));
+  for (const choice of meta?.pi_override_choices || DEFAULT_PI_CHOICES) {
+    piSel.add(new Option(choice, choice));
+  }
+  piSel.value = r.pi_override || "auto";
+  field("PI signal", piSel, more);
 
   const reasonBox = document.createElement("input");
   reasonBox.type = "text";
   reasonBox.value = reason || "";
-  field("Reason / exclusion", reasonBox);
-
-  const noteBox = document.createElement("textarea");
-  noteBox.value = r.note || "";
-  noteBox.placeholder = "Optional short note…";
-  field("Note", noteBox);
+  field("Exclusion / reason", reasonBox, more);
+  el.append(more);
 
   const syncOutcomeFields = () => {
     const v = select.value;
-    const needInterval = v === "division" || v === "loss";
-    loLabel.hidden = !needInterval;
-    upLabel.hidden = !needInterval;
-    fullWinLabel.hidden = v !== "no division";
+    const needFrame = v === "division" || v === "loss";
+    evLabel.hidden = !needFrame;
+    if (needFrame && !frameTouched) {
+      evIn.value = String(defaultEventFrameFor(r, v));
+    }
   };
   select.onchange = syncOutcomeFields;
   syncOutcomeFields();
 
   const applyEdit = async (advanceNext) => {
     const v = select.value;
+    const mf = maxFrame();
+    const base = Number.isInteger(r.baseline_frame) ? r.baseline_frame : 0;
+    const rawEv = Number(evIn.value);
+    const ev = Number.isFinite(rawEv) ? Math.round(rawEv) : f;
+    let lo, up;
+    if (v === "division") {
+      up = clamp(ev, Math.min(mf, base + 1), mf);
+      lo = Math.max(base, up - 1);
+    } else if (v === "loss") {
+      lo = clamp(ev, base, Math.max(base, mf - 1));
+      up = Math.min(mf, lo + 1);
+    }
     const doubletOverride =
       doubletSel.value === "doublet" ? true : doubletSel.value === "singlet" ? false : null;
     const piOverride = piSel.value === "auto" ? null : piSel.value;
@@ -1203,20 +1236,18 @@ function card() {
         note: noteBox.value.trim() || undefined,
       };
       if (v === "division" || v === "loss") {
-        payload.lower_frame_idx = Number(loIn.value);
-        payload.upper_frame_idx = Number(upIn.value);
+        payload.lower_frame_idx = lo;
+        payload.upper_frame_idx = up;
       } else if (v === "no division") {
-        payload.full_window_verified = fullWin.checked;
+        payload.full_window_verified = true;
       }
       await submitReviewPayload(payload, { advanceNext });
       return;
     }
-    const lo = clamp(Number(loIn.value) || 0, 0, maxFrame());
-    const up = clamp(Number(upIn.value) || f, 0, maxFrame());
     r.decision = Object.keys(outcomes).find((k) => outcomes[k] === v);
     if (v === "division") {
       r.division_frame = up;
-      r.last_single_frame = Math.min(lo, Math.max(0, up - 1));
+      r.last_single_frame = lo;
     }
     if (v === "loss") r.last_valid_frame = lo;
     if (doubletOverride !== null) r.is_doublet = doubletOverride;
@@ -1779,7 +1810,7 @@ function interactions(id) {
           editing = false;
           reviewConflict = null;
           card();
-          highlightSelectedEvent();
+          highlightSelectedEvent(true);
           notifyExplorerSelection();
           repaintOverlaysOnly();
         }
@@ -1828,7 +1859,7 @@ function highlightSelectedEvent(scrollList = false) {
     if (match) active = btn;
   }
   if (scrollList && active) {
-    active.scrollIntoView({ block: "nearest" });
+    active.scrollIntoView({ block: "center" });
   }
 }
 function notifyExplorerSelection() {
@@ -1889,6 +1920,9 @@ async function focusFounder(req) {
   const posSelect = $("pos");
   const hasOption = Array.from(posSelect.options).some((opt) => opt.value === targetPos);
   if (!hasOption) return;
+  if (req.scroll !== false) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
   if (!$("review").checked) {
     $("review").checked = true;
     document.body.classList.remove("raw");
@@ -1916,19 +1950,21 @@ async function focusFounder(req) {
   editing = false;
   reviewConflict = null;
   factor = Math.max(factor, 4);
-  const m = meta;
-  const id = ++epoch;
-  const assigned = await get("a", { f });
-  if (mySeq !== focusSeq || meta !== m || id !== epoch) return;
-  const pt = anchor(idx, assigned);
-  if (pt) [cx, cy] = pt;
+  const cachedPt = meta?.anchors?.[f]?.[idx];
+  if (cachedPt) {
+    [cx, cy] = cachedPt;
+  } else {
+    const m = meta;
+    const id = ++epoch;
+    const assigned = await get("a", { f });
+    if (mySeq !== focusSeq || meta !== m || id !== epoch) return;
+    const pt = anchor(idx, assigned);
+    if (pt) [cx, cy] = pt;
+  }
   card();
   highlightSelectedEvent(true);
   notifyExplorerSelection();
   await render();
-  if (req.scroll !== false) {
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
 }
 function setupExplorerBridge() {
   const jumpBtn = $("to-explorer");
