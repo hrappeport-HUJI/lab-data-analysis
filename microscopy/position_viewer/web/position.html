@@ -6,7 +6,8 @@
   <link rel="stylesheet" href="/position.css" />
   <div class="viewer-shell">
     <header>
-      <h1>Position viewer</h1>
+      <a id="hub-link" class="hub-back" href="/hub" hidden>← Lab Hub</a>
+      <h1 id="viewer-title">Position viewer</h1>
       <select id="pos" aria-label="Position"></select>
       <button id="to-explorer" type="button" title="Jump to interactive 2D scatter plot &amp; histograms below">Data explorer ↓</button>
       <span class="spacer"></span>
@@ -148,7 +149,7 @@
     </footer>
   </div>
   <section id="data-explorer" aria-label="Founder Data Explorer">
-    <iframe id="explorer-frame" src="/data-explorer" title="Founder Data Explorer"></iframe>
+    <iframe id="explorer-frame" src="data-explorer" title="Founder Data Explorer"></iframe>
   </section>
   <section id="bc" hidden>
     <h2>

@@ -1,5 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
+const BASE_PREFIX = (window.location.pathname.match(/^(\/exp\/[^/]+)/) || ["", ""])[1];
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const palettes = ["grey", "red", "green", "fire", "HiLo"];
 let channels = [];
@@ -178,7 +179,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS)
 }
 async function get(route, args = {}, binary = false, opts = {}) {
   const url =
-    "/position-data/" + route + "?" + new URLSearchParams({ pos, ...args });
+    BASE_PREFIX + "/position-data/" + route + "?" + new URLSearchParams({ pos, ...args });
   if (!opts.bypassCache && cache.has(url)) {
     const hit = cache.get(url);
     cache.delete(url);
@@ -196,7 +197,7 @@ async function get(route, args = {}, binary = false, opts = {}) {
 }
 async function postReview(payload) {
   const r = await fetchWithTimeout(
-    "/position-data/review",
+    BASE_PREFIX + "/position-data/review",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -866,6 +867,15 @@ function sidebar() {
   card();
 }
 function updateReviewHint() {
+  const hubLink = $("hub-link");
+  if (hubLink) {
+    hubLink.hidden = !(BASE_PREFIX || meta?.hub_enabled);
+  }
+  const titleEl = $("viewer-title");
+  if (titleEl && meta?.experiment_name) {
+    titleEl.textContent = meta.experiment_name;
+    document.title = meta.experiment_name + " — Position viewer";
+  }
   const hint = $("review-mode-hint");
   if (!hint) return;
   if (meta?.review_enabled) {

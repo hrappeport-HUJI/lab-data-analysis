@@ -43,6 +43,26 @@ h1 {
   font-size: 19px;
   margin: 0 10px 0 0;
 }
+.hub-back {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid #47545e;
+  border-radius: 4px;
+  background: #27323a;
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.hub-back[hidden] {
+  display: none;
+}
+.hub-back:hover {
+  border-color: var(--accent);
+  background: rgba(137, 222, 203, 0.14);
+}
 .spacer {
   flex: 1;
 }

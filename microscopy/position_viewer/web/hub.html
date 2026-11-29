@@ -1,0 +1,1159 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lab Microscopy Hub</title>
+<style>
+:root {
+  --bg: #10151a;
+  --panel: #141a1e;
+  --panel2: #1b2228;
+  --ink: #e1e9ed;
+  --muted: #9eb0bc;
+  --line: #344049;
+  --accent: #89decb;
+  --accent-dim: rgba(137, 222, 203, 0.14);
+  --ok: #69e9ae;
+  --warn: #f0c68a;
+  --info: #7db8ff;
+  --err: #ff6b8b;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font: 13.5px/1.45 var(--sans); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select, textarea {
+  font: inherit;
+  color: var(--ink);
+  background: #222d35;
+  border: 1px solid #45535e;
+  border-radius: 5px;
+  padding: 6px 10px;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary, a.btn.primary {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+button.primary:hover:not(:disabled), a.btn.primary:hover {
+  background: rgba(137, 222, 203, 0.24);
+  text-decoration: none;
+}
+button.danger:hover:not(:disabled) { border-color: var(--err); color: var(--err); }
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid #45535e;
+  border-radius: 5px;
+  background: #222d35;
+  color: var(--ink);
+  font-size: 13px;
+}
+a.btn:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+input[type="checkbox"] { accent-color: var(--accent); }
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 14px 22px;
+  background: var(--panel2);
+  border-bottom: 1px solid var(--line);
+}
+.topbar h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
+.topbar .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.topbar .spacer { flex: 1; }
+.topbar .actions { display: flex; gap: 8px; align-items: center; }
+
+.container { max-width: 1220px; margin: 0 auto; padding: 18px 22px 48px; }
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  margin-bottom: 16px;
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+.chip.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.search-box { margin-left: auto; min-width: 240px; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+  gap: 14px;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.card-head { display: flex; align-items: flex-start; gap: 8px; }
+.card-title { font-size: 15.5px; font-weight: 650; margin: 0; flex: 1; word-break: break-word; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.badge.ready { color: var(--ok); background: rgba(105, 233, 174, 0.12); border-color: rgba(105, 233, 174, 0.35); }
+.badge.running { color: var(--warn); background: rgba(240, 198, 138, 0.12); border-color: rgba(240, 198, 138, 0.35); }
+.badge.queued { color: var(--info); background: rgba(125, 184, 255, 0.12); border-color: rgba(125, 184, 255, 0.35); }
+.badge.failed { color: var(--err); background: rgba(255, 107, 139, 0.12); border-color: rgba(255, 107, 139, 0.35); }
+
+.meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.meta-line code { font-family: var(--mono); color: var(--ink); font-size: 11.5px; }
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  background: #10161b;
+  border: 1px solid #26313a;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.stat-label { font-size: 11px; color: var(--muted); }
+.stat-val { font-family: var(--mono); font-size: 14px; font-weight: 600; }
+.progress-bar {
+  height: 5px;
+  background: #23303a;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 3px;
+}
+.progress-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+
+.preset-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.preset-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #1e2830;
+  border: 1px solid #303d47;
+  color: var(--muted);
+}
+.progress-note { font-size: 12px; color: var(--warn); }
+.error-note { font-size: 12px; color: var(--err); background: rgba(255,107,139,0.08); border: 1px solid rgba(255,107,139,0.3); border-radius: 5px; padding: 6px 8px; word-break: break-word; }
+
+.card-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-top: auto; padding-top: 4px; }
+.card-actions .spacer { flex: 1; }
+
+.empty {
+  text-align: center;
+  padding: 56px 24px;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+}
+.empty h2 { color: var(--ink); margin: 0 0 6px; font-size: 16px; }
+
+/* Modals */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 9, 13, 0.76);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+.modal-backdrop[hidden] { display: none; }
+.modal {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  width: min(920px, 100%);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel2);
+  border-radius: 10px 10px 0 0;
+}
+.modal-head h2 { margin: 0; font-size: 16.5px; flex: 1; }
+.modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+.modal-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel2);
+  border-radius: 0 0 10px 10px;
+}
+.modal-foot .spacer { flex: 1; }
+
+.steps { display: flex; gap: 8px; }
+.step-pill {
+  flex: 1;
+  text-align: center;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #11171c;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.step-pill.active { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); font-weight: 650; }
+.step-pill.done { border-color: rgba(105, 233, 174, 0.4); color: var(--ok); }
+
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+@media (max-width: 680px) { .form-grid { grid-template-columns: 1fr; } }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field.full { grid-column: 1 / -1; }
+.field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.input-row { display: flex; gap: 6px; }
+.input-row input { flex: 1; min-width: 0; }
+
+.browser-box {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #0f1419;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.browser-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.browser-path { font-family: var(--mono); color: var(--accent); flex: 1; word-break: break-all; }
+.browser-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.dir-btn {
+  text-align: left;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  background: #172028;
+  border: 1px solid #2b3842;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dir-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+.scan-banner {
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: rgba(105, 233, 174, 0.08);
+  border: 1px solid rgba(105, 233, 174, 0.32);
+  font-size: 12.5px;
+}
+.warn-banner {
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: rgba(255, 107, 139, 0.1);
+  border: 1px solid rgba(255, 107, 139, 0.35);
+  color: #ffb3c4;
+  font-size: 12.5px;
+}
+
+.map-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.map-table-wrap { max-height: 310px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+table.map-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+table.map-table th {
+  position: sticky;
+  top: 0;
+  background: #1a232b;
+  color: var(--muted);
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+table.map-table td { padding: 4px 6px; border-bottom: 1px solid #232d35; }
+table.map-table td input { width: 100%; padding: 4px 6px; font-size: 12px; background: #141b21; border-color: #303d47; }
+table.map-table td.pos-col { font-family: var(--mono); color: var(--accent); white-space: nowrap; padding-left: 10px; }
+
+.preset-list { display: grid; gap: 8px; }
+.preset-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #11171c;
+  cursor: pointer;
+}
+.preset-card:hover { border-color: var(--accent); }
+.preset-card input { margin-top: 3px; }
+.preset-card .ptitle { font-weight: 600; font-size: 13.5px; }
+.preset-card .pdesc { color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+.report-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.report-box { background: #10161b; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+.report-md {
+  background: #0d1216;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  max-height: 320px;
+  overflow: auto;
+  color: #cdd8df;
+}
+details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div>
+    <h1>Lab Microscopy Hub</h1>
+    <div class="sub" id="hub-subtitle">Loading experiments…</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="actions">
+    <button type="button" id="btn-refresh">Refresh</button>
+    <button type="button" class="primary" id="btn-new">+ New Experiment</button>
+  </div>
+</header>
+
+<main class="container">
+  <div class="filter-bar">
+    <div class="chips" id="owner-chips"></div>
+    <input type="search" id="search-input" class="search-box" placeholder="Search experiments, owner, status…" />
+  </div>
+  <div id="hub-error" class="warn-banner" hidden></div>
+  <div id="exp-grid" class="grid"></div>
+  <div id="exp-empty" class="empty" hidden>
+    <h2>No experiments match</h2>
+    <p>Click <b>+ New Experiment</b> to point the Hub at a folder of microscopy TIFFs.</p>
+  </div>
+</main>
+
+<!-- New Experiment 3-Step Wizard Modal -->
+<div class="modal-backdrop" id="wizard-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+    <div class="modal-head">
+      <h2 id="wiz-title">New Experiment</h2>
+      <button type="button" id="wiz-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="steps">
+        <div class="step-pill active" id="step-ind-1">1. Images &amp; Folder</div>
+        <div class="step-pill" id="step-ind-2">2. Position Map</div>
+        <div class="step-pill" id="step-ind-3">3. Analyses &amp; Run</div>
+      </div>
+      <div id="wiz-error" class="warn-banner" hidden></div>
+
+      <!-- Step 1 -->
+      <section id="wiz-step-1">
+        <div class="form-grid">
+          <div class="field">
+            <label for="wiz-name">Experiment name *</label>
+            <input type="text" id="wiz-name" placeholder="e.g. 2026-04-12 Ampicillin washout" />
+          </div>
+          <div class="field">
+            <label for="wiz-owner">Your name *</label>
+            <input type="text" id="wiz-owner" placeholder="e.g. Bob" />
+          </div>
+          <div class="field full">
+            <label for="wiz-raw-dir">Raw images folder on this PC or external drive *</label>
+            <div class="input-row">
+              <input type="text" id="wiz-raw-dir" placeholder="e.g. F:\MyExperiment_2026-04-12" />
+              <button type="button" id="wiz-browse-toggle">Browse drives</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="browser-box" id="folder-browser" style="margin-top: 10px;">
+          <div class="browser-head">
+            <button type="button" id="fb-root">Drives</button>
+            <button type="button" id="fb-up" disabled>↑ Up</button>
+            <span class="browser-path" id="fb-path">Computer drives</span>
+            <span id="fb-stats" style="color: var(--muted);"></span>
+            <button type="button" class="primary" id="fb-use" disabled>Use this folder</button>
+          </div>
+          <div class="browser-list" id="fb-list"></div>
+        </div>
+
+        <details style="margin-top: 10px;">
+          <summary>Advanced options (custom filenames, frame interval, pre-computed masks)</summary>
+          <div class="form-grid" style="margin-top: 10px;">
+            <div class="field">
+              <label for="wiz-struct-ch">Structure channel (blank = auto Phase/BF)</label>
+              <input type="text" id="wiz-struct-ch" placeholder="e.g. Phase" />
+            </div>
+            <div class="field">
+              <label for="wiz-interval">Frame interval in seconds (blank = from metadata / 300s)</label>
+              <input type="number" id="wiz-interval" step="any" min="0.1" placeholder="e.g. 300" />
+            </div>
+            <div class="field">
+              <label for="wiz-pattern">Filename regex (optional, for non-Micro-Manager TIFFs)</label>
+              <input type="text" id="wiz-pattern" placeholder="(?P<pos>...)_(?P<channel>...)_(?P<frame>\d+)" />
+            </div>
+            <div class="field">
+              <label for="wiz-masks-dir">Pre-computed masks folder (optional)</label>
+              <input type="text" id="wiz-masks-dir" placeholder="Blank = run Omnipose automatically" />
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Step 2 -->
+      <section id="wiz-step-2" hidden>
+        <div class="scan-banner" id="scan-summary"></div>
+        <div class="map-tools" style="margin-top: 10px;">
+          <input type="text" id="bulk-range" placeholder="Pos range (e.g. 0-9 or all)" style="width: 170px;" />
+          <select id="bulk-col" style="width: 130px;"></select>
+          <input type="text" id="bulk-val" placeholder="Value (e.g. Amp 5ug/mL)" style="width: 185px;" />
+          <button type="button" id="bulk-apply">Fill</button>
+          <button type="button" id="btn-add-col">+ Column</button>
+          <button type="button" id="btn-paste-toggle">Paste Excel / CSV</button>
+        </div>
+        <div id="paste-box" hidden style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+          <textarea id="paste-text" rows="5" placeholder="Paste directly from Excel (tab-separated) or CSV with header row, e.g.:&#10;pos,condition,strain,treatment&#10;0,Control,WT,None&#10;1,Ampicillin,WT,5ug/mL"></textarea>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="primary" id="btn-paste-apply">Apply pasted table</button>
+            <button type="button" id="btn-paste-cancel">Cancel</button>
+          </div>
+        </div>
+        <div class="map-table-wrap" style="margin-top: 10px;">
+          <table class="map-table" id="map-table"></table>
+        </div>
+      </section>
+
+      <!-- Step 3 -->
+      <section id="wiz-step-3" hidden>
+        <div class="scan-banner" id="run-summary"></div>
+        <div style="margin-top: 10px; font-weight: 600;">Select analyses to run:</div>
+        <div class="preset-list" id="preset-list" style="margin-top: 6px;"></div>
+        <label style="display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12.5px;">
+          <input type="checkbox" id="wiz-omnipose" checked />
+          Use Omnipose bacterial segmentation (recommended; falls back to thresholding if unavailable)
+        </label>
+      </section>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="wiz-back" hidden>← Back</button>
+      <div class="spacer"></div>
+      <button type="button" id="wiz-cancel">Cancel</button>
+      <button type="button" class="primary" id="wiz-next">Scan Folder →</button>
+      <button type="button" class="primary" id="wiz-submit" hidden>Start Analysis →</button>
+    </div>
+  </div>
+</div>
+
+<!-- Review Report Modal -->
+<div class="modal-backdrop" id="report-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="rep-title">
+    <div class="modal-head">
+      <h2 id="rep-title">Review Report</h2>
+      <button type="button" id="rep-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body" id="rep-body">
+      Loading report…
+    </div>
+    <div class="modal-foot">
+      <a class="btn" id="rep-dl-md" href="#" download>Download Markdown (.md)</a>
+      <a class="btn" id="rep-dl-csv" href="#" download>Download Disagreements (.csv)</a>
+      <div class="spacer"></div>
+      <button type="button" class="primary" id="rep-ok">Close</button>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+let experiments = [];
+let presetsCatalog = [];
+let activeOwner = "All";
+let pollTimer = 0;
+
+// Wizard state
+let wizStep = 1;
+let scanResult = null;
+let mapColumns = ["pos", "condition", "strain", "notes"];
+let mapRows = [];
+let fbCurrentPath = "";
+let fbParentPath = null;
+
+async function apiJson(url, opts = {}) {
+  const r = await fetch(url, { cache: "no-store", ...opts });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error(data.error || `Request failed (${r.status})`);
+  }
+  return data;
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderOwnerChips() {
+  const owners = Array.from(new Set(experiments.map((e) => e.owner || "Lab"))).sort((a, b) => a.localeCompare(b));
+  const box = $("owner-chips");
+  box.replaceChildren();
+  const choices = ["All", ...owners];
+  if (!choices.includes(activeOwner)) activeOwner = "All";
+  for (const name of choices) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (name === activeOwner ? " active" : "");
+    btn.textContent = name === "All" ? `All (${experiments.length})` : name;
+    btn.onclick = () => {
+      activeOwner = name;
+      renderExperiments();
+    };
+    box.append(btn);
+  }
+}
+
+function renderExperiments() {
+  renderOwnerChips();
+  const q = ($("search-input").value || "").trim().toLowerCase();
+  const filtered = experiments.filter((e) => {
+    if (activeOwner !== "All" && (e.owner || "Lab") !== activeOwner) return false;
+    if (!q) return true;
+    const hay = `${e.name} ${e.owner} ${e.status} ${e.id} ${(e.presets || []).join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const runningCount = experiments.filter((e) => e.status === "running" || e.status === "queued").length;
+  $("hub-subtitle").textContent =
+    `${experiments.length} experiment${experiments.length === 1 ? "" : "s"}` +
+    (runningCount ? ` · ${runningCount} processing…` : " · Ready");
+
+  const grid = $("exp-grid");
+  grid.replaceChildren();
+  $("exp-empty").hidden = filtered.length > 0;
+
+  for (const exp of filtered) {
+    const card = document.createElement("article");
+    card.className = "card";
+
+    const revPct = exp.n_founders > 0 ? Math.round((100 * exp.n_reviewed) / exp.n_founders) : 0;
+    const presetHtml = (exp.presets || [])
+      .map((p) => `<span class="preset-tag">${escapeHtml(p)}</span>`)
+      .join("");
+
+    card.innerHTML = `
+      <div class="card-head">
+        <h3 class="card-title">${escapeHtml(exp.name)}</h3>
+        <span class="badge ${escapeHtml(exp.status)}">${escapeHtml(exp.status)}</span>
+      </div>
+      <div class="meta-line">
+        <span>Owner: <b>${escapeHtml(exp.owner || "Lab")}</b></span>
+        <span>Updated: ${escapeHtml(fmtDate(exp.updated_at))}</span>
+      </div>
+      <div class="stats-row">
+        <div>
+          <div class="stat-label">Positions</div>
+          <div class="stat-val">${exp.n_positions || 0}</div>
+        </div>
+        <div>
+          <div class="stat-label">Founders</div>
+          <div class="stat-val">${exp.n_founders || 0}</div>
+        </div>
+        <div>
+          <div class="stat-label">Reviewed</div>
+          <div class="stat-val">${exp.n_reviewed || 0}${exp.n_founders ? ` <small style="color:var(--muted);font-weight:400;">(${revPct}%)</small>` : ""}</div>
+          <div class="progress-bar"><div class="progress-fill" style="width:${revPct}%"></div></div>
+        </div>
+      </div>
+      ${presetHtml ? `<div class="preset-tags">${presetHtml}</div>` : ""}
+      ${exp.status === "running" || exp.status === "queued" ? `<div class="progress-note">${escapeHtml(exp.progress || "Processing…")}</div>` : ""}
+      ${exp.status === "failed" && exp.error ? `<div class="error-note">${escapeHtml(exp.error)}</div>` : ""}
+      <div class="card-actions"></div>
+    `;
+
+    const actions = card.querySelector(".card-actions");
+    if (exp.status === "ready" && exp.viewer_url) {
+      const openLink = document.createElement("a");
+      openLink.className = "btn primary";
+      openLink.href = exp.viewer_url;
+      openLink.textContent = "Open Viewer →";
+      actions.append(openLink);
+
+      if (exp.reviews_db) {
+        const repBtn = document.createElement("button");
+        repBtn.type = "button";
+        repBtn.textContent = "Review Report";
+        repBtn.onclick = () => openReportModal(exp);
+        actions.append(repBtn);
+      }
+    }
+
+    const spacer = document.createElement("div");
+    spacer.className = "spacer";
+    actions.append(spacer);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "danger";
+    delBtn.textContent = "Remove";
+    delBtn.title = "Unregister from Hub (never deletes raw images)";
+    delBtn.onclick = async () => {
+      if (!confirm(`Remove "${exp.name}" from the Lab Hub?\n\nRaw microscopy images on disk will NOT be deleted.`)) {
+        return;
+      }
+      try {
+        await apiJson(`/hub-api/experiments/${encodeURIComponent(exp.id)}`, { method: "DELETE" });
+        await loadExperiments();
+      } catch (err) {
+        showHubError(err.message);
+      }
+    };
+    actions.append(delBtn);
+
+    grid.append(card);
+  }
+}
+
+function showHubError(msg) {
+  const el = $("hub-error");
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = "";
+  } else {
+    el.hidden = false;
+    el.textContent = msg;
+  }
+}
+
+function schedulePoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  const anyActive = experiments.some((e) => e.status === "queued" || e.status === "running");
+  pollTimer = setTimeout(() => loadExperiments(true), anyActive ? 3000 : 15000);
+}
+
+async function loadExperiments(silent = false) {
+  try {
+    const data = await apiJson("/hub-api/experiments");
+    experiments = Array.isArray(data.experiments) ? data.experiments : [];
+    showHubError("");
+    renderExperiments();
+  } catch (err) {
+    if (!silent) showHubError("Could not load experiments: " + err.message);
+  } finally {
+    schedulePoll();
+  }
+}
+
+async function loadPresets() {
+  try {
+    const data = await apiJson("/hub-api/presets");
+    presetsCatalog = Array.isArray(data.presets) ? data.presets : [];
+  } catch {
+    presetsCatalog = [];
+  }
+}
+
+// ---------------- Folder browser ----------------
+async function browseTo(pathStr = "") {
+  try {
+    const qs = pathStr ? "?path=" + encodeURIComponent(pathStr) : "";
+    const res = await apiJson("/hub-api/browse" + qs);
+    fbCurrentPath = res.path || "";
+    fbParentPath = res.parent;
+    $("fb-path").textContent = fbCurrentPath || "Computer drives (select a drive or USB disk)";
+    $("fb-up").disabled = fbParentPath === null;
+    $("fb-use").disabled = !fbCurrentPath;
+    const stats = [];
+    if (res.pos_dirs) stats.push(`${res.pos_dirs} Pos* folders`);
+    if (res.tiff_count) stats.push(`${res.tiff_count} TIFFs`);
+    $("fb-stats").textContent = stats.join(" · ");
+
+    const list = $("fb-list");
+    list.replaceChildren();
+    if (!res.dirs.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--muted)";
+      empty.style.fontSize = "12px";
+      empty.textContent = res.tiff_count ? "No subfolders here (TIFF images found in this folder)." : "No subfolders found.";
+      list.append(empty);
+      return;
+    }
+    for (const d of res.dirs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dir-btn";
+      btn.textContent = (d.is_drive ? "💾 " : "📁 ") + d.name;
+      btn.title = d.path;
+      btn.onclick = () => browseTo(d.path);
+      list.append(btn);
+    }
+  } catch (err) {
+    setWizError(err.message);
+  }
+}
+
+// ---------------- Wizard ----------------
+function setWizError(msg) {
+  const el = $("wiz-error");
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = "";
+  } else {
+    el.hidden = false;
+    el.textContent = msg;
+  }
+}
+
+function setWizStep(step) {
+  wizStep = step;
+  setWizError("");
+  for (const i of [1, 2, 3]) {
+    $(`wiz-step-${i}`).hidden = i !== step;
+    const pill = $(`step-ind-${i}`);
+    pill.classList.toggle("active", i === step);
+    pill.classList.toggle("done", i < step);
+  }
+  $("wiz-back").hidden = step === 1;
+  $("wiz-next").hidden = step === 3;
+  $("wiz-submit").hidden = step !== 3;
+  $("wiz-next").textContent = step === 1 ? "Scan Folder →" : "Next: Choose Analyses →";
+}
+
+function openWizard() {
+  scanResult = null;
+  mapColumns = ["pos", "condition", "strain", "notes"];
+  mapRows = [];
+  $("wiz-name").value = "";
+  try {
+    $("wiz-owner").value = localStorage.getItem("lab_hub_owner") || "";
+  } catch {
+    $("wiz-owner").value = "";
+  }
+  $("wiz-raw-dir").value = "";
+  $("wiz-struct-ch").value = "";
+  $("wiz-interval").value = "";
+  $("wiz-pattern").value = "";
+  $("wiz-masks-dir").value = "";
+  $("paste-box").hidden = true;
+  setWizStep(1);
+  $("wizard-backdrop").hidden = false;
+  browseTo("");
+  $("wiz-name").focus();
+}
+
+function closeWizard() {
+  $("wizard-backdrop").hidden = true;
+}
+
+function renderMapTable() {
+  const tbl = $("map-table");
+  tbl.replaceChildren();
+
+  const bulkCol = $("bulk-col");
+  const prevBulk = bulkCol.value;
+  bulkCol.replaceChildren();
+  for (const col of mapColumns) {
+    if (col === "pos") continue;
+    bulkCol.add(new Option(col, col));
+  }
+  if (prevBulk && mapColumns.includes(prevBulk)) bulkCol.value = prevBulk;
+
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  for (const col of mapColumns) {
+    const th = document.createElement("th");
+    th.textContent = col === "pos" ? "Position" : col;
+    hr.append(th);
+  }
+  const thFrames = document.createElement("th");
+  thFrames.textContent = "Frames";
+  hr.append(thFrames);
+  thead.append(hr);
+  tbl.append(thead);
+
+  const tbody = document.createElement("tbody");
+  for (let i = 0; i < mapRows.length; i++) {
+    const row = mapRows[i];
+    const tr = document.createElement("tr");
+    for (const col of mapColumns) {
+      const td = document.createElement("td");
+      if (col === "pos") {
+        td.className = "pos-col";
+        td.textContent = `Pos${row.pos}`;
+      } else {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.value = row[col] ?? "";
+        inp.oninput = () => {
+          row[col] = inp.value;
+        };
+        td.append(inp);
+      }
+      tr.append(td);
+    }
+    const tdFr = document.createElement("td");
+    tdFr.style.color = "var(--muted)";
+    tdFr.style.fontFamily = "var(--mono)";
+    tdFr.textContent = String(row._n_frames ?? "");
+    tr.append(tdFr);
+    tbody.append(tr);
+  }
+  tbl.append(tbody);
+}
+
+function parseDelimited(text) {
+  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((l) => l.trim());
+  if (lines.length < 2) throw new Error("Paste at least a header row and one data row.");
+  const sep = lines[0].includes("\t") ? "\t" : ",";
+  const splitLine = (line) => line.split(sep).map((s) => s.trim().replace(/^"|"$/g, ""));
+  const headers = splitLine(lines[0]).map((h) => h.trim()).filter(Boolean);
+  const posIdx = headers.findIndex((h) => ["pos", "position", "field", "field_id", "xy"].includes(h.toLowerCase()));
+  if (posIdx < 0) throw new Error("Header row must include a 'pos' (or 'position') column.");
+  const outCols = ["pos", ...headers.filter((_, idx) => idx !== posIdx)];
+  const parsed = new Map();
+  for (let i = 1; i < lines.length; i++) {
+    const vals = splitLine(lines[i]);
+    const rawPos = (vals[posIdx] || "").replace(/^pos/i, "").trim();
+    if (!rawPos) continue;
+    const rec = {};
+    headers.forEach((h, idx) => {
+      if (idx !== posIdx) rec[h] = vals[idx] ?? "";
+    });
+    parsed.set(rawPos, rec);
+  }
+  return { outCols, parsed };
+}
+
+function applyBulkFill() {
+  const spec = ($("bulk-range").value || "").trim().toLowerCase();
+  const col = $("bulk-col").value;
+  const val = $("bulk-val").value;
+  if (!col) return;
+  let matcher = () => false;
+  if (!spec || spec === "all" || spec === "*") {
+    matcher = () => true;
+  } else {
+    const allowed = new Set();
+    for (const part of spec.split(",")) {
+      const m = part.trim().match(/^(\d+)\s*-\s*(\d+)$/);
+      if (m) {
+        const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
+        for (let k = Math.min(a, b); k <= Math.max(a, b); k++) allowed.add(String(k));
+      } else {
+        const cleaned = part.trim().replace(/^pos/i, "");
+        if (cleaned) allowed.add(cleaned);
+      }
+    }
+    matcher = (p) => allowed.has(String(p).replace(/^pos/i, ""));
+  }
+  for (const row of mapRows) {
+    if (matcher(row.pos)) row[col] = val;
+  }
+  renderMapTable();
+}
+
+function renderPresetsStep() {
+  const box = $("preset-list");
+  box.replaceChildren();
+  const defaults = new Set(["founder_v2"]);
+  const presetTitles = {
+    raw_viewer: "Raw Position Viewer (no segmentation)",
+    founder_v2: "Founder Tracking & Division Analysis (v2)",
+    cell_area_growth: "Cell Area & Growth Curves",
+    fluorescence_intensity: "Fluorescence Intensity Traces",
+  };
+  for (const p of presetsCatalog) {
+    const lbl = document.createElement("label");
+    lbl.className = "preset-card";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = p.name;
+    cb.checked = defaults.has(p.name);
+    const info = document.createElement("div");
+    const niceTitle = p.label || presetTitles[p.name] || p.name;
+    info.innerHTML = `<div class="ptitle">${escapeHtml(niceTitle)} <span class="preset-tag">${escapeHtml(p.name)}</span></div>` +
+      `<div class="pdesc">${escapeHtml(p.description)}</div>`;
+    lbl.append(cb, info);
+    box.append(lbl);
+  }
+  const labelled = mapRows.filter((r) => (r.condition || "").trim()).length;
+  $("run-summary").innerHTML =
+    `<b>${escapeHtml($("wiz-name").value.trim())}</b> · Owner: <b>${escapeHtml($("wiz-owner").value.trim() || "Lab")}</b><br>` +
+    `Folder: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_positions}</b> positions (${labelled} with condition labels) · Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b>`;
+}
+
+async function handleWizardNext() {
+  setWizError("");
+  if (wizStep === 1) {
+    const name = $("wiz-name").value.trim();
+    const owner = $("wiz-owner").value.trim();
+    const rawDir = $("wiz-raw-dir").value.trim();
+    if (!name) return setWizError("Please enter an experiment name.");
+    if (!owner) return setWizError("Please enter your name.");
+    if (!rawDir) return setWizError("Please select or enter a raw images folder.");
+    try {
+      localStorage.setItem("lab_hub_owner", owner);
+    } catch {}
+
+    $("wiz-next").disabled = true;
+    $("wiz-next").textContent = "Scanning…";
+    try {
+      const intervalVal = $("wiz-interval").value.trim();
+      scanResult = await apiJson("/hub-api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          raw_dir: rawDir,
+          file_pattern: $("wiz-pattern").value.trim() || null,
+          structure_channel: $("wiz-struct-ch").value.trim() || null,
+          frame_interval_s: intervalVal ? Number(intervalVal) : null,
+        }),
+      });
+      mapColumns = ["pos", "condition", "strain", "notes"];
+      mapRows = (scanResult.positions || []).map((p) => ({
+        pos: p.pos,
+        condition: "",
+        strain: "",
+        notes: "",
+        _n_frames: p.n_frames,
+      }));
+      $("scan-summary").innerHTML =
+        `Found <b>${scanResult.n_positions}</b> position${scanResult.n_positions === 1 ? "" : "s"} · ` +
+        `Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b> · ` +
+        `Structure channel: <b>${escapeHtml(scanResult.structure_channel)}</b>` +
+        (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "");
+      renderMapTable();
+      setWizStep(2);
+    } catch (err) {
+      setWizError(err.message);
+    } finally {
+      $("wiz-next").disabled = false;
+      if (wizStep === 1) $("wiz-next").textContent = "Scan Folder →";
+    }
+    return;
+  }
+  if (wizStep === 2) {
+    renderPresetsStep();
+    setWizStep(3);
+  }
+}
+
+async function handleWizardSubmit() {
+  setWizError("");
+  const selectedPresets = Array.from(document.querySelectorAll("#preset-list input[type=checkbox]:checked")).map((c) => c.value);
+  if (!selectedPresets.length) return setWizError("Select at least one analysis preset.");
+
+  const cleanRows = mapRows.map((row) => {
+    const out = {};
+    for (const col of mapColumns) out[col] = row[col] ?? "";
+    return out;
+  });
+
+  const intervalVal = $("wiz-interval").value.trim();
+  const payload = {
+    name: $("wiz-name").value.trim(),
+    owner: $("wiz-owner").value.trim() || "Lab",
+    raw_dir: $("wiz-raw-dir").value.trim(),
+    presets: selectedPresets,
+    position_rows: cleanRows,
+    file_pattern: $("wiz-pattern").value.trim() || null,
+    structure_channel: $("wiz-struct-ch").value.trim() || null,
+    frame_interval_s: intervalVal ? Number(intervalVal) : null,
+    masks_dir: $("wiz-masks-dir").value.trim() || null,
+    use_omnipose: $("wiz-omnipose").checked,
+    allow_threshold_fallback: true,
+  };
+
+  $("wiz-submit").disabled = true;
+  $("wiz-submit").textContent = "Starting…";
+  try {
+    await apiJson("/hub-api/experiments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    closeWizard();
+    await loadExperiments();
+  } catch (err) {
+    setWizError(err.message);
+  } finally {
+    $("wiz-submit").disabled = false;
+    $("wiz-submit").textContent = "Start Analysis →";
+  }
+}
+
+// ---------------- Review Report Modal ----------------
+async function openReportModal(exp) {
+  $("rep-title").textContent = `Review Report — ${exp.name}`;
+  $("rep-dl-md").href = `/hub-api/experiments/${encodeURIComponent(exp.id)}/report?format=md`;
+  $("rep-dl-csv").href = `/hub-api/experiments/${encodeURIComponent(exp.id)}/report?format=csv`;
+  $("rep-body").innerHTML = "Loading review report…";
+  $("report-backdrop").hidden = false;
+  try {
+    const data = await apiJson(`/hub-api/experiments/${encodeURIComponent(exp.id)}/report?format=json`);
+    const rep = data.report;
+    const sm = rep.summary || {};
+    const covPct = Math.round(1000 * (sm.coverage_rate || 0)) / 10;
+    const agrPct = sm.agreement_rate != null ? (Math.round(1000 * sm.agreement_rate) / 10) + "%" : "—";
+    const pareto = Array.isArray(rep.failure_mode_pareto) ? rep.failure_mode_pareto : [];
+    const paretoHtml = pareto.length
+      ? pareto.map((p) => {
+          const share = p.share_of_disagreements != null ? ` (${Math.round(100 * p.share_of_disagreements)}%)` : "";
+          return `<span class="preset-tag">${escapeHtml(p.tag)} · ${p.primary_count}${share}</span>`;
+        }).join(" ")
+      : `<span style="color:var(--muted);">No failure tags recorded yet.</span>`;
+    $("rep-body").innerHTML = `
+      <div class="report-summary">
+        <div class="report-box">
+          <div class="stat-label">Review coverage</div>
+          <div class="stat-val">${sm.n_reviewed ?? 0} / ${sm.n_total ?? 0} (${covPct}%)</div>
+        </div>
+        <div class="report-box">
+          <div class="stat-label">Raw vs Human agreement</div>
+          <div class="stat-val">${agrPct}</div>
+        </div>
+        <div class="report-box">
+          <div class="stat-label">Disagreements</div>
+          <div class="stat-val">${(rep.disagreements || []).length}</div>
+        </div>
+      </div>
+      <div>
+        <div class="stat-label" style="margin-bottom:5px;">Top failure tags</div>
+        <div class="preset-tags">${paretoHtml}</div>
+      </div>
+      <div>
+        <div class="stat-label" style="margin-bottom:5px;">Full Markdown Report</div>
+        <pre class="report-md">${escapeHtml(data.markdown || "")}</pre>
+      </div>
+    `;
+  } catch (err) {
+    $("rep-body").innerHTML = `<div class="warn-banner">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+// ---------------- Bindings ----------------
+$("btn-new").onclick = openWizard;
+$("btn-refresh").onclick = () => loadExperiments();
+$("search-input").oninput = renderExperiments;
+$("wiz-close").onclick = closeWizard;
+$("wiz-cancel").onclick = closeWizard;
+$("wiz-back").onclick = () => setWizStep(Math.max(1, wizStep - 1));
+$("wiz-next").onclick = handleWizardNext;
+$("wiz-submit").onclick = handleWizardSubmit;
+$("wiz-browse-toggle").onclick = () => {
+  const fb = $("folder-browser");
+  fb.hidden = !fb.hidden;
+  if (!fb.hidden) browseTo($("wiz-raw-dir").value.trim() || "");
+};
+$("fb-root").onclick = () => browseTo("");
+$("fb-up").onclick = () => browseTo(fbParentPath || "");
+$("fb-use").onclick = () => {
+  if (fbCurrentPath) $("wiz-raw-dir").value = fbCurrentPath;
+};
+$("bulk-apply").onclick = applyBulkFill;
+$("btn-add-col").onclick = () => {
+  const col = (prompt("New column name (e.g. concentration, antibiotic, media):") || "").trim();
+  if (!col || mapColumns.includes(col)) return;
+  mapColumns.push(col);
+  for (const r of mapRows) r[col] = "";
+  renderMapTable();
+};
+$("btn-paste-toggle").onclick = () => {
+  $("paste-box").hidden = !$("paste-box").hidden;
+};
+$("btn-paste-cancel").onclick = () => {
+  $("paste-box").hidden = true;
+};
+$("btn-paste-apply").onclick = () => {
+  setWizError("");
+  try {
+    const { outCols, parsed } = parseDelimited($("paste-text").value);
+    for (const c of outCols) {
+      if (!mapColumns.includes(c)) mapColumns.push(c);
+    }
+    for (const row of mapRows) {
+      const key = String(row.pos).replace(/^pos/i, "");
+      const match = parsed.get(key) || parsed.get(String(row.pos));
+      if (match) {
+        for (const [k, v] of Object.entries(match)) row[k] = v;
+      }
+    }
+    $("paste-box").hidden = true;
+    renderMapTable();
+  } catch (err) {
+    setWizError(err.message);
+  }
+};
+
+$("rep-close").onclick = () => { $("report-backdrop").hidden = true; };
+$("rep-ok").onclick = () => { $("report-backdrop").hidden = true; };
+
+Promise.all([loadPresets(), loadExperiments()]);
+</script>
+</body>
+</html>

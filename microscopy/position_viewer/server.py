@@ -1,4 +1,4 @@
-"""Serve Position Viewer caches over HTTP/1.1."""
+"""Serve Position Viewer caches and optional multi-experiment Lab Hub over HTTP/1.1."""
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -10,10 +10,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import threading
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import numpy as np
 
@@ -27,6 +28,7 @@ from ._format import (
     natural_key, overview_pixels, overview_shape,
 )
 from .explorer import build_explorer_bundle
+from .hub import HubManager, _slugify, browse_directories
 from .review_store import StandaloneReviewStore, apply_standalone_review
 
 WEB = Path(__file__).parent / "web"
@@ -42,9 +44,12 @@ STATIC = {
 DATA_PREFIX = "/position-data/"
 DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer"}
 MAX_REVIEW_BODY_BYTES = 64 * 1024
+MAX_HUB_BODY_BYTES = 2 * 1024 * 1024
+MAX_MOUNTED_EXPERIMENTS = 4
 RAM_PRELOAD_MIN_BYTES = 32 * 2**30
 RAM_EAGER_PRELOAD_MAX_BYTES = 32 * 2**20
 RAM_PRELOAD_MAX_FILE_BYTES = 2 * 2**30
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _CANONICAL_TO_VIEWER_DECISION = {
     "division": "divided",
@@ -138,6 +143,7 @@ def _find_plotly_js():
         return cached
     return None
 
+
 _BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
 _POP_COUNTS = {
     k: _BITS.reshape(256, 8 // k, k).sum(axis=2, dtype=np.uint8)
@@ -157,29 +163,33 @@ def _overview_mask(bits, height, width, shape):
     return (box_resize(mask, shape) >= 0.5).astype(np.uint8)
 
 
-class FastThreadingHTTPServer(ThreadingHTTPServer):
-    """Serve an ordered set of read-only cache roots, with optional SQLite review persistence."""
+class PositionDataset:
+    """Encapsulates caches, metadata, pixel stacks, and SQLite reviews for one experiment."""
 
-    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously.
-    allow_reuse_address = os.name != "nt"
-    request_queue_size = 128
-    daemon_threads = True
-
-    def __init__(self, cache_dirs, *, positions_file=None, metrics_csv=None,
-                 project_dir=None, run_id=None, reviews_db=None, preload_ram=None,
-                 host="127.0.0.1", port=0, allow_clients=(), no_auth=False):
-        network = host not in LOOPBACK
-        if network and no_auth:
-            raise ValueError("--no-auth is available only on loopback")
-        if network and not allow_clients:
-            raise ValueError("Network mode requires --allow-client")
+    def __init__(
+        self,
+        cache_dirs,
+        *,
+        positions_file=None,
+        metrics_csv=None,
+        project_dir=None,
+        run_id=None,
+        reviews_db=None,
+        preload_ram=None,
+        experiment_name=None,
+        hub_enabled=False,
+    ):
         if project_dir is not None and reviews_db is not None:
             raise ValueError("Specify either --project-dir or --reviews-db, not both")
-        self.networks = tuple(ipaddress.ip_network(net, strict=False) for net in allow_clients)
         self.cache_roots = tuple(Path(root).resolve() for root in cache_dirs)
         if not any(root.is_dir() for root in self.cache_roots):
             raise ValueError("Provide at least one existing cache directory")
+        self.positions_file = Path(positions_file).resolve() if positions_file is not None else None
         self.metrics_csv = self._resolve_metrics_csv(metrics_csv)
+        self.reviews_db_path = Path(reviews_db).resolve() if reviews_db is not None else None
+        self.experiment_name = experiment_name
+        self.hub_enabled = bool(hub_enabled)
+
         if preload_ram is None:
             self.preload_ram = physical_ram_bytes() >= RAM_PRELOAD_MIN_BYTES
         else:
@@ -217,21 +227,29 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         elif reviews_db is not None:
             self.review_store = StandaloneReviewStore(reviews_db)
 
-        self.key = None if no_auth else access_key()
-        self.token = secrets.token_urlsafe(32)
-        self.host = host
-        names = set(LOOPBACK)
-        if network:
-            names.update(local_addresses() if host == "0.0.0.0" else {host.lower()})
-        super().__init__((host, port), Handler)
-        self.hosts = {f"{name}:{self.server_port}" for name in names}
-
     @staticmethod
     def _default_actor():
         try:
             return getpass.getuser() or "reviewer"
         except Exception:
             return "reviewer"
+
+    def close(self):
+        with self._preload_lock:
+            self._preload_closed = True
+            self._preload_pending.clear()
+            self._preload_hits.clear()
+        if self._preload_executor is not None:
+            self._preload_executor.shutdown(wait=False, cancel_futures=True)
+        for cached in (
+            self._pixel_path_cache,
+            self._stack_cache,
+            self._position_base_cache,
+            self._position_data_cache,
+            self._overlay_cache,
+            self._explorer_cache,
+        ):
+            cached.cache_clear()
 
     def _bind_project(self, project_dir, run_id):
         project = Project(project_dir)
@@ -305,34 +323,6 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             self._review_state_cache = state
             return state
 
-    @property
-    def links(self):
-        local = "127.0.0.1" if self.host == "0.0.0.0" or self.host in LOOPBACK else self.host
-        primary = f"{local}:{self.server_port}"
-        hosts = [primary]
-        if self.host == "0.0.0.0":
-            hosts.extend(sorted(self.hosts - {primary, f"localhost:{self.server_port}"}))
-        query = "?" + urlencode({"key": self.key}) if self.key is not None else ""
-        return [f"http://{host}/position{query}" for host in hosts]
-
-    def server_close(self):
-        with self._preload_lock:
-            self._preload_closed = True
-            self._preload_pending.clear()
-            self._preload_hits.clear()
-        if self._preload_executor is not None:
-            self._preload_executor.shutdown(wait=False, cancel_futures=True)
-        super().server_close()
-        for cached in (
-            self._pixel_path_cache,
-            self._stack_cache,
-            self._position_base_cache,
-            self._position_data_cache,
-            self._overlay_cache,
-            self._explorer_cache,
-        ):
-            cached.cache_clear()
-
     def _resolve_metrics_csv(self, metrics_csv):
         if metrics_csv is not None:
             path = Path(metrics_csv).resolve()
@@ -388,8 +378,6 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         with self._preload_lock:
             if self._preload_closed or path in self._preload_pending:
                 return
-            # First hit serves via instant mmap_mode="r" with zero disk contention;
-            # second hit (e.g. prefetch / scrubbing / playback) warms RAM in background.
             if path not in self._preload_hits:
                 self._preload_hits.add(path)
                 return
@@ -493,7 +481,6 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         if anchors is None and isinstance(data.get("anchors"), list) and len(data["anchors"]) == n_frames:
             anchors = data["anchors"]
         if anchors is None:
-            # Read per-frame overlays concurrently when anchors.json is absent.
             if n_frames > 16:
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     raw_frames = list(pool.map(lambda fr: self.overlay(pos, "a", fr), range(n_frames)))
@@ -613,6 +600,14 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             pi_override_choices=list(PI_OVERRIDES),
         )
 
+    def _attach_hub_meta(self, meta):
+        extra = {}
+        if self.hub_enabled:
+            extra["hub_enabled"] = True
+        if self.experiment_name:
+            extra["experiment_name"] = self.experiment_name
+        return dict(meta, **extra) if extra else meta
+
     def position_data(self, pos):
         revision = self._current_review_revision() if self.review_enabled else 0
         key = (pos, revision)
@@ -624,11 +619,13 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     def _build_position_data(self, pos, expected_rev):
         base_meta, acquired = self._position_base(pos)
         if not self.review_enabled:
-            return base_meta, acquired
+            return self._attach_hub_meta(base_meta), acquired
         revision, review_map = self._review_snapshot()
         if self.project is not None:
-            return self._apply_review_overlay(base_meta, revision, review_map), acquired
-        return self._apply_standalone_overlay(pos, base_meta, revision, review_map), acquired
+            merged = self._apply_review_overlay(base_meta, revision, review_map)
+        else:
+            merged = self._apply_standalone_overlay(pos, base_meta, revision, review_map)
+        return self._attach_hub_meta(merged), acquired
 
     def explorer_bundle(self, review_mode="adjudicated"):
         if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
@@ -827,6 +824,236 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         return np.unpackbits(crop, axis=-1)[:, x % 8:x % 8 + n]
 
 
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    """Serve Position Viewer caches and/or a multi-experiment Lab Microscopy Hub."""
+
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously.
+    allow_reuse_address = os.name != "nt"
+    request_queue_size = 128
+    daemon_threads = True
+
+    def __init__(
+        self,
+        cache_dirs=(),
+        *,
+        positions_file=None,
+        metrics_csv=None,
+        project_dir=None,
+        run_id=None,
+        reviews_db=None,
+        preload_ram=None,
+        hub_dir=None,
+        default_name=None,
+        default_owner="Lab",
+        allow_hosts=(),
+        host="127.0.0.1",
+        port=0,
+        allow_clients=(),
+        no_auth=False,
+    ):
+        network = host not in LOOPBACK
+        if network and no_auth:
+            raise ValueError("--no-auth is available only on loopback")
+        if network and not allow_clients:
+            raise ValueError("Network mode requires --allow-client")
+        self.networks = tuple(ipaddress.ip_network(net, strict=False) for net in allow_clients)
+        self._allow_tailscale_magicdns = any(
+            net.version == 4 and net.overlaps(_TAILSCALE_NET) for net in self.networks
+        )
+        self._local_hostname = socket.gethostname().lower()
+        self.preload_ram = (
+            physical_ram_bytes() >= RAM_PRELOAD_MIN_BYTES
+            if preload_ram is None
+            else bool(preload_ram)
+        )
+
+        cache_list = list(cache_dirs or ())
+        if not cache_list and hub_dir is None:
+            raise ValueError("Provide at least one existing cache directory or --hub-dir")
+
+        self.default_dataset = None
+        if cache_list:
+            self.default_dataset = PositionDataset(
+                cache_list,
+                positions_file=positions_file,
+                metrics_csv=metrics_csv,
+                project_dir=project_dir,
+                run_id=run_id,
+                reviews_db=reviews_db,
+                preload_ram=self.preload_ram,
+                experiment_name=default_name,
+                hub_enabled=hub_dir is not None,
+            )
+
+        self._exp_lock = threading.Lock()
+        self._exp_datasets: OrderedDict[str, PositionDataset] = OrderedDict()
+        self._default_exp_id = None
+        self.hub = None
+        if hub_dir is not None:
+            self.hub = HubManager(hub_dir, on_experiment_ready=self._invalidate_exp_dataset)
+            if self.default_dataset is not None:
+                reg_name = default_name or self.default_dataset.cache_roots[0].name
+                self._default_exp_id = _slugify(reg_name)
+                self.hub.register_existing(
+                    self._default_exp_id,
+                    name=reg_name,
+                    owner=default_owner or "Lab",
+                    cache_dirs=list(self.default_dataset.cache_roots),
+                    positions_file=self.default_dataset.positions_file,
+                    metrics_csv=self.default_dataset.metrics_csv,
+                    reviews_db=self.default_dataset.reviews_db_path,
+                )
+
+        self.key = None if no_auth else access_key()
+        self.token = secrets.token_urlsafe(32)
+        self.host = host
+        names = set(LOOPBACK)
+        if network:
+            names.update(local_addresses() if host == "0.0.0.0" else {host.lower()})
+        for extra in allow_hosts or ():
+            cleaned = str(extra).strip().lower()
+            if cleaned:
+                names.add(cleaned)
+        super().__init__((host, port), Handler)
+        self.hosts = {f"{name}:{self.server_port}" for name in names}
+        self._extra_host_literals = {
+            h.lower() for h in (allow_hosts or ()) if ":" in str(h)
+        }
+
+    # Backwards-compatible delegation to default_dataset
+    @property
+    def cache_roots(self):
+        return self.default_dataset.cache_roots if self.default_dataset is not None else ()
+
+    @property
+    def metrics_csv(self):
+        return self.default_dataset.metrics_csv if self.default_dataset is not None else None
+
+    @property
+    def positions(self):
+        return self.default_dataset.positions if self.default_dataset is not None else []
+
+    @property
+    def position_ids(self):
+        return self.default_dataset.position_ids if self.default_dataset is not None else set()
+
+    @property
+    def project(self):
+        return self.default_dataset.project if self.default_dataset is not None else None
+
+    @property
+    def run_id(self):
+        return self.default_dataset.run_id if self.default_dataset is not None else None
+
+    @property
+    def review_store(self):
+        return self.default_dataset.review_store if self.default_dataset is not None else None
+
+    @property
+    def review_enabled(self):
+        return self.default_dataset.review_enabled if self.default_dataset is not None else False
+
+    def pixel_path(self, pos, filename):
+        return self.default_dataset.pixel_path(pos, filename)
+
+    def stack(self, path):
+        return self.default_dataset.stack(path)
+
+    def overlay(self, pos, kind, frame):
+        return self.default_dataset.overlay(pos, kind, frame)
+
+    def position_data(self, pos):
+        return self.default_dataset.position_data(pos)
+
+    def explorer_bundle(self, review_mode="adjudicated"):
+        return self.default_dataset.explorer_bundle(review_mode=review_mode)
+
+    def save_review(self, payload):
+        return self.default_dataset.save_review(payload)
+
+    def pixels(self, pos, ch, idx, overview, level, shape, x, y, n, native_shape):
+        return self.default_dataset.pixels(pos, ch, idx, overview, level, shape, x, y, n, native_shape)
+
+    def mask(self, pos, frame, overview, shape, height, width, x, y, n):
+        return self.default_dataset.mask(pos, frame, overview, shape, height, width, x, y, n)
+
+    def _invalidate_exp_dataset(self, exp_id):
+        with self._exp_lock:
+            old = self._exp_datasets.pop(str(exp_id), None)
+        if old is not None:
+            old.close()
+
+    def get_dataset(self, exp_id=None):
+        if exp_id is None:
+            return self.default_dataset
+        exp_id = str(exp_id)
+        if self._default_exp_id is not None and exp_id == self._default_exp_id and self.default_dataset is not None:
+            return self.default_dataset
+        if self.hub is None:
+            return None
+        with self._exp_lock:
+            ds = self._exp_datasets.get(exp_id)
+            if ds is not None:
+                self._exp_datasets.move_to_end(exp_id)
+                return ds
+        exp = self.hub.get_experiment(exp_id)
+        if exp is None or exp["status"] != "ready" or not exp["cache_dirs"]:
+            return None
+        ds = PositionDataset(
+            exp["cache_dirs"],
+            positions_file=exp["positions_file"],
+            metrics_csv=exp["metrics_csv"],
+            reviews_db=exp["reviews_db"],
+            preload_ram=self.preload_ram,
+            experiment_name=exp["name"],
+            hub_enabled=True,
+        )
+        evicted = None
+        with self._exp_lock:
+            existing = self._exp_datasets.get(exp_id)
+            if existing is not None:
+                self._exp_datasets.move_to_end(exp_id)
+                evicted = ds
+                ds = existing
+            else:
+                self._exp_datasets[exp_id] = ds
+                while len(self._exp_datasets) > MAX_MOUNTED_EXPERIMENTS:
+                    _, evicted = self._exp_datasets.popitem(last=False)
+        if evicted is not None:
+            evicted.close()
+        return ds
+
+    def _host_urls(self, path):
+        local = "127.0.0.1" if self.host == "0.0.0.0" or self.host in LOOPBACK else self.host
+        primary = f"{local}:{self.server_port}"
+        hosts = [primary]
+        if self.host == "0.0.0.0":
+            hosts.extend(sorted(self.hosts - {primary, f"localhost:{self.server_port}"}))
+        query = "?" + urlencode({"key": self.key}) if self.key is not None else ""
+        return [f"http://{host}{path}{query}" for host in hosts]
+
+    @property
+    def links(self):
+        default_path = "/position" if self.default_dataset is not None else "/hub"
+        return self._host_urls(default_path)
+
+    @property
+    def hub_links(self):
+        return self._host_urls("/hub") if self.hub is not None else []
+
+    def server_close(self):
+        super().server_close()
+        if self.default_dataset is not None:
+            self.default_dataset.close()
+        with self._exp_lock:
+            mounted = list(self._exp_datasets.values())
+            self._exp_datasets.clear()
+        for ds in mounted:
+            ds.close()
+        if self.hub is not None:
+            self.hub.close()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -876,14 +1103,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._headers_sent = False
+        as_json = self.path.startswith("/hub-api/")
         try:
             self.dispatch()
+        except FileNotFoundError as exc:
+            self._safe_error(404 if as_json else 500, str(exc), as_json=as_json)
+        except PermissionError as exc:
+            self._safe_error(403, str(exc), as_json=as_json)
         except (ValueError, KeyError, IndexError) as exc:
-            self._safe_error(400, f"Invalid request or cache: {exc}")
+            self._safe_error(400, str(exc) if as_json else f"Invalid request or cache: {exc}", as_json=as_json)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             self.close_connection = True
-        except OSError:
-            self._safe_error(500, "Could not read position cache")
+        except OSError as exc:
+            self._safe_error(500, str(exc) if as_json else "Could not read position cache", as_json=as_json)
 
     do_HEAD = do_GET
 
@@ -891,14 +1123,29 @@ class Handler(BaseHTTPRequestHandler):
         self._headers_sent = False
         try:
             self.dispatch_post()
+        except FileNotFoundError as exc:
+            self._safe_error(404, str(exc), as_json=True)
         except PermissionError as exc:
             self._safe_error(403, str(exc), as_json=True)
         except (ValueError, KeyError, IndexError, json.JSONDecodeError) as exc:
             self._safe_error(400, str(exc), as_json=True)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             self.close_connection = True
-        except OSError:
-            self._safe_error(500, "Could not save review", as_json=True)
+        except OSError as exc:
+            self._safe_error(500, str(exc) or "Could not save request", as_json=True)
+
+    def do_DELETE(self):
+        self._headers_sent = False
+        try:
+            self.dispatch_delete()
+        except PermissionError as exc:
+            self._safe_error(403, str(exc), as_json=True)
+        except (ValueError, KeyError) as exc:
+            self._safe_error(400, str(exc), as_json=True)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        except OSError as exc:
+            self._safe_error(500, str(exc), as_json=True)
 
     def _authorized(self):
         try:
@@ -909,6 +1156,20 @@ class Handler(BaseHTTPRequestHandler):
             token.value.encode(), self.server.token.encode()
         )
 
+    def _host_allowed(self, host_hdr, ip):
+        s = self.server
+        h = host_hdr.lower()
+        if h in s.hosts or h in s._extra_host_literals:
+            return True
+        if s._allow_tailscale_magicdns and ip.version == 4 and ip in _TAILSCALE_NET:
+            # Accept Tailscale MagicDNS <hostname>.<tailnet>.ts.net:<port>
+            suffix = f".ts.net:{s.server_port}"
+            if h.startswith(s._local_hostname + ".") and h.endswith(suffix):
+                mid = h[len(s._local_hostname) + 1 : -len(suffix)]
+                if mid and re.fullmatch(r"[a-z0-9-]+", mid):
+                    return True
+        return False
+
     def _check_origin_and_client(self, *, require_origin=False):
         s = self.server
         ip = ipaddress.ip_address(self.client_address[0])
@@ -916,12 +1177,74 @@ class Handler(BaseHTTPRequestHandler):
         origins = self.headers.get_all("Origin", [])
         if (
             not (ip.is_loopback or any(ip in net for net in s.networks))
-            or len(hosts) != 1 or hosts[0].lower() not in s.hosts
-            or (origins and [origin.lower() for origin in origins] != ["http://" + hosts[0].lower()])
-            or (require_origin and not origins)
+            or len(hosts) != 1
+            or not self._host_allowed(hosts[0], ip)
         ):
             return False
+        if origins:
+            host_l = hosts[0].lower()
+            allowed_origins = {f"http://{host_l}", f"https://{host_l}"}
+            if any(origin.lower() not in allowed_origins for origin in origins):
+                return False
+        elif require_origin:
+            return False
         return True
+
+    def _read_json_body(self, max_bytes):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > max_bytes:
+            raise ValueError("Invalid request payload size")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _parse_exp_path(self, path):
+        """Parse /exp/<exp_id>/<subpath> -> (exp_id, subpath) or None."""
+        if not path.startswith("/exp/"):
+            return None
+        rest = path[len("/exp/"):]
+        parts = rest.split("/", 1)
+        exp_id = unquote(parts[0]).strip()
+        if not exp_id:
+            return None
+        sub = "/" + parts[1] if len(parts) > 1 else ""
+        return exp_id, sub
+
+    def _redirect_target(self, url):
+        s = self.server
+        path = url.path
+        if path == "/" and s.default_dataset is None and s.hub is not None:
+            target = "/hub"
+        elif path == "/hub" and s.hub is not None:
+            target = "/hub"
+        elif path.startswith("/exp/"):
+            parsed = self._parse_exp_path(path)
+            if parsed is not None:
+                exp_id, sub = parsed
+                target = f"/exp/{exp_id}/position" if sub in {"", "/"} else path
+            else:
+                target = "/hub" if s.hub is not None else "/position"
+        elif path in {"/position", "/data-explorer"}:
+            target = path
+        else:
+            target = "/position" if s.default_dataset is not None else "/hub"
+        # Preserve non-key query params (e.g. ?pos=0)
+        rest_qs = [
+            (k, v)
+            for k, vals in parse_qs(url.query, keep_blank_values=True).items()
+            if k != "key"
+            for v in vals
+        ]
+        if rest_qs:
+            target = target + "?" + urlencode(rest_qs)
+        return target
+
+    def _serve_explorer_html(self):
+        plotly_src = "/plotly.min.js" if _find_plotly_js() is not None else PLOTLY_CDN
+        html = (WEB / "explorer.html").read_text(encoding="utf-8").replace(
+            "<!--PLOTLY-->",
+            f'<script src="{plotly_src}"></script>',
+        )
+        return self.reply(200, "text/html; charset=utf-8", html.encode("utf-8"))
 
     def dispatch_post(self):
         s = self.server
@@ -930,15 +1253,66 @@ class Handler(BaseHTTPRequestHandler):
         if s.key is not None and not self._authorized():
             return self._safe_error(403, "Open the viewer using the access link printed at startup.", as_json=True)
         url = urlsplit(self.path)
-        if url.path != DATA_PREFIX + "review":
+
+        if url.path == "/hub-api/scan":
+            if s.hub is None:
+                return self.reply(404)
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            result = s.hub.scan_raw(
+                payload.get("raw_dir", ""),
+                file_pattern=payload.get("file_pattern"),
+                structure_channel=payload.get("structure_channel"),
+                frame_interval_s=payload.get("frame_interval_s"),
+            )
+            return self.json_reply(result)
+
+        if url.path == "/hub-api/experiments":
+            if s.hub is None:
+                return self.reply(404)
+            payload = self._read_json_body(MAX_HUB_BODY_BYTES)
+            created = s.hub.create_experiment(payload)
+            return self.json_reply(created, status=201)
+
+        if url.path == DATA_PREFIX + "review":
+            ds = s.get_dataset(None)
+            if ds is None:
+                return self.reply(404)
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            status, body = ds.save_review(payload)
+            return self.json_reply(body, status=status)
+
+        parsed = self._parse_exp_path(url.path)
+        if parsed is not None:
+            exp_id, sub = parsed
+            if sub == DATA_PREFIX + "review":
+                ds = s.get_dataset(exp_id)
+                if ds is None:
+                    return self.reply(404)
+                payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+                status, body = ds.save_review(payload)
+                return self.json_reply(body, status=status)
+
+        return self.reply(404)
+
+    def dispatch_delete(self):
+        s = self.server
+        if not self._check_origin_and_client(require_origin=False):
+            return self.reply(403)
+        if s.key is not None and not self._authorized():
+            return self._safe_error(403, "Open the viewer using the access link printed at startup.", as_json=True)
+        if s.hub is None:
             return self.reply(404)
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_REVIEW_BODY_BYTES:
-            raise ValueError("Invalid review payload size")
-        raw = self.rfile.read(length)
-        payload = json.loads(raw.decode("utf-8"))
-        status, body = s.save_review(payload)
-        self.json_reply(body, status=status)
+        url = urlsplit(self.path)
+        prefix = "/hub-api/experiments/"
+        if url.path.startswith(prefix):
+            exp_id = unquote(url.path[len(prefix):]).strip("/")
+            if exp_id and "/" not in exp_id:
+                deleted = s.hub.delete_experiment(exp_id)
+                s._invalidate_exp_dataset(exp_id)
+                if not deleted:
+                    return self._safe_error(404, f"Unknown experiment: {exp_id}", as_json=True)
+                return self.json_reply({"deleted": True, "id": exp_id})
+        return self.reply(404)
 
     def dispatch(self):
         s = self.server
@@ -949,21 +1323,52 @@ class Handler(BaseHTTPRequestHandler):
         if s.key is not None:
             if "key" in query and secrets.compare_digest(query["key"].encode(), s.key.encode()):
                 return self.reply(303, headers={
-                    "Location": "/position",
+                    "Location": self._redirect_target(url),
                     "Set-Cookie": f"{COOKIE}={s.token}; HttpOnly; SameSite=Strict; Path=/",
                 })
             if not self._authorized():
                 return self.reply(403, data=b"Open the viewer using the access link printed at startup.")
+
+        # Lab Hub routes
+        if url.path == "/hub" or (url.path == "/" and s.default_dataset is None and s.hub is not None):
+            if s.hub is None:
+                return self.reply(404)
+            return self.reply(200, "text/html; charset=utf-8", (WEB / "hub.html").read_bytes())
+
+        if url.path.startswith("/hub-api/"):
+            if s.hub is None:
+                return self.reply(404)
+            return self._dispatch_hub_api(url.path, query)
+
+        # Mounted per-experiment routes: /exp/<id>/...
+        parsed = self._parse_exp_path(url.path)
+        if parsed is not None:
+            exp_id, sub = parsed
+            ds = s.get_dataset(exp_id)
+            if ds is None:
+                return self.reply(404, data=b"Experiment not found or not ready")
+            if sub in {"", "/"}:
+                return self.reply(303, headers={"Location": f"/exp/{exp_id}/position"})
+            if sub == "/position":
+                return self.reply(200, "text/html; charset=utf-8", (WEB / "position.html").read_bytes())
+            if sub == "/data-explorer":
+                return self._serve_explorer_html()
+            if sub.startswith(DATA_PREFIX):
+                route = sub[len(DATA_PREFIX):]
+                if route in DATA_ROUTES:
+                    return self.position(ds, route, query)
+            return self.reply(404)
+
+        # Static assets and default dataset routes
         if url.path in STATIC:
+            if url.path in {"/", "/position"} and s.default_dataset is None:
+                return self.reply(404)
             name, mime = STATIC[url.path]
             return self.reply(200, mime + "; charset=utf-8", (WEB / name).read_bytes())
         if url.path == "/data-explorer":
-            plotly_src = "/plotly.min.js" if _find_plotly_js() is not None else PLOTLY_CDN
-            html = (WEB / "explorer.html").read_text(encoding="utf-8").replace(
-                "<!--PLOTLY-->",
-                f'<script src="{plotly_src}"></script>',
-            )
-            return self.reply(200, "text/html; charset=utf-8", html.encode("utf-8"))
+            if s.default_dataset is None:
+                return self.reply(404)
+            return self._serve_explorer_html()
         if url.path == "/plotly.min.js":
             plotly_path = _find_plotly_js()
             if plotly_path is None:
@@ -975,43 +1380,81 @@ class Handler(BaseHTTPRequestHandler):
                 cache_control="private, max-age=86400",
             )
         if url.path.startswith(DATA_PREFIX):
+            ds = s.get_dataset(None)
+            if ds is None:
+                return self.reply(404)
             route = url.path[len(DATA_PREFIX):]
             if route in DATA_ROUTES:
-                return self.position(route, query)
+                return self.position(ds, route, query)
         self.reply(404)
 
-    def position(self, route, query):
+    def _dispatch_hub_api(self, path, query):
         s = self.server
+        if path == "/hub-api/experiments":
+            return self.json_reply({"experiments": s.hub.list_experiments()})
+        if path == "/hub-api/presets":
+            return self.json_reply({"presets": s.hub.presets()})
+        if path == "/hub-api/browse":
+            return self.json_reply(browse_directories(query.get("path")))
+        m = re.fullmatch(r"/hub-api/experiments/([^/]+)/report", path)
+        if m:
+            exp_id = unquote(m.group(1))
+            data = s.hub.review_report(exp_id)
+            fmt = (query.get("format") or "json").lower()
+            if fmt == "md":
+                return self.reply(
+                    200,
+                    "text/markdown; charset=utf-8",
+                    data["markdown"].encode("utf-8"),
+                    headers={"Content-Disposition": f'attachment; filename="{exp_id}_review_report.md"'},
+                )
+            if fmt == "csv":
+                return self.reply(
+                    200,
+                    "text/csv; charset=utf-8",
+                    data["csv"].encode("utf-8"),
+                    headers={"Content-Disposition": f'attachment; filename="{exp_id}_disagreements.csv"'},
+                )
+            return self.json_reply({"report": data["report"], "markdown": data["markdown"]})
+        m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", path)
+        if m_exp:
+            exp_id = unquote(m_exp.group(1))
+            exp = s.hub.get_experiment(exp_id)
+            if exp is None:
+                return self._safe_error(404, f"Unknown experiment: {exp_id}", as_json=True)
+            return self.json_reply(exp)
+        return self.reply(404)
+
+    def position(self, ds, route, query):
         if route == "list":
-            return self.json_reply(s.positions)
+            return self.json_reply(ds.positions)
         if route == "explorer":
             mode = query.get("mode", "adjudicated")
-            return self.json_reply(s.explorer_bundle(review_mode=mode))
+            return self.json_reply(ds.explorer_bundle(review_mode=mode))
         pos = query["pos"]
-        if pos not in s.position_ids:
+        if pos not in ds.position_ids:
             raise ValueError("Unknown position")
-        meta, acquired = s.position_data(pos)
+        meta, acquired = ds.position_data(pos)
         if route == "meta":
             return self.json_reply(meta)
         frame = int(query["f"])
         if not 0 <= frame < len(meta["times"]):
             raise ValueError("Frame out of range")
         if route in {"a", "u"}:
-            return self.reply(200, "application/json", s.overlay(pos, route, frame),
+            return self.reply(200, "application/json", ds.overlay(pos, route, frame),
                               cache_control="private, max-age=300")
         if route == "hist":
             ch = query["ch"]
             if frame not in acquired.get(ch, ()):
                 return self.json_reply(None)
-            path = s.pixel_path(pos, f"{ch}-{frame}-hist.json")
+            path = ds.pixel_path(pos, f"{ch}-{frame}-hist.json")
             if path is None:
                 raise FileNotFoundError("Missing histogram")
             return self.reply(200, "application/json", path.read_bytes(),
                               cache_control="private, max-age=86400")
-        self.image(route, query, pos, frame, meta, acquired)
+        self.image(ds, route, query, pos, frame, meta, acquired)
 
-    def image(self, route, query, pos, frame, meta, acquired):
-        s = self.server
+    def image(self, ds, route, query, pos, frame, meta, acquired):
         height, width = meta["height"], meta["width"]
         overview = route == "overview"
         if overview:
@@ -1030,10 +1473,10 @@ class Handler(BaseHTTPRequestHandler):
         for ch in requested:
             idx = acquired.get(ch, {}).get(frame)
             if idx is not None:
-                plane = s.pixels(pos, ch, idx, overview, level, shape, x, y, n, (height, width))
+                plane = ds.pixels(pos, ch, idx, overview, level, shape, x, y, n, (height, width))
                 chunks.append(memoryview(np.ascontiguousarray(plane, dtype=PIXEL_DTYPE)).cast("B"))
         if query.get("mask") == "1":
-            mask = s.mask(pos, frame, overview, shape, height, width, x, y, n)
+            mask = ds.mask(pos, frame, overview, shape, height, width, x, y, n)
             chunks.append(memoryview(np.ascontiguousarray(mask)).cast("B"))
         # Legacy clients omit ch and use channel order from the metadata.
         self.reply_chunks(200, "application/octet-stream", chunks, cache_control="private, max-age=86400")

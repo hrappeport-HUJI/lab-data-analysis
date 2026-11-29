@@ -126,7 +126,7 @@ def load_position_map(path: str | Path) -> list[dict[str, Any]]:
         for k, v in row.items():
             if k in skip_keys or v is None or v == "":
                 continue
-            if k == cond_key and k.lower() in {"strain", "condition"}:
+            if k == cond_key and k.lower() == "strain":
                 continue
             extras[k] = v
 
