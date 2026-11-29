@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Lab Microscopy Hub</title>
+<title>NQB Lab Experiment Hub</title>
 <style>
 :root {
   --bg: #10151a;
@@ -620,13 +620,87 @@ table.map-table td.pos-col { font-family: var(--mono); color: var(--accent); whi
   color: #cdd8df;
 }
 details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+
+/* Experiment Type Selector & Pills */
+.type-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.type-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #11171c;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ink);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.type-option:hover { border-color: var(--accent); background: #162027; color: var(--ink); }
+.type-option.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--ink);
+}
+.type-opt-icon { font-size: 22px; line-height: 1.1; }
+.type-opt-title { font-weight: 650; font-size: 13.5px; }
+.type-option.active .type-opt-title { color: var(--accent); }
+.type-opt-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+
+.type-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #1d2830;
+  border: 1px solid #32434f;
+  color: var(--ink);
+}
+.type-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.type-filter-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: #161e24;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.type-filter-btn.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.scanlag-opts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: #11171c;
+}
 </style>
 </head>
 <body>
 
 <header class="topbar">
   <div>
-    <h1><a href="#home" id="hub-home-link" style="color:inherit;text-decoration:none;">Lab Microscopy Hub</a></h1>
+    <h1><a href="#home" id="hub-home-link" style="color:inherit;text-decoration:none;">NQB Lab Experiment Hub</a></h1>
     <div class="sub" id="hub-subtitle">Loading folders…</div>
   </div>
   <div class="spacer"></div>
@@ -650,17 +724,18 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 
   <!-- Inside a User Folder: Only that folder's experiments -->
   <section id="folder-detail-view" hidden>
-    <div class="view-head" style="margin-bottom: 14px;">
+    <div class="view-head" style="margin-bottom: 12px;">
       <button type="button" class="back-btn" id="btn-back-folders">← All Folders</button>
       <span class="crumb-sep">/</span>
       <h2 id="active-folder-heading">📁 Folder</h2>
       <span class="folder-count-pill" id="active-folder-count">0</span>
       <input type="search" id="search-input" class="search-box" placeholder="Search experiments in this folder…" />
     </div>
+    <div id="type-filter-bar" class="type-filter-bar" hidden></div>
     <div id="exp-grid" class="grid"></div>
     <div id="exp-empty" class="empty" hidden>
       <h3 id="empty-title">No experiments in this folder yet</h3>
-      <p>Click <b>+ New Experiment</b> to browse a folder of microscopy TIFFs and start an analysis.</p>
+      <p>Click <b>+ New Experiment</b> to choose an experiment type (Microscopy, ScanLag, …) and start an analysis.</p>
       <div style="margin-top: 12px;">
         <button type="button" class="primary" id="btn-empty-new">+ New Experiment</button>
       </div>
@@ -677,7 +752,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
     </div>
     <div class="modal-body">
       <div class="steps">
-        <div class="step-pill active" id="step-ind-1">1. Images &amp; Folder</div>
+        <div class="step-pill active" id="step-ind-1">1. Type &amp; Folder</div>
         <div class="step-pill" id="step-ind-2">2. Position Map</div>
         <div class="step-pill" id="step-ind-3">3. Analyses &amp; Run</div>
       </div>
@@ -685,6 +760,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 
       <!-- Step 1 -->
       <section id="wiz-step-1">
+        <div class="field" style="margin-bottom: 6px;">
+          <label>Experiment type *</label>
+        </div>
+        <div class="type-picker" id="wiz-type-picker"></div>
+
         <div class="form-grid">
           <div class="field">
             <label for="wiz-name">Experiment name *</label>
@@ -698,16 +778,16 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
             </div>
           </div>
           <div class="field full">
-            <label for="wiz-raw-dir">Raw images folder on this PC or external drive *</label>
+            <label for="wiz-raw-dir" id="wiz-raw-dir-label">Raw microscopy images folder *</label>
             <div class="input-row">
-              <input type="text" id="wiz-raw-dir" placeholder="Click Browse… or paste a folder path (e.g. F:\MyExperiment)" />
+              <input type="text" id="wiz-raw-dir" placeholder="Click Browse… or paste a folder path" />
               <button type="button" class="primary" id="wiz-browse-raw">📁 Browse…</button>
             </div>
           </div>
         </div>
 
-        <details style="margin-top: 12px;">
-          <summary>Advanced options (custom filenames, frame interval, pre-computed masks)</summary>
+        <details id="wiz-adv-microscopy" style="margin-top: 12px;">
+          <summary>Advanced microscopy options (custom filenames, frame interval, pre-computed masks)</summary>
           <div class="form-grid" style="margin-top: 10px;">
             <div class="field">
               <label for="wiz-struct-ch">Structure channel (blank = auto Phase/BF)</label>
@@ -730,13 +810,23 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
             </div>
           </div>
         </details>
+
+        <details id="wiz-adv-scanlag" style="margin-top: 12px;" hidden>
+          <summary>Advanced ScanLag options (plates per scanner)</summary>
+          <div class="form-grid" style="margin-top: 10px;">
+            <div class="field">
+              <label for="wiz-plates-per-scanner">Plates per scanner board (default 6: 1–3 left, 4–6 right)</label>
+              <input type="number" id="wiz-plates-per-scanner" min="1" max="24" value="6" />
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- Step 2 -->
       <section id="wiz-step-2" hidden>
         <div class="scan-banner" id="scan-summary"></div>
         <div class="map-tools" style="margin-top: 10px;">
-          <input type="text" id="bulk-range" placeholder="Pos range (e.g. 0-9 or all)" style="width: 170px;" />
+          <input type="text" id="bulk-range" placeholder="Pos range (e.g. 0-9 or all)" style="width: 195px;" />
           <select id="bulk-col" style="width: 130px;"></select>
           <input type="text" id="bulk-val" placeholder="Value (e.g. Amp 5ug/mL)" style="width: 185px;" />
           <button type="button" id="bulk-apply">Fill</button>
@@ -744,7 +834,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
           <button type="button" id="btn-paste-toggle">Paste Excel / CSV</button>
         </div>
         <div id="paste-box" class="paste-box" hidden>
-          <textarea id="paste-text" rows="5" placeholder="Paste directly from Excel (tab-separated) or CSV with header row, e.g.:&#10;pos,condition,strain,treatment&#10;0,Control,WT,None&#10;1,Ampicillin,WT,5ug/mL"></textarea>
+          <textarea id="paste-text" rows="5" placeholder="Paste directly from Excel (tab-separated) or CSV with header row"></textarea>
           <div style="display: flex; gap: 8px;">
             <button type="button" class="primary" id="btn-paste-apply">Apply pasted table</button>
             <button type="button" id="btn-paste-cancel">Cancel</button>
@@ -760,10 +850,40 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
         <div class="scan-banner" id="run-summary"></div>
         <div style="margin-top: 10px; font-weight: 600;">Select analyses to run:</div>
         <div class="preset-list" id="preset-list" style="margin-top: 6px;"></div>
-        <label style="display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12.5px;">
-          <input type="checkbox" id="wiz-omnipose" checked />
-          Use Omnipose bacterial segmentation (recommended; falls back to thresholding if unavailable)
-        </label>
+
+        <!-- Microscopy-specific options -->
+        <div id="wiz-opts-microscopy">
+          <label style="display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12.5px;">
+            <input type="checkbox" id="wiz-omnipose" checked />
+            Use Omnipose bacterial segmentation (recommended; falls back to thresholding if unavailable)
+          </label>
+        </div>
+
+        <!-- ScanLag-specific options -->
+        <div id="wiz-opts-scanlag" class="scanlag-opts-grid" hidden>
+          <div class="field">
+            <label for="wiz-sl-detector">Colony detector</label>
+            <select id="wiz-sl-detector">
+              <option value="unet">U-Net v1 (NVIDIA GPU, recommended)</option>
+              <option value="classical">Classical threshold (CPU, MATLAB-style)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wiz-sl-growth">Growth metrics</label>
+            <select id="wiz-sl-growth">
+              <option value="both">Both radial growth &amp; doubling time</option>
+              <option value="radial">Radial growth rate only</option>
+              <option value="doubling">Doubling time (20→80 px) only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wiz-sl-merged">Merged colony frames</label>
+            <select id="wiz-sl-merged">
+              <option value="exclude">Stop growth fit at first merge (default)</option>
+              <option value="split">Use footprint-split area after merge</option>
+            </select>
+          </div>
+        </div>
       </section>
     </div>
     <div class="modal-foot">
@@ -909,7 +1029,9 @@ const $ = (id) => document.getElementById(id);
 let experiments = [];
 let userFolders = [];
 let presetsCatalog = [];
+let experimentTypes = [];
 let activeFolder = null; // null = Front Page (User Folders grid); string = open folder name
+let activeTypeFilter = "__ALL__";
 let pollTimer = 0;
 
 function readFolderFromHash() {
@@ -925,6 +1047,7 @@ function readFolderFromHash() {
 
 function setActiveFolder(folderName, { updateHash = true } = {}) {
   activeFolder = folderName || null;
+  activeTypeFilter = "__ALL__";
   if ($("search-input")) $("search-input").value = "";
   if (updateHash) {
     const targetHash = activeFolder ? `#folder=${encodeURIComponent(activeFolder)}` : "";
@@ -943,6 +1066,7 @@ activeFolder = readFolderFromHash();
 
 // Wizard state
 let wizStep = 1;
+let wizType = "microscopy";
 let scanResult = null;
 let mapColumns = ["pos", "condition", "strain", "notes"];
 let mapRows = [];
@@ -958,6 +1082,47 @@ let fbEditingPath = false;
 // User / Edit modal state
 let onUserCreatedCallback = null;
 let editingExpId = null;
+
+function fallbackTypeSpecs() {
+  return [
+    {
+      id: "microscopy",
+      label: "Time-lapse Microscopy",
+      short_label: "Microscopy",
+      icon: "🔬",
+      description: "2D time-lapse TIFF stacks (Micro-Manager / multi-channel phase & fluorescence) with Omnipose segmentation, founder tracking, and interactive position viewer.",
+      input_label: "Raw microscopy images folder",
+      input_placeholder: "Click Browse… or paste a folder with Pos* / TIFF files",
+      map_kind: "positions",
+      viewer_kind: "position_viewer",
+      default_presets: ["founder_v2"],
+      presets: presetsCatalog,
+    },
+    {
+      id: "scanlag",
+      label: "ScanLag (Plate Scanner)",
+      short_label: "ScanLag",
+      icon: "🧫",
+      description: "Flatbed-scanner agar-plate time-lapse TIFFs with U-Net / classical colony detection, appearance-time & growth-rate distributions, QC report, and interactive colony viewer.",
+      input_label: "ScanLag raw scans folder",
+      input_placeholder: "Click Browse… or paste a folder containing scanner subfolders or scan TIFFs",
+      map_kind: "plates",
+      viewer_kind: "static_artifacts",
+      default_presets: ["scanlag_full"],
+      presets: [],
+    },
+  ];
+}
+
+function getTypeList() {
+  return experimentTypes.length ? experimentTypes : fallbackTypeSpecs();
+}
+
+function getTypeSpec(typeId) {
+  const key = String(typeId || "microscopy").toLowerCase();
+  const list = getTypeList();
+  return list.find((t) => t.id === key) || list[0];
+}
 
 async function apiJson(url, opts = {}) {
   const r = await fetch(url, { cache: "no-store", ...opts });
@@ -1083,6 +1248,97 @@ function renderFolderGrid() {
   grid.append(addCard);
 }
 
+function renderTypeFilterBar(inFolder) {
+  const bar = $("type-filter-bar");
+  const counts = new Map();
+  for (const e of inFolder) {
+    const tid = e.experiment_type || "microscopy";
+    counts.set(tid, (counts.get(tid) || 0) + 1);
+  }
+  if (counts.size <= 1) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    activeTypeFilter = "__ALL__";
+    return;
+  }
+  if (activeTypeFilter !== "__ALL__" && !counts.has(activeTypeFilter)) {
+    activeTypeFilter = "__ALL__";
+  }
+
+  bar.hidden = false;
+  bar.replaceChildren();
+
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "type-filter-btn" + (activeTypeFilter === "__ALL__" ? " active" : "");
+  allBtn.textContent = `All (${inFolder.length})`;
+  allBtn.onclick = () => {
+    activeTypeFilter = "__ALL__";
+    renderHub();
+  };
+  bar.append(allBtn);
+
+  for (const [tid, cnt] of counts.entries()) {
+    const spec = getTypeSpec(tid);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "type-filter-btn" + (activeTypeFilter === tid ? " active" : "");
+    btn.textContent = `${spec.icon || "🧪"} ${spec.short_label || tid} (${cnt})`;
+    btn.onclick = () => {
+      activeTypeFilter = tid;
+      renderHub();
+    };
+    bar.append(btn);
+  }
+}
+
+function renderCardStatsHtml(exp, expType) {
+  if (expType === "scanlag") {
+    const sm = exp.summary || {};
+    const nPlates = sm.n_plates != null ? sm.n_plates : (exp.n_positions || 0);
+    const nColonies = sm.n_colonies != null ? sm.n_colonies : (exp.n_founders || 0);
+    const nConds = sm.n_conditions != null ? sm.n_conditions : 0;
+    const nFlagged = sm.n_flagged != null ? sm.n_flagged : 0;
+    const condExtra = nFlagged > 0
+      ? ` <small style="color:var(--warn);font-weight:400;">(${nFlagged} flagged)</small>`
+      : "";
+    return `
+      <div class="stats-row">
+        <div>
+          <div class="stat-label">Plates</div>
+          <div class="stat-val">${nPlates}</div>
+        </div>
+        <div>
+          <div class="stat-label">Colonies</div>
+          <div class="stat-val">${nColonies}</div>
+        </div>
+        <div>
+          <div class="stat-label">Conditions</div>
+          <div class="stat-val">${nConds}${condExtra}</div>
+        </div>
+      </div>
+    `;
+  }
+  const revPct = exp.n_founders > 0 ? Math.round((100 * exp.n_reviewed) / exp.n_founders) : 0;
+  return `
+    <div class="stats-row">
+      <div>
+        <div class="stat-label">Positions</div>
+        <div class="stat-val">${exp.n_positions || 0}</div>
+      </div>
+      <div>
+        <div class="stat-label">Founders</div>
+        <div class="stat-val">${exp.n_founders || 0}</div>
+      </div>
+      <div>
+        <div class="stat-label">Reviewed</div>
+        <div class="stat-val">${exp.n_reviewed || 0}${exp.n_founders ? ` <small style="color:var(--muted);font-weight:400;">(${revPct}%)</small>` : ""}</div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${revPct}%"></div></div>
+      </div>
+    </div>
+  `;
+}
+
 function renderHub() {
   // Normalize activeFolder casing against loaded userFolders
   if (activeFolder !== null) {
@@ -1116,10 +1372,15 @@ function renderHub() {
   const inFolder = experiments.filter((e) => (e.owner || "").toLowerCase() === activeFolder.toLowerCase());
   $("active-folder-count").textContent = `${inFolder.length} experiment${inFolder.length === 1 ? "" : "s"}`;
 
+  renderTypeFilterBar(inFolder);
+
   const q = ($("search-input").value || "").trim().toLowerCase();
   const filtered = inFolder.filter((e) => {
+    const tid = e.experiment_type || "microscopy";
+    if (activeTypeFilter !== "__ALL__" && tid !== activeTypeFilter) return false;
     if (!q) return true;
-    const hay = `${e.name} ${e.status} ${e.id} ${(e.presets || []).join(" ")}`.toLowerCase();
+    const tLabel = (e.type_info && e.type_info.label) || tid;
+    const hay = `${e.name} ${e.status} ${e.id} ${tid} ${tLabel} ${(e.presets || []).join(" ")}`.toLowerCase();
     return hay.includes(q);
   });
 
@@ -1134,7 +1395,8 @@ function renderHub() {
     const card = document.createElement("article");
     card.className = "card";
 
-    const revPct = exp.n_founders > 0 ? Math.round((100 * exp.n_reviewed) / exp.n_founders) : 0;
+    const expType = exp.experiment_type || "microscopy";
+    const tInfo = exp.type_info || getTypeSpec(expType);
     const presetHtml = (exp.presets || [])
       .map((p) => `<span class="preset-tag">${escapeHtml(p)}</span>`)
       .join("");
@@ -1148,23 +1410,10 @@ function renderHub() {
         <span class="badge ${escapeHtml(exp.status)}">${escapeHtml(exp.status)}</span>
       </div>
       <div class="meta-line">
+        <span class="type-pill">${escapeHtml(tInfo.icon || "🧪")} ${escapeHtml(tInfo.short_label || expType)}</span>
         <span>Updated: ${escapeHtml(fmtDate(exp.updated_at))}</span>
       </div>
-      <div class="stats-row">
-        <div>
-          <div class="stat-label">Positions</div>
-          <div class="stat-val">${exp.n_positions || 0}</div>
-        </div>
-        <div>
-          <div class="stat-label">Founders</div>
-          <div class="stat-val">${exp.n_founders || 0}</div>
-        </div>
-        <div>
-          <div class="stat-label">Reviewed</div>
-          <div class="stat-val">${exp.n_reviewed || 0}${exp.n_founders ? ` <small style="color:var(--muted);font-weight:400;">(${revPct}%)</small>` : ""}</div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${revPct}%"></div></div>
-        </div>
-      </div>
+      ${renderCardStatsHtml(exp, expType)}
       ${presetHtml ? `<div class="preset-tags">${presetHtml}</div>` : ""}
       ${exp.status === "running" || exp.status === "queued" ? `<div class="progress-note">${escapeHtml(exp.progress || "Processing…")}</div>` : ""}
       ${exp.status === "failed" && exp.error ? `<div class="error-note">${escapeHtml(exp.error)}</div>` : ""}
@@ -1174,14 +1423,35 @@ function renderHub() {
     card.querySelector(".btn-rename").onclick = () => openEditExperimentModal(exp);
 
     const actions = card.querySelector(".card-actions");
-    if (exp.status === "ready" && exp.viewer_url) {
-      const openLink = document.createElement("a");
-      openLink.className = "btn primary";
-      openLink.href = exp.viewer_url;
-      openLink.textContent = "Open Viewer →";
-      actions.append(openLink);
+    if (exp.status === "ready") {
+      if (exp.viewer_url) {
+        const openLink = document.createElement("a");
+        openLink.className = "btn primary";
+        openLink.href = exp.viewer_url;
+        const artUrls = exp.artifact_urls || {};
+        openLink.textContent = (expType === "scanlag" && exp.viewer_url === artUrls.density)
+          ? "Open Density Check →"
+          : "Open Viewer →";
+        actions.append(openLink);
+      }
 
-      if (exp.reviews_db) {
+      if (expType === "scanlag") {
+        const artUrls = exp.artifact_urls || {};
+        const extraLinks = [
+          ["histograms", "Histograms"],
+          ["qc", "QC Report"],
+          ["density", "Density"],
+        ];
+        for (const [k, label] of extraLinks) {
+          if (artUrls[k] && artUrls[k] !== exp.viewer_url) {
+            const a = document.createElement("a");
+            a.className = "btn";
+            a.href = artUrls[k];
+            a.textContent = label;
+            actions.append(a);
+          }
+        }
+      } else if (exp.reviews_db) {
         const repBtn = document.createElement("button");
         repBtn.type = "button";
         repBtn.textContent = "Review Report";
@@ -1204,9 +1474,9 @@ function renderHub() {
     delBtn.type = "button";
     delBtn.className = "danger";
     delBtn.textContent = "Remove";
-    delBtn.title = "Unregister from Hub (never deletes raw images)";
+    delBtn.title = "Unregister from Hub (never deletes raw data)";
     delBtn.onclick = async () => {
-      if (!confirm(`Remove "${exp.name}" from the Lab Hub?\n\nRaw microscopy images on disk will NOT be deleted.`)) {
+      if (!confirm(`Remove "${exp.name}" from the NQB Lab Experiment Hub?\n\nRaw data files on disk will NOT be deleted.`)) {
         return;
       }
       try {
@@ -1251,6 +1521,15 @@ async function loadPresets() {
     presetsCatalog = Array.isArray(data.presets) ? data.presets : [];
   } catch {
     presetsCatalog = [];
+  }
+}
+
+async function loadExperimentTypes() {
+  try {
+    const data = await apiJson("/hub-api/types");
+    experimentTypes = Array.isArray(data.types) ? data.types : [];
+  } catch {
+    experimentTypes = [];
   }
 }
 
@@ -1520,8 +1799,9 @@ async function fbNavigate(pathStr, { pushHistory = true } = {}) {
 
     const statusEl = $("fb-status-bar");
     const badges = [];
+    if (data.scanlag_scans > 0) badges.push(`✓ ${data.scanlag_scans} ScanLag scan TIFF${data.scanlag_scans === 1 ? "" : "s"}`);
     if (data.pos_dirs > 0) badges.push(`✓ ${data.pos_dirs} Pos* folder${data.pos_dirs === 1 ? "" : "s"}`);
-    if (data.tiff_count > 0) badges.push(`✓ ${data.tiff_count} TIFF image${data.tiff_count === 1 ? "" : "s"}`);
+    if (data.tiff_count > 0 && !data.scanlag_scans) badges.push(`✓ ${data.tiff_count} TIFF image${data.tiff_count === 1 ? "" : "s"}`);
     if (data.has_metadata) badges.push("✓ Micro-Manager metadata.txt");
     if (badges.length) {
       statusEl.className = "fb-status-bar detected";
@@ -1561,6 +1841,41 @@ function setWizError(msg) {
   $("wiz-error").textContent = msg || "";
 }
 
+function renderTypePicker() {
+  const box = $("wiz-type-picker");
+  box.replaceChildren();
+  for (const spec of getTypeList()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "type-option" + (wizType === spec.id ? " active" : "");
+    btn.dataset.typeId = spec.id;
+    btn.innerHTML = `
+      <span class="type-opt-icon">${escapeHtml(spec.icon || "🧪")}</span>
+      <div>
+        <div class="type-opt-title">${escapeHtml(spec.label)}</div>
+        <div class="type-opt-desc">${escapeHtml(spec.description || "")}</div>
+      </div>
+    `;
+    btn.onclick = () => selectWizType(spec.id);
+    box.append(btn);
+  }
+}
+
+function selectWizType(typeId) {
+  const spec = getTypeSpec(typeId);
+  wizType = spec.id;
+  for (const btn of $("wiz-type-picker").querySelectorAll(".type-option")) {
+    btn.classList.toggle("active", btn.dataset.typeId === wizType);
+  }
+  $("step-ind-2").textContent = spec.map_kind === "plates" ? "2. Plate Layout" : "2. Position Map";
+  $("wiz-raw-dir-label").textContent = `${spec.input_label || "Raw data folder"} *`;
+  $("wiz-raw-dir").placeholder = spec.input_placeholder || "Click Browse… or paste a folder path";
+  $("wiz-adv-microscopy").hidden = wizType !== "microscopy";
+  $("wiz-adv-scanlag").hidden = wizType !== "scanlag";
+  $("wiz-opts-microscopy").hidden = wizType !== "microscopy";
+  $("wiz-opts-scanlag").hidden = wizType !== "scanlag";
+}
+
 function setWizStep(step) {
   wizStep = step;
   setWizError("");
@@ -1578,6 +1893,7 @@ function setWizStep(step) {
 
 function openWizard() {
   scanResult = null;
+  wizType = "microscopy";
   mapColumns = ["pos", "condition", "strain", "notes"];
   mapRows = [];
   $("wiz-name").value = "";
@@ -1588,7 +1904,13 @@ function openWizard() {
   $("wiz-interval").value = "";
   $("wiz-pattern").value = "";
   $("wiz-masks-dir").value = "";
+  $("wiz-plates-per-scanner").value = "6";
+  $("wiz-sl-detector").value = "unet";
+  $("wiz-sl-growth").value = "both";
+  $("wiz-sl-merged").value = "exclude";
   $("paste-box").hidden = true;
+  renderTypePicker();
+  selectWizType("microscopy");
   setWizStep(1);
   $("wizard-backdrop").hidden = false;
   $("wiz-name").focus();
@@ -1598,29 +1920,61 @@ function closeWizard() {
   $("wizard-backdrop").hidden = true;
 }
 
+function expandPlateNumbers(specStr) {
+  const out = [];
+  for (const rawPart of String(specStr || "").split(",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const m = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (m) {
+      const a = parseInt(m[1], 10);
+      const b = parseInt(m[2], 10);
+      for (let k = Math.min(a, b); k <= Math.max(a, b); k++) out.push(String(k));
+    } else if (/^\d+$/.test(part)) {
+      out.push(String(parseInt(part, 10)));
+    }
+  }
+  return out;
+}
+
+function parseBoolish(val) {
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes" || s === "y" || s === "x" || s === "exclude";
+}
+
 function renderMapTable() {
   const tbl = $("map-table");
   tbl.replaceChildren();
+  const isScanlag = wizType === "scanlag";
+  const readonlyCols = isScanlag ? new Set(["scanner", "plate"]) : new Set(["pos"]);
 
   const bulkCol = $("bulk-col");
   const prevBulk = bulkCol.value;
   bulkCol.replaceChildren();
   for (const col of mapColumns) {
-    if (col === "pos") continue;
+    if (readonlyCols.has(col)) continue;
     bulkCol.add(new Option(col, col));
   }
-  if (prevBulk && mapColumns.includes(prevBulk)) bulkCol.value = prevBulk;
+  if (prevBulk && mapColumns.includes(prevBulk) && !readonlyCols.has(prevBulk)) {
+    bulkCol.value = prevBulk;
+  }
 
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
   for (const col of mapColumns) {
     const th = document.createElement("th");
-    th.textContent = col === "pos" ? "Position" : col;
+    if (col === "pos") th.textContent = "Position";
+    else if (col === "scanner") th.textContent = "Scanner";
+    else if (col === "plate") th.textContent = "Plate";
+    else if (col === "exclude") th.textContent = "Exclude";
+    else th.textContent = col;
     hr.append(th);
   }
-  const thFrames = document.createElement("th");
-  thFrames.textContent = "Frames";
-  hr.append(thFrames);
+  if (!isScanlag) {
+    const thFrames = document.createElement("th");
+    thFrames.textContent = "Frames";
+    hr.append(thFrames);
+  }
   thead.append(hr);
   tbl.append(thead);
 
@@ -1628,11 +1982,26 @@ function renderMapTable() {
   for (let i = 0; i < mapRows.length; i++) {
     const row = mapRows[i];
     const tr = document.createElement("tr");
+    if (isScanlag && row.exclude) tr.style.opacity = "0.52";
     for (const col of mapColumns) {
       const td = document.createElement("td");
       if (col === "pos") {
         td.className = "pos-col";
         td.textContent = `Pos${row.pos}`;
+      } else if (col === "scanner" || col === "plate") {
+        td.className = "pos-col";
+        td.textContent = String(row[col] ?? "");
+      } else if (isScanlag && col === "exclude") {
+        td.style.textAlign = "center";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = !!row.exclude;
+        cb.style.width = "auto";
+        cb.onchange = () => {
+          row.exclude = cb.checked;
+          tr.style.opacity = row.exclude ? "0.52" : "";
+        };
+        td.append(cb);
       } else {
         const inp = document.createElement("input");
         inp.type = "text";
@@ -1644,11 +2013,13 @@ function renderMapTable() {
       }
       tr.append(td);
     }
-    const tdFr = document.createElement("td");
-    tdFr.style.color = "var(--muted)";
-    tdFr.style.fontFamily = "var(--mono)";
-    tdFr.textContent = String(row._n_frames ?? "");
-    tr.append(tdFr);
+    if (!isScanlag) {
+      const tdFr = document.createElement("td");
+      tdFr.style.color = "var(--muted)";
+      tdFr.style.fontFamily = "var(--mono)";
+      tdFr.textContent = String(row._n_frames ?? "");
+      tr.append(tdFr);
+    }
     tbody.append(tr);
   }
   tbl.append(tbody);
@@ -1660,6 +2031,39 @@ function parseDelimited(text) {
   const sep = lines[0].includes("\t") ? "\t" : ",";
   const splitLine = (line) => line.split(sep).map((s) => s.trim().replace(/^"|"$/g, ""));
   const headers = splitLine(lines[0]).map((h) => h.trim()).filter(Boolean);
+
+  if (wizType === "scanlag") {
+    const scIdx = headers.findIndex((h) => ["scanner", "scanner_id", "board"].includes(h.toLowerCase()));
+    const plIdx = headers.findIndex((h) => ["plate", "plates", "plate_num", "slot"].includes(h.toLowerCase()));
+    if (plIdx < 0) {
+      throw new Error("Header row must include a 'plate' or 'plates' column (and 'scanner' when multiple scanners exist).");
+    }
+    const scannersInRows = Array.from(new Set(mapRows.map((r) => r.scanner)));
+    if (scIdx < 0 && scannersInRows.length > 1) {
+      throw new Error("Multiple scanners detected — include a 'scanner' column in the pasted table.");
+    }
+    const defaultScanner = scannersInRows[0] || "";
+    const outCols = headers.filter((_, idx) => idx !== scIdx && idx !== plIdx);
+    const parsed = new Map(); // `${scanner.toLowerCase()}:${plate}` -> rec
+    for (let i = 1; i < lines.length; i++) {
+      const vals = splitLine(lines[i]);
+      const scannerVal = (scIdx >= 0 ? (vals[scIdx] || "") : defaultScanner).trim();
+      const plateSpec = (vals[plIdx] || "").trim();
+      if (!scannerVal || !plateSpec) continue;
+      const plates = expandPlateNumbers(plateSpec);
+      if (!plates.length) continue;
+      const rec = {};
+      headers.forEach((h, idx) => {
+        if (idx === scIdx || idx === plIdx) return;
+        rec[h] = h.toLowerCase() === "exclude" ? parseBoolish(vals[idx]) : (vals[idx] ?? "");
+      });
+      for (const p of plates) {
+        parsed.set(`${scannerVal.toLowerCase()}:${p}`, rec);
+      }
+    }
+    return { outCols, parsed };
+  }
+
   const posIdx = headers.findIndex((h) => ["pos", "position", "field", "field_id", "xy"].includes(h.toLowerCase()));
   if (posIdx < 0) throw new Error("Header row must include a 'pos' (or 'position') column.");
   const outCols = ["pos", ...headers.filter((_, idx) => idx !== posIdx)];
@@ -1682,6 +2086,41 @@ function applyBulkFill() {
   const col = $("bulk-col").value;
   const val = $("bulk-val").value;
   if (!col) return;
+
+  if (wizType === "scanlag") {
+    const setVal = col === "exclude" ? parseBoolish(val) : val;
+    let matcher = () => false;
+    if (!spec || spec === "all" || spec === "*") {
+      matcher = () => true;
+    } else if (spec.includes(":")) {
+      const rules = [];
+      for (const chunk of spec.split(/\s+/)) {
+        const idx = chunk.indexOf(":");
+        if (idx < 0) continue;
+        const scPat = chunk.slice(0, idx).trim();
+        const plates = new Set(expandPlateNumbers(chunk.slice(idx + 1)));
+        rules.push({ scPat, plates });
+      }
+      matcher = (row) => rules.some((r) =>
+        String(row.scanner).toLowerCase() === r.scPat &&
+        (r.plates.size === 0 || r.plates.has(String(row.plate)))
+      );
+    } else {
+      const plates = new Set(expandPlateNumbers(spec));
+      if (plates.size > 0) {
+        matcher = (row) => plates.has(String(row.plate));
+      } else {
+        const names = new Set(spec.split(",").map((s) => s.trim()).filter(Boolean));
+        matcher = (row) => names.has(String(row.scanner).toLowerCase());
+      }
+    }
+    for (const row of mapRows) {
+      if (matcher(row)) row[col] = setVal;
+    }
+    renderMapTable();
+    return;
+  }
+
   let matcher = () => false;
   if (!spec || spec === "all" || spec === "*") {
     matcher = () => true;
@@ -1708,14 +2147,16 @@ function applyBulkFill() {
 function renderPresetsStep() {
   const box = $("preset-list");
   box.replaceChildren();
-  const defaults = new Set(["founder_v2"]);
+  const spec = getTypeSpec(wizType);
+  const presets = (spec.presets && spec.presets.length) ? spec.presets : (wizType === "microscopy" ? presetsCatalog : []);
+  const defaults = new Set(spec.default_presets || (presets[0] ? [presets[0].name] : []));
   const presetTitles = {
     raw_viewer: "Raw Position Viewer (no segmentation)",
     founder_v2: "Founder Tracking & Division Analysis (v2)",
     cell_area_growth: "Cell Area & Growth Curves",
     fluorescence_intensity: "Fluorescence Intensity Traces",
   };
-  for (const p of presetsCatalog) {
+  for (const p of presets) {
     const lbl = document.createElement("label");
     lbl.className = "preset-card";
     const cb = document.createElement("input");
@@ -1725,14 +2166,29 @@ function renderPresetsStep() {
     const info = document.createElement("div");
     const niceTitle = p.label || presetTitles[p.name] || p.name;
     info.innerHTML = `<div class="ptitle">${escapeHtml(niceTitle)} <span class="preset-tag">${escapeHtml(p.name)}</span></div>` +
-      `<div class="pdesc">${escapeHtml(p.description)}</div>`;
+      `<div class="pdesc">${escapeHtml(p.description || "")}</div>`;
     lbl.append(cb, info);
     box.append(lbl);
   }
-  const labelled = mapRows.filter((r) => (r.condition || "").trim()).length;
-  $("run-summary").innerHTML =
-    `<b>${escapeHtml($("wiz-name").value.trim())}</b> · Folder: <b>📁 ${escapeHtml($("wiz-owner").value || "Hagai")}</b><br>` +
-    `Images: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_positions}</b> positions (${labelled} with condition labels) · Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b>`;
+
+  $("wiz-opts-microscopy").hidden = wizType !== "microscopy";
+  $("wiz-opts-scanlag").hidden = wizType !== "scanlag";
+
+  if (wizType === "scanlag") {
+    const activeRows = mapRows.filter((r) => !r.exclude);
+    const excludedCount = mapRows.length - activeRows.length;
+    const labelled = activeRows.filter((r) => (r.condition || "").trim()).length;
+    $("run-summary").innerHTML =
+      `${escapeHtml(spec.icon || "🧫")} <b>${escapeHtml($("wiz-name").value.trim())}</b> · Folder: <b>📁 ${escapeHtml($("wiz-owner").value || "Hagai")}</b><br>` +
+      `Scans: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_scanners}</b> scanner${scanResult.n_scanners === 1 ? "" : "s"} · ` +
+      `<b>${activeRows.length}</b> active plate${activeRows.length === 1 ? "" : "s"}${excludedCount ? ` (${excludedCount} excluded)` : ""} · ` +
+      `<b>${labelled}</b> with condition labels`;
+  } else {
+    const labelled = mapRows.filter((r) => (r.condition || "").trim()).length;
+    $("run-summary").innerHTML =
+      `${escapeHtml(spec.icon || "🔬")} <b>${escapeHtml($("wiz-name").value.trim())}</b> · Folder: <b>📁 ${escapeHtml($("wiz-owner").value || "Hagai")}</b><br>` +
+      `Images: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_positions}</b> positions (${labelled} with condition labels) · Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b>`;
+  }
 }
 
 async function handleWizardNext() {
@@ -1743,37 +2199,74 @@ async function handleWizardNext() {
     const rawDir = $("wiz-raw-dir").value.trim();
     if (!name) return setWizError("Please enter an experiment name.");
     if (!owner) return setWizError("Please choose a user folder.");
-    if (!rawDir) return setWizError("Please select or enter a raw images folder.");
+    if (!rawDir) return setWizError("Please select or enter a raw data folder.");
 
     $("wiz-next").disabled = true;
     $("wiz-next").textContent = "Scanning…";
     try {
-      const intervalVal = $("wiz-interval").value.trim();
-      scanResult = await apiJson("/hub-api/scan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          raw_dir: rawDir,
-          file_pattern: $("wiz-pattern").value.trim() || null,
-          structure_channel: $("wiz-struct-ch").value.trim() || null,
-          frame_interval_s: intervalVal ? Number(intervalVal) : null,
-        }),
-      });
-      mapColumns = ["pos", "condition", "strain", "notes"];
-      mapRows = (scanResult.positions || []).map((p) => ({
-        pos: p.pos,
-        condition: "",
-        strain: "",
-        notes: "",
-        _n_frames: p.n_frames,
-      }));
-      const unwrapped = scanResult.raw_root && scanResult.raw_root.toLowerCase() !== rawDir.replace(/[\\/]+$/, "").toLowerCase();
-      $("scan-summary").innerHTML =
-        `Found <b>${scanResult.n_positions}</b> position${scanResult.n_positions === 1 ? "" : "s"} · ` +
-        `Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b> · ` +
-        `Structure channel: <b>${escapeHtml(scanResult.structure_channel)}</b>` +
-        (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "") +
-        (unwrapped ? `<br><span style="color:var(--muted);">Auto-opened acquisition folder: <code>${escapeHtml(scanResult.raw_root)}</code></span>` : "");
+      if (wizType === "scanlag") {
+        const platesPerScanner = Math.max(1, Math.min(24, Number($("wiz-plates-per-scanner").value || 6)));
+        scanResult = await apiJson("/hub-api/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            experiment_type: "scanlag",
+            raw_dir: rawDir,
+            plates_per_scanner: platesPerScanner,
+          }),
+        });
+        mapColumns = ["scanner", "plate", "exclude", "condition", "strain", "replicate"];
+        mapRows = (scanResult.plate_rows || []).map((r) => ({
+          scanner: r.scanner,
+          plate: String(r.plate),
+          exclude: !!r.exclude,
+          condition: r.condition || "",
+          strain: r.strain || "",
+          replicate: r.replicate || "",
+        }));
+        const scDetails = (scanResult.scanners || [])
+          .map((s) => `<b>${escapeHtml(s.name)}</b> (${s.n_scans} scans${s.interval_min ? `, ~${s.interval_min} min` : ""}${s.duration_h ? `, ${s.duration_h}h` : ""})`)
+          .join(" · ");
+        $("scan-summary").innerHTML =
+          `Found <b>${scanResult.n_scanners}</b> scanner${scanResult.n_scanners === 1 ? "" : "s"} · ` +
+          `<b>${scanResult.total_scans}</b> total scans · ` +
+          `<b>${scanResult.n_plates}</b> plate slots (${scanResult.n_plates_per_scanner}/scanner)` +
+          (scDetails ? `<br><span style="color:var(--muted);">${scDetails}</span>` : "");
+        $("bulk-range").placeholder = "Plates (e.g. 1-3, S1:4-6, all)";
+        $("bulk-val").placeholder = "Value (or true/false for exclude)";
+        $("paste-text").placeholder = "Paste from Excel/CSV with header row (e.g. scanner, plate, condition, strain — or condition, scanner, plates)";
+      } else {
+        const intervalVal = $("wiz-interval").value.trim();
+        scanResult = await apiJson("/hub-api/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            experiment_type: "microscopy",
+            raw_dir: rawDir,
+            file_pattern: $("wiz-pattern").value.trim() || null,
+            structure_channel: $("wiz-struct-ch").value.trim() || null,
+            frame_interval_s: intervalVal ? Number(intervalVal) : null,
+          }),
+        });
+        mapColumns = ["pos", "condition", "strain", "notes"];
+        mapRows = (scanResult.positions || []).map((p) => ({
+          pos: p.pos,
+          condition: "",
+          strain: "",
+          notes: "",
+          _n_frames: p.n_frames,
+        }));
+        const unwrapped = scanResult.raw_root && scanResult.raw_root.toLowerCase() !== rawDir.replace(/[\\/]+$/, "").toLowerCase();
+        $("scan-summary").innerHTML =
+          `Found <b>${scanResult.n_positions}</b> position${scanResult.n_positions === 1 ? "" : "s"} · ` +
+          `Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b> · ` +
+          `Structure channel: <b>${escapeHtml(scanResult.structure_channel)}</b>` +
+          (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "") +
+          (unwrapped ? `<br><span style="color:var(--muted);">Auto-opened acquisition folder: <code>${escapeHtml(scanResult.raw_root)}</code></span>` : "");
+        $("bulk-range").placeholder = "Pos range (e.g. 0-9 or all)";
+        $("bulk-val").placeholder = "Value (e.g. Amp 5ug/mL)";
+        $("paste-text").placeholder = "Paste directly from Excel (tab-separated) or CSV with header row (must include 'pos' column)";
+      }
       renderMapTable();
       setWizStep(2);
     } catch (err) {
@@ -1797,24 +2290,36 @@ async function handleWizardSubmit() {
 
   const cleanRows = mapRows.map((row) => {
     const out = {};
-    for (const col of mapColumns) out[col] = row[col] ?? "";
+    for (const col of mapColumns) {
+      out[col] = col === "exclude" ? !!row[col] : (row[col] ?? "");
+    }
     return out;
   });
 
-  const intervalVal = $("wiz-interval").value.trim();
   const payload = {
+    experiment_type: wizType,
     name: $("wiz-name").value.trim(),
     owner: $("wiz-owner").value.trim() || "Hagai",
     raw_dir: (scanResult && scanResult.raw_root) || $("wiz-raw-dir").value.trim(),
     presets: selectedPresets,
-    position_rows: cleanRows,
-    file_pattern: $("wiz-pattern").value.trim() || null,
-    structure_channel: $("wiz-struct-ch").value.trim() || null,
-    frame_interval_s: intervalVal ? Number(intervalVal) : null,
-    masks_dir: $("wiz-masks-dir").value.trim() || null,
-    use_omnipose: $("wiz-omnipose").checked,
-    allow_threshold_fallback: true,
   };
+
+  if (wizType === "scanlag") {
+    payload.plate_rows = cleanRows;
+    payload.plates_per_scanner = Math.max(1, Math.min(24, Number($("wiz-plates-per-scanner").value || 6)));
+    payload.detector = $("wiz-sl-detector").value || "unet";
+    payload.growth = $("wiz-sl-growth").value || "both";
+    payload.merged_growth = $("wiz-sl-merged").value || "exclude";
+  } else {
+    const intervalVal = $("wiz-interval").value.trim();
+    payload.position_rows = cleanRows;
+    payload.file_pattern = $("wiz-pattern").value.trim() || null;
+    payload.structure_channel = $("wiz-struct-ch").value.trim() || null;
+    payload.frame_interval_s = intervalVal ? Number(intervalVal) : null;
+    payload.masks_dir = $("wiz-masks-dir").value.trim() || null;
+    payload.use_omnipose = $("wiz-omnipose").checked;
+    payload.allow_threshold_fallback = true;
+  }
 
   $("wiz-submit").disabled = true;
   $("wiz-submit").textContent = "Starting…";
@@ -1907,7 +2412,10 @@ $("wiz-submit").onclick = handleWizardSubmit;
 $("wiz-new-user").onclick = () => openAddUserModal((createdName) => {
   populateUserSelect($("wiz-owner"), createdName);
 });
-$("wiz-browse-raw").onclick = () => openFileBrowser("wiz-raw-dir", "Select Raw Microscopy Images Folder");
+$("wiz-browse-raw").onclick = () => {
+  const spec = getTypeSpec(wizType);
+  openFileBrowser("wiz-raw-dir", `Select ${spec.input_label || "Raw Data Folder"}`);
+};
 $("wiz-browse-masks").onclick = () => openFileBrowser("wiz-masks-dir", "Select Pre-computed Masks Folder");
 
 $("bulk-apply").onclick = applyBulkFill;
@@ -1927,11 +2435,21 @@ $("btn-paste-apply").onclick = () => {
     for (const c of outCols) {
       if (!mapColumns.includes(c)) mapColumns.push(c);
     }
-    for (const row of mapRows) {
-      const key = String(row.pos).replace(/^pos/i, "");
-      const match = parsed.get(key) || parsed.get(String(row.pos));
-      if (match) {
-        for (const [k, v] of Object.entries(match)) row[k] = v;
+    if (wizType === "scanlag") {
+      for (const row of mapRows) {
+        const key = `${String(row.scanner).toLowerCase()}:${String(row.plate)}`;
+        const match = parsed.get(key);
+        if (match) {
+          for (const [k, v] of Object.entries(match)) row[k] = v;
+        }
+      }
+    } else {
+      for (const row of mapRows) {
+        const key = String(row.pos).replace(/^pos/i, "");
+        const match = parsed.get(key) || parsed.get(String(row.pos));
+        if (match) {
+          for (const [k, v] of Object.entries(match)) row[k] = v;
+        }
       }
     }
     $("paste-box").hidden = true;
@@ -2005,7 +2523,7 @@ $("edit-exp-name").onkeydown = (ev) => {
 $("rep-close").onclick = () => { $("report-backdrop").hidden = true; };
 $("rep-ok").onclick = () => { $("report-backdrop").hidden = true; };
 
-Promise.all([loadPresets(), loadHubData()]);
+Promise.all([loadExperimentTypes(), loadPresets(), loadHubData()]);
 </script>
 </body>
 </html>

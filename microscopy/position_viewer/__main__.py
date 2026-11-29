@@ -1,4 +1,4 @@
-"""Command-line entry point for building and serving position caches and the Lab Microscopy Hub."""
+"""Command-line entry point for building and serving position caches and the NQB Lab Experiment Hub."""
 
 import argparse
 import sys
@@ -13,7 +13,7 @@ def main(argv=None):
         argv.insert(0, "serve")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    serve = commands.add_parser("serve", help="Serve existing position caches and/or the Lab Hub")
+    serve = commands.add_parser("serve", help="Serve existing position caches and/or the NQB Lab Experiment Hub")
     serve.add_argument("--cache-dir", type=Path, action="append", default=[],
                        help="Cache root, repeatable in search order (optional when --hub-dir is set)")
     serve.add_argument("--positions-file", type=Path)
@@ -25,11 +25,11 @@ def main(argv=None):
     serve.add_argument("--reviews-db", type=Path,
                        help="Standalone SQLite file to persist reviews for caches without a --project-dir")
     serve.add_argument("--hub-dir", type=Path,
-                       help="Enable the Lab Microscopy Hub backed by SQLite in this directory")
+                       help="Enable the NQB Lab Experiment Hub backed by SQLite in this directory")
     serve.add_argument("--default-name",
-                       help="Display name for the --cache-dir dataset inside the Lab Hub")
+                       help="Display name for the --cache-dir dataset inside the NQB Lab Experiment Hub")
     serve.add_argument("--default-owner", default="Hagai",
-                       help="Owner folder name for the --cache-dir dataset inside the Lab Hub")
+                       help="Owner folder name for the --cache-dir dataset inside the NQB Lab Experiment Hub")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8896)
     serve.add_argument("--allow-client", action="append", default=[], metavar="IP_OR_CIDR")
@@ -66,7 +66,7 @@ def main(argv=None):
                 print(f"Position Viewer listening at {link}", flush=True)
             if server.default_dataset is not None:
                 for link in server.hub_links:
-                    print(f"Lab Microscopy Hub listening at {link}", flush=True)
+                    print(f"NQB Lab Experiment Hub listening at {link}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass

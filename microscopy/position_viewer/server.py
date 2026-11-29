@@ -825,7 +825,7 @@ class PositionDataset:
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
-    """Serve Position Viewer caches and/or a multi-experiment Lab Microscopy Hub."""
+    """Serve Position Viewer caches and/or the multi-experiment NQB Lab Experiment Hub."""
 
     # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously.
     allow_reuse_address = os.name != "nt"
@@ -1315,9 +1315,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
             result = s.hub.scan_raw(
                 payload.get("raw_dir", ""),
+                experiment_type=payload.get("experiment_type") or "microscopy",
                 file_pattern=payload.get("file_pattern"),
                 structure_channel=payload.get("structure_channel"),
                 frame_interval_s=payload.get("frame_interval_s"),
+                plates_per_scanner=payload.get("plates_per_scanner"),
             )
             return self.json_reply(result)
 
@@ -1418,6 +1420,18 @@ class Handler(BaseHTTPRequestHandler):
         parsed = self._parse_exp_path(url.path)
         if parsed is not None:
             exp_id, sub = parsed
+            exp = s.hub.get_experiment(exp_id) if s.hub is not None else None
+            if exp is not None and exp.get("type_info", {}).get("viewer_kind") == "static_artifacts":
+                if exp["status"] != "ready":
+                    return self.reply(404, data=b"Experiment is not ready yet")
+                if sub in {"", "/"}:
+                    if exp.get("viewer_url"):
+                        return self.reply(303, headers={"Location": exp["viewer_url"]})
+                    return self.reply(404, data=b"No viewer generated for this experiment")
+                if sub.startswith("/files/"):
+                    return self._serve_experiment_artifact(exp, unquote(sub[len("/files/"):]))
+                return self.reply(404)
+
             ds = s.get_dataset(exp_id)
             if ds is None:
                 return self.reply(404, data=b"Experiment not found or not ready")
@@ -1462,12 +1476,70 @@ class Handler(BaseHTTPRequestHandler):
                 return self.position(ds, route, query)
         self.reply(404)
 
+    def _serve_experiment_artifact(self, exp, rel_path):
+        """Safely serve a static report/viewer file inside an experiment's output directory."""
+        out_root = Path(exp.get("out_dir") or "").resolve()
+        if not out_root.is_dir():
+            return self.reply(404, data=b"Experiment output folder not found")
+        clean_rel = str(rel_path or "").lstrip("/")
+        if not clean_rel or ".." in Path(clean_rel).parts:
+            return self.reply(403, data=b"Invalid artifact path")
+        target = (out_root / clean_rel).resolve()
+        try:
+            target.relative_to(out_root)
+        except ValueError:
+            return self.reply(403, data=b"Forbidden path")
+        if not target.is_file():
+            return self.reply(404, data=b"Artifact not found")
+
+        ext = target.suffix.lower()
+        mime_map = {
+            ".html": "text/html; charset=utf-8",
+            ".htm": "text/html; charset=utf-8",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+            ".csv": "text/csv; charset=utf-8",
+            ".tsv": "text/tab-separated-values; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+        }
+        mime = mime_map.get(ext, "application/octet-stream")
+        raw_bytes = target.read_bytes()
+        if ext in {".html", ".htm"}:
+            # Inject an unobtrusive back-to-Hub navigation bar into generated HTML reports
+            import html as _html
+            owner_hash = f"#folder={urlencode({'f': exp.get('owner') or ''})[2:]}" if exp.get("owner") else ""
+            bar = (
+                f'<div style="position:sticky;top:0;z-index:9999;display:flex;align-items:center;gap:10px;'
+                f'padding:6px 14px;background:#141a1e;border-bottom:1px solid #344049;'
+                f'font:12.5px/1.3 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#e1e9ed;">'
+                f'<a href="/hub{owner_hash}" style="color:#89decb;text-decoration:none;font-weight:600;">'
+                f'← NQB Lab Experiment Hub</a>'
+                f'<span style="color:#6c7d89;">/</span>'
+                f'<span>{_html.escape(str(exp.get("type_info", {}).get("icon", "")))} {_html.escape(str(exp.get("name", "")))}</span>'
+                f'</div>'
+            ).encode("utf-8")
+            m_body = re.search(rb"<body[^>]*>", raw_bytes, flags=re.IGNORECASE)
+            if m_body:
+                idx = m_body.end()
+                raw_bytes = raw_bytes[:idx] + bar + raw_bytes[idx:]
+            else:
+                raw_bytes = bar + raw_bytes
+        return self.reply(200, mime, raw_bytes, cache_control="no-store" if ext in {".html", ".htm"} else "private, max-age=300")
+
     def _dispatch_hub_api(self, path, query):
         s = self.server
         if path == "/hub-api/experiments":
             return self.json_reply({"experiments": s.hub.list_experiments()})
         if path == "/hub-api/users":
             return self.json_reply({"users": s.hub.list_users()})
+        if path == "/hub-api/types":
+            return self.json_reply({"types": s.hub.experiment_types()})
         if path == "/hub-api/presets":
             return self.json_reply({"presets": s.hub.presets()})
         if path == "/hub-api/browse":

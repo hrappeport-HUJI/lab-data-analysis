@@ -1,0 +1,569 @@
+"""Pluggable Experiment Type registry for the NQB Lab Experiment Hub.
+
+Built-in experiment types
+-------------------------
+- ``microscopy``: Time-lapse 2D TIFF microscopy (Micro-Manager / Position Viewer /
+  Omnipose / Founder v2 / Colony Fluorescence).
+- ``scanlag``: Flatbed-scanner agar-plate time-lapse (ScanLag Analyser: U-Net /
+  classical plate segmentation, density check, QC report, appearance-time &
+  growth-rate histograms, and interactive colony viewer).
+
+Future assay types (e.g. plate reader, flow cytometry, time-kill curves) can be
+registered via :func:`register_experiment_type`.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+import html as _html
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+from typing import Any, Callable
+
+from ..onboarding import list_presets as list_microscopy_presets
+
+
+@dataclass(frozen=True)
+class ExperimentType:
+    """Metadata and hooks describing an experiment type supported by the Hub."""
+
+    id: str
+    label: str
+    short_label: str
+    icon: str
+    description: str
+    input_label: str
+    input_placeholder: str
+    map_kind: str  # "positions" | "plates" | "none"
+    viewer_kind: str  # "position_viewer" | "static_artifacts"
+    default_presets: tuple[str, ...] = ()
+    presets_fn: Callable[[], list[dict[str, Any]]] | None = None
+    extra_options: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        presets = self.presets_fn() if self.presets_fn is not None else []
+        return {
+            "id": self.id,
+            "label": self.label,
+            "short_label": self.short_label,
+            "icon": self.icon,
+            "description": self.description,
+            "input_label": self.input_label,
+            "input_placeholder": self.input_placeholder,
+            "map_kind": self.map_kind,
+            "viewer_kind": self.viewer_kind,
+            "default_presets": list(self.default_presets),
+            "presets": presets,
+            "extra_options": dict(self.extra_options),
+        }
+
+
+EXPERIMENT_TYPES: dict[str, ExperimentType] = {}
+
+
+def register_experiment_type(spec: ExperimentType) -> ExperimentType:
+    EXPERIMENT_TYPES[spec.id] = spec
+    return spec
+
+
+def get_experiment_type(type_id: str | None) -> ExperimentType:
+    key = str(type_id or "microscopy").strip().lower() or "microscopy"
+    if key not in EXPERIMENT_TYPES:
+        available = ", ".join(sorted(EXPERIMENT_TYPES))
+        raise ValueError(f"Unknown experiment type {key!r} (available: {available})")
+    return EXPERIMENT_TYPES[key]
+
+
+def list_experiment_types() -> list[dict[str, Any]]:
+    return [spec.to_dict() for spec in EXPERIMENT_TYPES.values()]
+
+
+# ---------------- ScanLag helpers ----------------
+
+def scanlag_code_dir() -> Path:
+    """Return path to the bundled ``scanlag_analyser`` folder in this repo."""
+    env_dir = os.environ.get("SCANLAG_CODE_DIR")
+    if env_dir and Path(env_dir).is_dir():
+        return Path(env_dir).resolve()
+    return (Path(__file__).resolve().parents[2] / "scanlag_analyser").resolve()
+
+
+def find_scanlag_python() -> str:
+    """Return the Python executable to run ``scanlag_analyser`` scripts."""
+    env_py = os.environ.get("SCANLAG_PYTHON")
+    if env_py and Path(env_py).is_file():
+        return str(Path(env_py).resolve())
+    candidates = [
+        Path(r"E:\microscopy\env-scanlag\Scripts\python.exe"),
+        Path(r"E:\microscopy\env-scanlag\bin\python"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
+def _import_scanlag_scans():
+    code_dir = str(scanlag_code_dir())
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    from scanlag.pipeline.scans import find_scanners  # type: ignore[import-not-found]
+    return find_scanners
+
+
+def scan_scanlag_raw(raw_dir: str | Path, *, plates_per_scanner: int = 6) -> dict[str, Any]:
+    """Discover ScanLag scanners, scan intervals, time zero, and default plate rows."""
+    root = Path(raw_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Scan folder not found: {root}")
+    n_plates = max(1, min(int(plates_per_scanner or 6), 24))
+
+    find_scanners = _import_scanlag_scans()
+    scanners = find_scanners(root)
+
+    scanner_list: list[dict[str, Any]] = []
+    plate_rows: list[dict[str, Any]] = []
+    total_scans = 0
+    for sc in scanners:
+        times_min = sc.times_min
+        gaps = [b - a for a, b in zip(times_min, times_min[1:]) if b > a]
+        interval_min = round(statistics.median(gaps), 1) if gaps else 0.0
+        duration_h = round((times_min[-1] - times_min[0]) / 60.0, 2) if len(times_min) >= 2 else 0.0
+        total_scans += len(sc.scans)
+        scanner_list.append({
+            "name": sc.name,
+            "label": sc.label,
+            "prefix": sc.prefix,
+            "directory": str(sc.directory),
+            "n_scans": len(sc.scans),
+            "n_empty": len(sc.empty),
+            "interval_min": interval_min,
+            "duration_h": duration_h,
+            "time_zero": sc.time_zero,
+            "start_iso": sc.start.isoformat(timespec="minutes"),
+        })
+        for plate_idx in range(1, n_plates + 1):
+            plate_rows.append({
+                "scanner": sc.name,
+                "plate": str(plate_idx),
+                "condition": "",
+                "strain": "",
+                "replicate": "",
+                "exclude": False,
+            })
+
+    return {
+        "experiment_type": "scanlag",
+        "raw_root": str(root),
+        "n_scanners": len(scanner_list),
+        "n_plates_per_scanner": n_plates,
+        "n_plates": len(plate_rows),
+        "total_scans": total_scans,
+        "scanners": scanner_list,
+        "plate_rows": plate_rows,
+    }
+
+
+def _compress_plate_numbers(nums: list[int]) -> str:
+    ordered = sorted(set(int(n) for n in nums))
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for n in ordered[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def write_scanlag_conditions_csv(
+    plate_rows: list[dict[str, Any]],
+    out_csv: Path,
+) -> tuple[Path | None, list[str]]:
+    """Convert per-plate wizard rows into ScanLag's ``conditions.csv`` and ``--exclude`` specs.
+
+    Returns ``(conditions_csv_path_or_None, exclude_specs)``.
+    """
+    excluded_by_scanner: dict[str, list[int]] = {}
+    grouped: dict[tuple[str, str, tuple[tuple[str, str], ...]], list[int]] = {}
+    extra_cols_order: list[str] = []
+    reserved = {"scanner", "plate", "condition", "exclude"}
+
+    for row in plate_rows:
+        if not isinstance(row, dict):
+            continue
+        scanner = str(row.get("scanner") or "").strip()
+        plate_raw = str(row.get("plate") or "").strip()
+        if not scanner or not plate_raw:
+            continue
+        try:
+            plate_num = int(plate_raw)
+        except ValueError:
+            continue
+        if bool(row.get("exclude")):
+            excluded_by_scanner.setdefault(scanner, []).append(plate_num)
+            continue
+        cond = str(row.get("condition") or "").strip()
+        if not cond:
+            continue
+        extras = []
+        for k, v in row.items():
+            if k in reserved or str(k).startswith("_"):
+                continue
+            val = str(v or "").strip()
+            if k not in extra_cols_order:
+                extra_cols_order.append(k)
+            extras.append((k, val))
+        key = (cond, scanner, tuple(sorted(extras)))
+        grouped.setdefault(key, []).append(plate_num)
+
+    exclude_specs = [
+        f"{scanner}:{_compress_plate_numbers(plates)}"
+        for scanner, plates in sorted(excluded_by_scanner.items())
+        if plates
+    ]
+
+    if not grouped:
+        return None, exclude_specs
+
+    # Drop extra columns that are completely empty across all grouped rows
+    non_empty_extras = [
+        col for col in extra_cols_order
+        if any(dict(extra_items).get(col, "") for (_, _, extra_items) in grouped)
+    ]
+    fieldnames = ["condition", "scanner", "plates", *non_empty_extras]
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for (cond, scanner, extra_items), plates in grouped.items():
+            extra_map = dict(extra_items)
+            rec = {
+                "condition": cond,
+                "scanner": scanner,
+                "plates": _compress_plate_numbers(plates),
+                **{c: extra_map.get(c, "") for c in non_empty_extras},
+            }
+            writer.writerow(rec)
+    return out_csv, exclude_specs
+
+
+def _write_density_index_html(out_dir: Path, exp_name: str) -> Path | None:
+    density_dir = out_dir / "density"
+    csv_path = density_dir / "density.csv"
+    if not density_dir.is_dir():
+        return None
+    pngs = sorted(density_dir.glob("*.png"))
+    if not csv_path.is_file() and not pngs:
+        return None
+
+    rows_html = []
+    if csv_path.is_file():
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            headers = reader.fieldnames or []
+            th = "".join(f"<th>{_html.escape(h)}</th>" for h in headers)
+            body_rows = []
+            for r in reader:
+                verdict = str(r.get("verdict") or "").lower()
+                cls = " class='tntc'" if verdict == "tntc" else (" class='dense'" if verdict == "dense" else "")
+                tds = "".join(f"<td>{_html.escape(str(r.get(h, '')))}</td>" for h in headers)
+                body_rows.append(f"<tr{cls}>{tds}</tr>")
+            rows_html.append(f"<table><thead><tr>{th}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>")
+
+    imgs_html = "".join(
+        f"<figure><figcaption>{_html.escape(p.stem)}</figcaption>"
+        f"<img src='{_html.escape(p.name)}' alt='{_html.escape(p.stem)}' /></figure>"
+        for p in pngs
+    )
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ScanLag Density Check — {_html.escape(exp_name)}</title>
+<style>
+body {{ margin: 0; padding: 20px 24px 48px; background: #10151a; color: #e1e9ed; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+a {{ color: #89decb; text-decoration: none; }}
+h1 {{ margin: 0 0 6px; font-size: 20px; }}
+.sub {{ color: #9eb0bc; margin-bottom: 18px; }}
+table {{ border-collapse: collapse; width: 100%; max-width: 900px; margin-bottom: 24px; background: #141a1e; border: 1px solid #344049; }}
+th, td {{ padding: 7px 10px; border-bottom: 1px solid #253038; text-align: left; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }}
+th {{ background: #1b2228; color: #9eb0bc; }}
+tr.tntc td {{ background: rgba(255, 107, 139, 0.14); color: #ffb3c4; }}
+tr.dense td {{ background: rgba(240, 198, 138, 0.12); color: #f0c68a; }}
+.imgs {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }}
+figure {{ margin: 0; background: #141a1e; border: 1px solid #344049; border-radius: 8px; padding: 12px; }}
+figcaption {{ font-weight: 600; margin-bottom: 8px; color: #89decb; }}
+figure img {{ width: 100%; height: auto; border-radius: 4px; display: block; }}
+</style>
+</head>
+<body>
+<h1>ScanLag Density Check — {_html.escape(exp_name)}</h1>
+<div class="sub">Green = OK · Orange = Dense · Red = TNTC. Inspect handwritten plate labels below.</div>
+{"".join(rows_html)}
+<div class="imgs">{imgs_html}</div>
+</body>
+</html>
+"""
+    index_path = density_dir / "index.html"
+    index_path.write_text(page, encoding="utf-8")
+    return index_path
+
+
+def _run_subprocess(cmd: list[str], *, cwd: Path, env: dict[str, str], step_label: str) -> str:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-15:]
+        detail = "\n".join(tail) or f"Exit code {proc.returncode}"
+        raise RuntimeError(f"{step_label} failed:\n{detail}")
+    return proc.stdout
+
+
+def _collect_scanlag_summary(out_dir: Path) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "n_scanners": 0,
+        "n_plates": 0,
+        "n_colonies": 0,
+        "n_conditions": 0,
+        "n_flagged": 0,
+        "artifacts": {},
+    }
+    sum_csv = out_dir / "summary.csv"
+    if sum_csv.is_file():
+        scanners = set()
+        plates = 0
+        colonies = 0
+        flagged = 0
+        with sum_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+            for r in csv.DictReader(handle):
+                plates += 1
+                if r.get("scanner"):
+                    scanners.add(r["scanner"])
+                for col_key in ("n_included", "n_colonies", "n_tracked"):
+                    if r.get(col_key) not in (None, ""):
+                        try:
+                            colonies += int(float(r[col_key]))
+                            break
+                        except ValueError:
+                            pass
+                if r.get("n_flags_unreviewed") not in (None, ""):
+                    try:
+                        flagged += int(float(r["n_flags_unreviewed"]))
+                    except ValueError:
+                        pass
+        summary["n_scanners"] = len(scanners)
+        summary["n_plates"] = plates
+        summary["n_colonies"] = colonies
+        summary["n_flagged"] = flagged
+    elif (out_dir / "density" / "density.csv").is_file():
+        scanners = set()
+        plates = 0
+        est_total = 0
+        with (out_dir / "density" / "density.csv").open("r", encoding="utf-8-sig", newline="") as handle:
+            for r in csv.DictReader(handle):
+                plates += 1
+                if r.get("scanner"):
+                    scanners.add(r["scanner"])
+                if r.get("est_colonies") not in (None, ""):
+                    try:
+                        est_total += int(round(float(r["est_colonies"])))
+                    except ValueError:
+                        pass
+        summary["n_scanners"] = len(scanners)
+        summary["n_plates"] = plates
+        summary["n_colonies"] = est_total
+
+    ana_sum = out_dir / "analysis" / "summary.csv"
+    if ana_sum.is_file():
+        with ana_sum.open("r", encoding="utf-8-sig", newline="") as handle:
+            conds = [r for r in csv.DictReader(handle) if r.get("condition")]
+            summary["n_conditions"] = len(conds)
+
+    artifacts: dict[str, str] = {}
+    for key, rel in (
+        ("viewer", "analysis/viewer.html"),
+        ("histograms", "analysis/histograms.html"),
+        ("qc", "qc/index.html"),
+        ("density", "density/index.html"),
+        ("summary_csv", "analysis/summary.csv"),
+        ("colonies_csv", "analysis/all_colonies.csv"),
+        ("pipeline_summary_csv", "summary.csv"),
+    ):
+        if (out_dir / rel).is_file():
+            artifacts[key] = rel
+    summary["artifacts"] = artifacts
+    return summary
+
+
+def run_scanlag_job(
+    cfg: dict[str, Any],
+    *,
+    exp_name: str = "ScanLag Experiment",
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute a ScanLag analysis job via ``scanlag_analyser`` scripts."""
+    code_dir = scanlag_code_dir()
+    if not (code_dir / "scripts" / "scanlag_pipeline.py").is_file():
+        raise FileNotFoundError(f"scanlag_analyser scripts not found at {code_dir}")
+
+    py = find_scanlag_python()
+    raw_dir = Path(cfg["raw_dir"]).resolve()
+    out_dir = Path(cfg["out_dir"]).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    presets = set(cfg.get("presets") or ["scanlag_full"])
+    detector = str(cfg.get("detector") or "unet").strip()
+    n_plates = int(cfg.get("plates_per_scanner") or 6)
+    growth = str(cfg.get("growth") or "both").strip()
+    merged_growth = str(cfg.get("merged_growth") or "exclude").strip()
+    exclude_specs: list[str] = list(cfg.get("exclude_specs") or ())
+    conditions_csv = Path(cfg["conditions_csv"]) if cfg.get("conditions_csv") else None
+
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{code_dir}{os.pathsep}{existing_pp}" if existing_pp else str(code_dir)
+    env["PYTHONUTF8"] = "1"
+    data_viewer_dir = code_dir.parent / "skills" / "data-viewer"
+    if data_viewer_dir.is_dir():
+        env.setdefault("DATA_VIEWER_DIR", str(data_viewer_dir))
+
+    def _prog(msg: str):
+        if progress_cb is not None:
+            progress_cb(msg)
+
+    if presets == {"scanlag_density_only"}:
+        _prog("Running ScanLag density & TNTC check…")
+        cmd = [
+            py,
+            str(code_dir / "scripts" / "check_density.py"),
+            str(raw_dir),
+            "--out", str(out_dir),
+            "--plates", str(n_plates),
+        ]
+        _run_subprocess(cmd, cwd=code_dir, env=env, step_label="ScanLag density check")
+        _write_density_index_html(out_dir, exp_name)
+        return _collect_scanlag_summary(out_dir)
+
+    # Full ScanLag pipeline: density + segment + track + QC + export -> histograms -> interactive viewer
+    _prog(f"Step 1/3: Segmenting & tracking plates ({detector})…")
+    pipe_cmd = [
+        py,
+        str(code_dir / "scripts" / "scanlag_pipeline.py"),
+        str(raw_dir),
+        "--out", str(out_dir),
+        "--detector", detector,
+        "--plates", str(n_plates),
+        "--max-colonies", "0",
+        "--no-review",
+    ]
+    for spec in exclude_specs:
+        pipe_cmd.extend(["--exclude", spec])
+    _run_subprocess(pipe_cmd, cwd=code_dir, env=env, step_label="ScanLag pipeline")
+    _write_density_index_html(out_dir, exp_name)
+
+    if conditions_csv and conditions_csv.is_file():
+        _prog("Step 2/3: Computing appearance-time & growth-rate histograms…")
+        ana_cmd = [
+            py,
+            str(code_dir / "scripts" / "scanlag_analysis.py"),
+            str(out_dir),
+            "--layout", str(conditions_csv),
+            "--growth", growth,
+            "--merged-growth", merged_growth,
+            "--no-open",
+        ]
+        _run_subprocess(ana_cmd, cwd=code_dir, env=env, step_label="ScanLag analysis")
+
+        all_colonies = out_dir / "analysis" / "all_colonies.csv"
+        if all_colonies.is_file() and all_colonies.stat().st_size > 0:
+            _prog("Step 3/3: Building interactive ScanLag viewer…")
+            viewer_cmd = [
+                py,
+                str(code_dir / "scripts" / "scanlag_viewer.py"),
+                str(out_dir),
+                "--out", str(out_dir / "analysis" / "viewer.html"),
+                "--plotly", "cdn",
+            ]
+            _run_subprocess(viewer_cmd, cwd=code_dir, env=env, step_label="ScanLag interactive viewer")
+
+    return _collect_scanlag_summary(out_dir)
+
+
+def list_scanlag_presets() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "scanlag_full",
+            "label": "Full ScanLag Pipeline + Interactive Viewer",
+            "description": (
+                "Aligns plates, segments & tracks colonies (U-Net GPU or classical), generates QC report, "
+                "computes lag & growth histograms per condition, and builds the interactive 1 − CDF colony viewer."
+            ),
+        },
+        {
+            "name": "scanlag_density_only",
+            "label": "Fast Density & TNTC Check only",
+            "description": (
+                "Estimates colony counts per plate in seconds from the final scan and generates plate overview "
+                "pictures to inspect handwritten labels & spot TNTC plates before running full tracking."
+            ),
+        },
+    ]
+
+
+# ---------------- Register built-in experiment types ----------------
+
+register_experiment_type(
+    ExperimentType(
+        id="microscopy",
+        label="Time-lapse Microscopy",
+        short_label="Microscopy",
+        icon="🔬",
+        description="Micro-Manager / 2D TIFF fields: Position Viewer, Omnipose founder tracking, colony fluorescence, and review workbench.",
+        input_label="Raw microscopy images folder (on this PC or external drive)",
+        input_placeholder=r"Click Browse… or paste path (e.g. E:\microscopy\raw\MyExperiment)",
+        map_kind="positions",
+        viewer_kind="position_viewer",
+        default_presets=("founder_v2",),
+        presets_fn=list_microscopy_presets,
+    )
+)
+
+register_experiment_type(
+    ExperimentType(
+        id="scanlag",
+        label="ScanLag (Plate Scanner)",
+        short_label="ScanLag",
+        icon="🧫",
+        description="Flatbed-scanner agar plate time-lapse: colony appearance times (lag), radial growth rates, doubling times, QC, and interactive 1 − CDF viewer.",
+        input_label="ScanLag raw scans folder (contains <prefix>_<scanner>_<YYYYMMDD>_<HHMM>.tif)",
+        input_placeholder=r"Click Browse… or paste path (e.g. F:\ScanLag\2026_05_01_Exp)",
+        map_kind="plates",
+        viewer_kind="static_artifacts",
+        default_presets=("scanlag_full",),
+        presets_fn=list_scanlag_presets,
+        extra_options={
+            "detectors": [
+                {"id": "unet", "label": "U-Net v1 (NVIDIA GPU, recommended)"},
+                {"id": "classical", "label": "Classical threshold (CPU, MATLAB-style)"},
+            ],
+            "default_plates_per_scanner": 6,
+        },
+    )
+)

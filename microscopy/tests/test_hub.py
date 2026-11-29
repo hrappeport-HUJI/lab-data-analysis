@@ -1,4 +1,4 @@
-"""Tests for the multi-experiment Lab Microscopy Hub, folder browser, and /exp/<id>/ routing."""
+"""Tests for the multi-experiment NQB Lab Experiment Hub, folder browser, ScanLag, and /exp/<id>/ routing."""
 
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -169,7 +169,7 @@ def test_hub_default_dataset_and_path_preserving_auth(tmp_path, monkeypatch):
 
         # Hub HTML & API work with cookie
         st, _, body = http_req(port, "/hub", headers={"Cookie": cookie})
-        assert st == 200 and b"Lab Microscopy Hub" in body
+        assert st == 200 and b"NQB Lab Experiment Hub" in body
 
         st, _, body = http_req(port, "/hub-api/experiments", headers={"Cookie": cookie})
         assert st == 200
@@ -242,7 +242,7 @@ def test_hub_standalone_end_to_end_onboarding_job(tmp_path):
 
         # Root '/' serves Hub HTML in hub-only mode
         st, _, body = http_req(port, "/")
-        assert st == 200 and b"Lab Microscopy Hub" in body
+        assert st == 200 and b"NQB Lab Experiment Hub" in body
 
         # Presets catalog
         st, _, body = http_req(port, "/hub-api/presets")
@@ -396,3 +396,161 @@ def test_hub_user_folders_and_experiment_rename_persists(tmp_path):
         st, _, body = http_req(port2, "/exp/klyepec-v2/position-data/meta?pos=0")
         assert st == 200
         assert json.loads(body)["experiment_name"] == "KLYEPEC Renamed"
+
+
+def _make_scanlag_raw(root):
+    sdir = root / "Scanner1"
+    sdir.mkdir(parents=True, exist_ok=True)
+    img = np.full((32, 32), 200, dtype=np.uint8)
+    for hhmm in ("1000", "1030", "1100"):
+        tifffile.imwrite(sdir / f"exp1_1-5.1u_20260412_{hhmm}.tiff", img)
+    return root
+
+
+def test_scanlag_conditions_csv_and_browse_detection(tmp_path):
+    from microscopy.position_viewer.experiment_types import write_scanlag_conditions_csv
+
+    raw = _make_scanlag_raw(tmp_path / "scanlag_raw")
+    res = browse_directories(str(raw / "Scanner1"))
+    assert res["scanlag_scans"] == 3
+
+    out_csv = tmp_path / "out" / "conditions.csv"
+    rows = [
+        {"scanner": "Scanner1", "plate": "1", "condition": "Control", "strain": "WT", "replicate": "", "exclude": False},
+        {"scanner": "Scanner1", "plate": "2", "condition": "Control", "strain": "WT", "replicate": "", "exclude": False},
+        {"scanner": "Scanner1", "plate": "3", "condition": "Control", "strain": "WT", "replicate": "", "exclude": False},
+        {"scanner": "Scanner1", "plate": "4", "condition": "Amp 5ug", "strain": "WT", "replicate": "", "exclude": False},
+        {"scanner": "Scanner1", "plate": "5", "condition": "", "strain": "", "replicate": "", "exclude": True},
+        {"scanner": "Scanner1", "plate": "6", "condition": "", "strain": "", "replicate": "", "exclude": True},
+    ]
+    csv_path, excludes = write_scanlag_conditions_csv(rows, out_csv)
+    assert csv_path == out_csv and out_csv.is_file()
+    assert excludes == ["Scanner1:5-6"]
+    text = out_csv.read_text(encoding="utf-8")
+    assert "condition,scanner,plates,strain" in text
+    assert "replicate" not in text  # empty extra column dropped
+    assert "Control,Scanner1,1-3,WT" in text
+    assert "Amp 5ug,Scanner1,4,WT" in text
+
+
+def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
+    from pathlib import Path
+    from microscopy.position_viewer import hub as hub_mod
+
+    raw_dir = _make_scanlag_raw(tmp_path / "scanlag_exp")
+    hub_dir = tmp_path / "hub"
+
+    def fake_scanlag_job(cfg, *, exp_name="", progress_cb=None):
+        out = Path(cfg["out_dir"])
+        (out / "analysis").mkdir(parents=True, exist_ok=True)
+        (out / "density").mkdir(parents=True, exist_ok=True)
+        (out / "analysis" / "viewer.html").write_text(
+            "<!doctype html><html><body><h1>ScanLag Viewer</h1></body></html>",
+            encoding="utf-8",
+        )
+        (out / "analysis" / "histograms.html").write_text(
+            "<!doctype html><html><body><h1>Histograms</h1></body></html>",
+            encoding="utf-8",
+        )
+        (out / "density" / "index.html").write_text(
+            "<!doctype html><html><body><h1>Density</h1></body></html>",
+            encoding="utf-8",
+        )
+        (out / "density" / "plate1.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+        return {
+            "n_scanners": 1,
+            "n_plates": 4,
+            "n_colonies": 128,
+            "n_conditions": 2,
+            "n_flagged": 1,
+            "artifacts": {
+                "viewer": "analysis/viewer.html",
+                "histograms": "analysis/histograms.html",
+                "density": "density/index.html",
+            },
+        }
+
+    monkeypatch.setattr(hub_mod, "run_scanlag_job", fake_scanlag_job)
+
+    with listening(hub_dir=hub_dir, no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+
+        # Experiment types endpoint lists microscopy and scanlag
+        st, _, body = http_req(port, "/hub-api/types")
+        assert st == 200
+        types_list = json.loads(body)["types"]
+        type_ids = [t["id"] for t in types_list]
+        assert "microscopy" in type_ids and "scanlag" in type_ids
+        sl_spec = next(t for t in types_list if t["id"] == "scanlag")
+        assert sl_spec["viewer_kind"] == "static_artifacts"
+        assert "scanlag_full" in [p["name"] for p in sl_spec["presets"]]
+
+        # ScanLag scan endpoint
+        st, _, body = http_req(
+            port,
+            "/hub-api/scan",
+            method="POST",
+            body={"experiment_type": "scanlag", "raw_dir": str(raw_dir), "plates_per_scanner": 6},
+        )
+        assert st == 200
+        scan = json.loads(body)
+        assert scan["experiment_type"] == "scanlag"
+        assert scan["n_scanners"] == 1
+        assert scan["total_scans"] == 3
+        assert scan["n_plates"] == 6
+        assert scan["scanners"][0]["interval_min"] == 30.0
+
+        # Submit ScanLag experiment
+        st, _, body = http_req(
+            port,
+            "/hub-api/experiments",
+            method="POST",
+            body={
+                "experiment_type": "scanlag",
+                "name": "Plate Lag Test",
+                "owner": "Hagai",
+                "raw_dir": str(raw_dir),
+                "presets": ["scanlag_full"],
+                "detector": "unet",
+                "plate_rows": [
+                    {"scanner": "1-5.1u", "plate": "1", "condition": "Ctrl", "exclude": False},
+                    {"scanner": "1-5.1u", "plate": "6", "condition": "", "exclude": True},
+                ],
+            },
+        )
+        assert st == 201
+        created = json.loads(body)
+        exp_id = created["id"]
+        assert created["experiment_type"] == "scanlag"
+
+        deadline = time.monotonic() + 15
+        exp = created
+        while time.monotonic() < deadline and exp["status"] in {"queued", "running"}:
+            time.sleep(0.05)
+            st, _, body = http_req(port, f"/hub-api/experiments/{exp_id}")
+            assert st == 200
+            exp = json.loads(body)
+        assert exp["status"] == "ready", exp
+        assert exp["viewer_url"] == f"/exp/{exp_id}/files/analysis/viewer.html"
+        assert exp["artifact_urls"]["histograms"] == f"/exp/{exp_id}/files/analysis/histograms.html"
+        assert exp["summary"]["n_colonies"] == 128
+
+        # /exp/<id> redirects to primary static artifact
+        st, hdrs, _ = http_req(port, f"/exp/{exp_id}")
+        assert st == 303 and hdrs["Location"] == f"/exp/{exp_id}/files/analysis/viewer.html"
+
+        # HTML artifact served with sticky NQB Lab Experiment Hub back bar injected
+        st, hdrs, body = http_req(port, f"/exp/{exp_id}/files/analysis/viewer.html")
+        assert st == 200
+        assert b"ScanLag Viewer" in body
+        assert b"NQB Lab Experiment Hub" in body
+
+        # Binary asset served cleanly without injection
+        st, hdrs, body = http_req(port, f"/exp/{exp_id}/files/density/plate1.png")
+        assert st == 200
+        assert body == b"\x89PNG\r\n\x1a\nFAKEPNG"
+
+        # Path traversal outside out_dir rejected
+        st, _, _ = http_req(port, f"/exp/{exp_id}/files/../../hub.sqlite")
+        assert st in (403, 404)
+
