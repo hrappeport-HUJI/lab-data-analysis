@@ -5,41 +5,65 @@ from __future__ import annotations
 from contextlib import contextmanager
 import csv
 import ctypes
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import sqlite3
 import string
 import threading
+import time
 from typing import Any
 
-from ..onboarding import (
-    PRESETS,
-    discover_raw_experiment,
-    list_presets,
-    run_onboarding,
-)
+from ..onboarding import list_presets
 from ..review_report import compute_review_report, _collect_from_cache, render_markdown_report
 from ..storage import utc
 from ._format import natural_key
 from .experiment_types import (
+    _collect_scanlag_summary,
     get_experiment_type,
     list_experiment_types,
-    run_scanlag_job,
-    scan_scanlag_raw,
+    validate_scanlag_options,
     write_scanlag_conditions_csv,
 )
 from .review_store import StandaloneReviewStore
 
 _SCANLAG_FILE_RE = re.compile(r"^(?:.*_)?[^_]+_\d{8}_\d{4}\.tiff?$", re.IGNORECASE)
+_DRIVES_CACHE_TTL_S = 30.0
+_DRIVES_LOCK = threading.Lock()
+_DRIVES_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 
 
 def _slugify(text: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", str(text or "").strip().lower()).strip("-")
-    return slug[:48] or "experiment"
+    raw = str(text or "").strip()
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", raw.lower()).strip("-")
+    if slug:
+        return slug[:48]
+    if raw:
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+        return f"exp-{digest}"
+    return "experiment"
+
+
+def _validate_local_path(raw: str) -> Path:
+    """Reject Windows UNC network paths (\\\\host\\share) and resolve a local path."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Path cannot be empty")
+    if text.startswith("\\\\") or text.startswith("//"):
+        raise ValueError(
+            "Network UNC paths (\\\\server\\share) are blocked; use a local folder or mapped drive letter."
+        )
+    resolved = Path(text).resolve()
+    if str(resolved).startswith("\\\\") or str(resolved).startswith("//"):
+        raise ValueError(
+            "Network UNC paths (\\\\server\\share) are blocked; use a local folder or mapped drive letter."
+        )
+    return resolved
 
 
 def _windows_drive_info(root_str: str) -> tuple[str, str]:
@@ -65,7 +89,13 @@ def _windows_drive_info(root_str: str) -> tuple[str, str]:
     return label, kind
 
 
-def _list_windows_drives() -> list[dict[str, Any]]:
+def _list_windows_drives(*, refresh: bool = False) -> list[dict[str, Any]]:
+    global _DRIVES_CACHE
+    now = time.monotonic()
+    with _DRIVES_LOCK:
+        if not refresh and _DRIVES_CACHE is not None and (now - _DRIVES_CACHE[0]) < _DRIVES_CACHE_TTL_S:
+            return [dict(d) for d in _DRIVES_CACHE[1]]
+
     drives = []
     if os.name == "nt":
         for letter in string.ascii_uppercase:
@@ -90,6 +120,9 @@ def _list_windows_drives() -> list[dict[str, Any]]:
                 continue
     else:
         drives.append({"name": "/", "label": "Root (/)", "path": "/", "is_drive": True, "kind": "fixed"})
+
+    with _DRIVES_LOCK:
+        _DRIVES_CACHE = (time.monotonic(), [dict(d) for d in drives])
     return drives
 
 
@@ -124,10 +157,10 @@ def _build_breadcrumbs(target: Path) -> list[dict[str, str]]:
     return crumbs
 
 
-def browse_directories(path_str: str | None = None) -> dict[str, Any]:
+def browse_directories(path_str: str | None = None, *, refresh: bool = False) -> dict[str, Any]:
     """Read-only file browser for selecting a raw acquisition or masks directory."""
     raw = (path_str or "").strip()
-    drives = _list_windows_drives()
+    drives = _list_windows_drives(refresh=refresh)
     shortcuts = _quick_shortcuts()
     if not raw:
         return {
@@ -145,7 +178,7 @@ def browse_directories(path_str: str | None = None) -> dict[str, Any]:
             "scanlag_scans": 0,
             "has_metadata": False,
         }
-    target = Path(raw).resolve()
+    target = _validate_local_path(raw)
     if not target.exists() or not target.is_dir():
         raise FileNotFoundError(f"Folder not found: {target}")
 
@@ -269,9 +302,7 @@ def _count_cache_stats(cache_dirs: list[str], positions_file: str | None, review
     n_reviewed = 0
     if reviews_db and Path(reviews_db).is_file():
         try:
-            store = StandaloneReviewStore(reviews_db)
-            _, ops = store.snapshot()
-            n_reviewed = len(ops)
+            n_reviewed = StandaloneReviewStore(reviews_db).count()
         except Exception:
             n_reviewed = 0
     return n_positions, n_founders, n_reviewed
@@ -286,6 +317,7 @@ class HubManager:
         *,
         on_experiment_ready=None,
         default_users: tuple[str, ...] = ("Hagai",),
+        auto_recover: bool = True,
     ):
         self.root = Path(hub_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -296,24 +328,45 @@ class HubManager:
         self.db_path = self.root / "hub.sqlite"
         self._on_experiment_ready = on_experiment_ready
         self._default_users = tuple(u.strip() for u in default_users if str(u).strip())
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        self._active_lock = threading.Lock()
+        self._active_jobs: dict[str, dict[str, Any]] = {}
         self._closed = False
         self._init_db()
+        if auto_recover:
+            self.recover_interrupted_jobs()
         self._worker = threading.Thread(
             target=self._worker_loop, name="lab-hub-worker", daemon=True
         )
         self._worker.start()
 
     @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.db_path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        try:
-            with db:
+    def connect(self, *, immediate: bool = False):
+        if immediate:
+            db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            try:
                 yield db
-        finally:
-            db.close()
+                db.execute("COMMIT")
+            except Exception:
+                try:
+                    db.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                db.close()
+        else:
+            db = sqlite3.connect(self.db_path, timeout=10)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            try:
+                with db:
+                    yield db
+            finally:
+                db.close()
 
     def _init_db(self):
         now = utc()
@@ -333,6 +386,8 @@ class HubManager:
                     name TEXT NOT NULL,
                     owner TEXT NOT NULL,
                     experiment_type TEXT NOT NULL DEFAULT 'microscopy',
+                    origin TEXT NOT NULL DEFAULT 'user',
+                    run_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     progress TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
@@ -364,6 +419,14 @@ class HubManager:
                 db.execute(
                     "ALTER TABLE experiments ADD COLUMN summary_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "origin" not in existing_cols:
+                db.execute(
+                    "ALTER TABLE experiments ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'"
+                )
+            if "run_id" not in existing_cols:
+                db.execute(
+                    "ALTER TABLE experiments ADD COLUMN run_id TEXT NOT NULL DEFAULT ''"
+                )
             # Ensure default user folders (e.g. Hagai) and any existing experiment owners exist.
             for uname in self._default_users:
                 db.execute(
@@ -379,14 +442,33 @@ class HubManager:
                         (owner, now),
                     )
                     (self.users_dir / _slugify(owner)).mkdir(parents=True, exist_ok=True)
-            # Any job left mid-flight from a prior crash/restart is marked failed cleanly.
-            db.execute(
+
+    def recover_interrupted_jobs(self) -> int:
+        """Mark jobs left mid-flight from a prior crash/restart as failed.
+
+        Called after the HTTP server has successfully bound its port so a failed
+        duplicate launch cannot disrupt jobs running on the live server.
+        """
+        now = utc()
+        with self.connect() as db:
+            cur = db.execute(
                 "UPDATE experiments SET status='failed', error='Server restarted while job was running', updated_at=? WHERE status IN ('running', 'queued')",
                 (now,),
             )
+            return int(cur.rowcount or 0)
 
     def close(self):
         self._closed = True
+        with self._active_lock:
+            entries = list(self._active_jobs.values())
+        for entry in entries:
+            entry["cancel"].set()
+            proc = entry.get("proc")
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         try:
             self._queue.put_nowait(None)
         except Exception:
@@ -396,6 +478,8 @@ class HubManager:
         clean = str(name or "").strip()[:64]
         if not clean:
             clean = self._default_users[0] if self._default_users else "Hagai"
+        if any(ch in clean for ch in ("/", "\\", "\x00")):
+            raise ValueError("Folder name cannot contain slashes")
         existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
         if existing is not None:
             return str(existing["name"])
@@ -492,8 +576,7 @@ class HubManager:
         if include_live_reviews and row["status"] == "ready" and exp_type == "microscopy":
             if reviews_db and Path(reviews_db).is_file():
                 try:
-                    _, ops = StandaloneReviewStore(reviews_db).snapshot()
-                    n_reviewed = len(ops)
+                    n_reviewed = StandaloneReviewStore(reviews_db).count()
                 except Exception:
                     n_reviewed = 0
             if n_pos == 0 and cache_dirs:
@@ -503,15 +586,15 @@ class HubManager:
 
         viewer_url = None
         artifact_urls: dict[str, str] = {}
-        if row["status"] == "ready":
-            if type_info["viewer_kind"] == "position_viewer":
+        if type_info["viewer_kind"] == "position_viewer":
+            if row["status"] == "ready":
                 viewer_url = f"/exp/{row['id']}/position"
-            else:
-                arts = summary.get("artifacts") if isinstance(summary, dict) else {}
-                if isinstance(arts, dict):
-                    for k, rel in arts.items():
-                        artifact_urls[k] = f"/exp/{row['id']}/files/{rel}"
-                # Choose primary viewer URL in priority order
+        elif row["status"] in {"ready", "failed"}:
+            arts = summary.get("artifacts") if isinstance(summary, dict) else {}
+            if isinstance(arts, dict):
+                for k, rel in arts.items():
+                    artifact_urls[k] = f"/exp/{row['id']}/files/{rel}"
+            if row["status"] == "ready":
                 for pref in ("viewer", "histograms", "qc", "density"):
                     if pref in artifact_urls:
                         viewer_url = artifact_urls[pref]
@@ -550,10 +633,10 @@ class HubManager:
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def get_experiment(self, exp_id: str) -> dict[str, Any] | None:
+    def get_experiment(self, exp_id: str, *, include_live_reviews: bool = True) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute("SELECT * FROM experiments WHERE id=?", (str(exp_id),)).fetchone()
-        return self._row_to_dict(row) if row is not None else None
+        return self._row_to_dict(row, include_live_reviews=include_live_reviews) if row is not None else None
 
     def update_experiment(
         self,
@@ -602,17 +685,50 @@ class HubManager:
     ) -> dict[str, Any]:
         """Idempotently register an existing pre-built cache into the Hub.
 
-        Preserves any user-customized ``name`` or ``owner`` across restarts.
+        Preserves any user-customized ``name`` or ``owner`` across restarts, and
+        never overwrites a user-created or non-microscopy experiment with the same slug.
         """
-        slug = _slugify(exp_id)
+        base_slug = _slugify(exp_id)
         dirs_str = [str(Path(d).resolve()) for d in cache_dirs]
         pfile = str(Path(positions_file).resolve()) if positions_file else None
         mcsv = str(Path(metrics_csv).resolve()) if metrics_csv else None
         rdb = str(Path(reviews_db).resolve()) if reviews_db else None
         n_pos, n_founders, _ = _count_cache_stats(dirs_str, pfile, rdb)
         now = utc()
-        with self.connect() as db:
-            existing = db.execute("SELECT created_at, name, owner FROM experiments WHERE id=?", (slug,)).fetchone()
+        with self.connect(immediate=True) as db:
+            slug = base_slug
+            existing = db.execute(
+                "SELECT id, created_at, name, owner, origin, experiment_type, out_dir, job_config FROM experiments WHERE id=?",
+                (slug,),
+            ).fetchone()
+            if existing is not None:
+                is_default_row = (
+                    existing["origin"] == "default"
+                    or (
+                        existing["out_dir"] == ""
+                        and existing["experiment_type"] == "microscopy"
+                        and existing["job_config"] == "{}"
+                    )
+                )
+                if not is_default_row:
+                    # Do not clobber a user-created or ScanLag experiment occupying base_slug
+                    existing = None
+                    idx = 1
+                    while True:
+                        cand = f"{base_slug}-default" if idx == 1 else f"{base_slug}-default-{idx}"
+                        row = db.execute(
+                            "SELECT id, created_at, name, owner, origin, experiment_type, out_dir, job_config FROM experiments WHERE id=?",
+                            (cand,),
+                        ).fetchone()
+                        if row is None:
+                            slug = cand
+                            break
+                        if row["origin"] == "default":
+                            slug = cand
+                            existing = row
+                            break
+                        idx += 1
+
             created = existing["created_at"] if existing else now
             final_name = existing["name"] if existing else name
             final_owner = existing["owner"] if existing else self._ensure_user_in_db(db, owner or "Hagai")
@@ -620,11 +736,12 @@ class HubManager:
             db.execute(
                 """
                 INSERT INTO experiments (
-                    id, name, owner, status, progress, error, raw_dir, out_dir,
+                    id, name, owner, experiment_type, origin, run_id, status, progress, error, raw_dir, out_dir,
                     cache_dirs, positions_file, metrics_csv, reviews_db,
                     presets, job_config, n_positions, n_founders, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
+                    origin='default',
                     status='ready',
                     progress='Ready',
                     error='',
@@ -641,6 +758,9 @@ class HubManager:
                     slug,
                     final_name,
                     final_owner,
+                    "microscopy",
+                    "default",
+                    "",
                     "ready",
                     "Ready",
                     "",
@@ -661,9 +781,20 @@ class HubManager:
         return self.get_experiment(slug)
 
     def delete_experiment(self, exp_id: str) -> bool:
-        """Unregister an experiment from the Hub (never deletes raw images)."""
+        """Unregister an experiment from the Hub and cancel any active job (never deletes raw images)."""
+        key = str(exp_id)
+        with self._active_lock:
+            active = self._active_jobs.get(key)
+        if active is not None:
+            active["cancel"].set()
+            proc = active.get("proc")
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         with self.connect() as db:
-            cur = db.execute("DELETE FROM experiments WHERE id=?", (str(exp_id),))
+            cur = db.execute("DELETE FROM experiments WHERE id=?", (key,))
             return cur.rowcount > 0
 
     def scan_raw(
@@ -676,36 +807,19 @@ class HubManager:
         frame_interval_s: float | None = None,
         plates_per_scanner: int | None = None,
     ) -> dict[str, Any]:
+        raw_path = _validate_local_path(raw_dir)
         spec = get_experiment_type(experiment_type)
-        if spec.id == "scanlag":
-            return scan_scanlag_raw(raw_dir, plates_per_scanner=plates_per_scanner or 6)
-
-        disc = discover_raw_experiment(
-            raw_dir,
-            file_pattern=file_pattern or None,
-            structure_channel=structure_channel or None,
+        assert spec.scan_fn is not None
+        return spec.scan_fn(
+            str(raw_path),
+            file_pattern=file_pattern,
+            structure_channel=structure_channel,
             frame_interval_s=frame_interval_s,
+            plates_per_scanner=plates_per_scanner or 6,
         )
-        pos_summary = []
-        for pos in disc["fields"]:
-            fi = disc["field_data"][pos]
-            pos_summary.append({
-                "pos": pos,
-                "n_frames": len(fi["frames"]),
-                "channels": {ch: len(frs) for ch, frs in fi["channels"].items()},
-            })
-        return {
-            "experiment_type": "microscopy",
-            "raw_root": disc["raw_root"],
-            "structure_channel": disc["structure_channel"],
-            "channels": disc["channels"],
-            "n_positions": len(disc["fields"]),
-            "positions": pos_summary,
-            "used_micromanager_metadata": disc["used_micromanager_metadata"],
-        }
 
     def create_experiment(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Validate a Hub submission, save its layout/map, and enqueue the background job."""
+        """Validate a Hub submission, atomically reserve its slug/folder, and enqueue the background job."""
         spec = get_experiment_type(payload.get("experiment_type") or "microscopy")
         name = str(payload.get("name") or "").strip()[:120]
         if not name:
@@ -713,10 +827,12 @@ class HubManager:
         raw_owner = str(payload.get("owner") or "").strip()[:64] or (
             self._default_users[0] if self._default_users else "Hagai"
         )
+        if any(ch in raw_owner for ch in ("/", "\\", "\x00")):
+            raise ValueError("Folder name cannot contain slashes")
         raw_dir = str(payload.get("raw_dir") or "").strip()
         if not raw_dir:
             raise ValueError("Select a raw data folder")
-        raw_path = Path(raw_dir).resolve()
+        raw_path = _validate_local_path(raw_dir)
         if not raw_path.is_dir():
             raise ValueError(f"Raw folder does not exist: {raw_path}")
 
@@ -724,74 +840,37 @@ class HubManager:
         presets = payload.get("presets") or list(spec.default_presets)
         if not isinstance(presets, list) or not presets:
             raise ValueError("Select at least one analysis preset")
-        for p in presets:
+        presets_clean = list(dict.fromkeys(str(p) for p in presets))
+        for p in presets_clean:
             if valid_presets and p not in valid_presets:
                 raise ValueError(f"Unknown {spec.short_label} preset: {p!r}")
 
-        # Generate a unique slug and ensure user folder exists
-        base_slug = _slugify(name)
-        slug = base_slug
-        with self.connect() as db:
-            owner = self._ensure_user_in_db(db, raw_owner)
-            idx = 2
-            while db.execute("SELECT 1 FROM experiments WHERE id=?", (slug,)).fetchone():
-                slug = f"{base_slug}-{idx}"
-                idx += 1
-
-        out_dir = self.users_dir / _slugify(owner) / slug
-        out_dir.mkdir(parents=True, exist_ok=True)
-        run_out = out_dir / "output"
+        # Validate experiment-type inputs early before touching the database or filesystem
+        scan_res: dict[str, Any] = {}
+        masks_path_str: str | None = None
+        frame_interval_s = None
+        scanlag_opts: tuple[str, int, str, str] | None = None
 
         if spec.id == "scanlag":
-            plates_per_scanner = int(payload.get("plates_per_scanner") or 6)
-            # Validate early before enqueueing
-            self.scan_raw(
+            scanlag_opts = validate_scanlag_options(
+                detector=payload.get("detector") or "unet",
+                plates_per_scanner=payload.get("plates_per_scanner") or 6,
+                growth=payload.get("growth") or "both",
+                merged_growth=payload.get("merged_growth") or "exclude",
+            )
+            _, n_plates, _, _ = scanlag_opts
+            scan_res = self.scan_raw(
                 str(raw_path),
                 experiment_type="scanlag",
-                plates_per_scanner=plates_per_scanner,
+                plates_per_scanner=n_plates,
             )
-            plate_rows = payload.get("plate_rows") or []
-            conditions_csv, exclude_specs = write_scanlag_conditions_csv(
-                plate_rows if isinstance(plate_rows, list) else [],
-                run_out / "conditions.csv",
-            )
-            # Also accept raw exclude_specs if passed directly
-            extra_excludes = payload.get("exclude_specs") or []
-            if isinstance(extra_excludes, list):
-                for item in extra_excludes:
-                    text = str(item or "").strip()
-                    if text and text not in exclude_specs:
-                        exclude_specs.append(text)
-            job_cfg = {
-                "experiment_type": "scanlag",
-                "raw_dir": str(raw_path),
-                "out_dir": str(run_out),
-                "presets": list(dict.fromkeys(presets)),
-                "detector": str(payload.get("detector") or "unet").strip(),
-                "plates_per_scanner": plates_per_scanner,
-                "growth": str(payload.get("growth") or "both").strip(),
-                "merged_growth": str(payload.get("merged_growth") or "exclude").strip(),
-                "conditions_csv": str(conditions_csv) if conditions_csv else None,
-                "exclude_specs": exclude_specs,
-            }
-            reviews_db_path = None
         else:
-            # Microscopy: save free-form position map CSV if provided
-            pos_map_path = None
-            rows = payload.get("position_rows")
-            csv_text = payload.get("position_csv")
-            if isinstance(rows, list) and rows:
-                pos_map_path = out_dir / "position_map.csv"
-                fieldnames = list(dict.fromkeys(k for r in rows if isinstance(r, dict) for k in r.keys()))
-                with pos_map_path.open("w", encoding="utf-8", newline="") as handle:
-                    writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                    writer.writeheader()
-                    for r in rows:
-                        if isinstance(r, dict):
-                            writer.writerow(r)
-            elif isinstance(csv_text, str) and csv_text.strip():
-                pos_map_path = out_dir / "position_map.csv"
-                pos_map_path.write_text(csv_text.strip() + "\n", encoding="utf-8")
+            raw_masks = (payload.get("masks_dir") or "").strip()
+            if raw_masks:
+                masks_path = _validate_local_path(raw_masks)
+                if not masks_path.is_dir():
+                    raise ValueError(f"Masks folder does not exist: {masks_path}")
+                masks_path_str = str(masks_path)
 
             frame_interval_s = payload.get("frame_interval_s")
             if frame_interval_s in ("", None):
@@ -801,45 +880,129 @@ class HubManager:
                 if frame_interval_s <= 0:
                     raise ValueError("Frame interval must be positive")
 
-            job_cfg = {
-                "experiment_type": "microscopy",
-                "raw_dir": str(raw_path),
-                "out_dir": str(run_out),
-                "position_map": str(pos_map_path) if pos_map_path else None,
-                "presets": list(dict.fromkeys(presets)),
-                "file_pattern": (payload.get("file_pattern") or "").strip() or None,
-                "structure_channel": (payload.get("structure_channel") or "").strip() or None,
-                "frame_interval_s": frame_interval_s,
-                "masks_dir": (payload.get("masks_dir") or "").strip() or None,
-                "use_omnipose": bool(payload.get("use_omnipose", True)),
-                "allow_threshold_fallback": bool(payload.get("allow_threshold_fallback", True)),
-            }
-
-            # Validate early before enqueueing so the user gets immediate feedback on typos!
-            self.scan_raw(
-                job_cfg["raw_dir"],
+            scan_res = self.scan_raw(
+                str(raw_path),
                 experiment_type="microscopy",
-                file_pattern=job_cfg["file_pattern"],
-                structure_channel=job_cfg["structure_channel"],
-                frame_interval_s=job_cfg["frame_interval_s"],
+                file_pattern=(payload.get("file_pattern") or "").strip() or None,
+                structure_channel=(payload.get("structure_channel") or "").strip() or None,
+                frame_interval_s=frame_interval_s,
             )
-            reviews_db_path = str(run_out / "reviews.sqlite")
 
+        base_slug = _slugify(name)
+        run_id = secrets.token_hex(6)
         now = utc()
-        with self.connect() as db:
+
+        # Atomically reserve a unique slug (checking both DB and on-disk folder) and insert row
+        with self.connect(immediate=True) as db:
+            owner = self._ensure_user_in_db(db, raw_owner)
+            owner_root = self.users_dir / _slugify(owner)
+            owner_root.mkdir(parents=True, exist_ok=True)
+            slug = base_slug
+            idx = 2
+            while True:
+                exists_in_db = db.execute("SELECT 1 FROM experiments WHERE id=?", (slug,)).fetchone() is not None
+                out_dir = owner_root / slug
+                if not exists_in_db and not out_dir.exists():
+                    try:
+                        out_dir.mkdir(parents=True, exist_ok=False)
+                        break
+                    except FileExistsError:
+                        pass
+                slug = f"{base_slug}-{idx}"
+                idx += 1
+
+            if spec.id == "scanlag":
+                assert scanlag_opts is not None
+                detector, plates_per_scanner, growth, merged_growth = scanlag_opts
+                # Name the ScanLag output folder after the experiment slug so viewer titles show it cleanly
+                run_out = out_dir / slug
+                plate_rows = payload.get("plate_rows") or []
+                rows_list = plate_rows if isinstance(plate_rows, list) else []
+                conditions_csv, exclude_specs = write_scanlag_conditions_csv(
+                    rows_list,
+                    run_out / "conditions.csv",
+                )
+                auto_default_layout = False
+                if conditions_csv is None and "scanlag_full" in presets_clean:
+                    scanner_names = [
+                        str(sc.get("name") or "") for sc in (scan_res.get("scanners") or []) if sc.get("name")
+                    ]
+                    if scanner_names:
+                        conditions_csv, exclude_specs = write_scanlag_conditions_csv(
+                            rows_list,
+                            run_out / "conditions.csv",
+                            fallback_scanners=scanner_names,
+                            plates_per_scanner=plates_per_scanner,
+                        )
+                        auto_default_layout = conditions_csv is not None
+                extra_excludes = payload.get("exclude_specs") or []
+                if isinstance(extra_excludes, list):
+                    for item in extra_excludes:
+                        text = str(item or "").strip()
+                        if text and text not in exclude_specs:
+                            exclude_specs.append(text)
+                job_cfg = {
+                    "experiment_type": "scanlag",
+                    "raw_dir": str(raw_path),
+                    "out_dir": str(run_out),
+                    "presets": presets_clean,
+                    "detector": detector,
+                    "plates_per_scanner": plates_per_scanner,
+                    "growth": growth,
+                    "merged_growth": merged_growth,
+                    "conditions_csv": str(conditions_csv) if conditions_csv else None,
+                    "auto_default_layout": auto_default_layout,
+                    "exclude_specs": exclude_specs,
+                }
+                reviews_db_path = None
+            else:
+                run_out = out_dir / "output"
+                pos_map_path = None
+                rows = payload.get("position_rows")
+                csv_text = payload.get("position_csv")
+                if isinstance(rows, list) and rows:
+                    pos_map_path = out_dir / "position_map.csv"
+                    fieldnames = list(dict.fromkeys(k for r in rows if isinstance(r, dict) for k in r.keys()))
+                    with pos_map_path.open("w", encoding="utf-8", newline="") as handle:
+                        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                        writer.writeheader()
+                        for r in rows:
+                            if isinstance(r, dict):
+                                writer.writerow(r)
+                elif isinstance(csv_text, str) and csv_text.strip():
+                    pos_map_path = out_dir / "position_map.csv"
+                    pos_map_path.write_text(csv_text.strip() + "\n", encoding="utf-8")
+
+                job_cfg = {
+                    "experiment_type": "microscopy",
+                    "raw_dir": str(raw_path),
+                    "out_dir": str(run_out),
+                    "position_map": str(pos_map_path) if pos_map_path else None,
+                    "presets": presets_clean,
+                    "file_pattern": (payload.get("file_pattern") or "").strip() or None,
+                    "structure_channel": (payload.get("structure_channel") or "").strip() or None,
+                    "frame_interval_s": frame_interval_s,
+                    "masks_dir": masks_path_str,
+                    "use_omnipose": bool(payload.get("use_omnipose", True)),
+                    "allow_threshold_fallback": bool(payload.get("allow_threshold_fallback", True)),
+                }
+                reviews_db_path = str(run_out / "reviews.sqlite")
+
             db.execute(
                 """
                 INSERT INTO experiments (
-                    id, name, owner, experiment_type, status, progress, error, raw_dir, out_dir,
+                    id, name, owner, experiment_type, origin, run_id, status, progress, error, raw_dir, out_dir,
                     cache_dirs, positions_file, metrics_csv, reviews_db,
                     presets, job_config, summary_json, n_positions, n_founders, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     slug,
                     name,
                     owner,
                     spec.id,
+                    "user",
+                    run_id,
                     "queued",
                     "Queued — waiting for worker",
                     "",
@@ -858,96 +1021,192 @@ class HubManager:
                     now,
                 ),
             )
-        self._queue.put(slug)
+        self._queue.put((slug, run_id))
         return self.get_experiment(slug)
 
-    def _update_status(self, exp_id: str, status: str, progress: str = "", error: str = "", **extra):
+    def retry_experiment(self, exp_id: str) -> dict[str, Any]:
+        """Re-enqueue a failed experiment using its saved job configuration."""
+        key = str(exp_id)
+        new_run_id = secrets.token_hex(6)
+        now = utc()
+        with self.connect(immediate=True) as db:
+            row = db.execute(
+                "SELECT id, status, job_config FROM experiments WHERE id=?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown experiment: {exp_id}")
+            if row["status"] != "failed":
+                raise ValueError(f"Only failed experiments can be retried (current status: {row['status']})")
+            cfg = json.loads(row["job_config"] or "{}")
+            if not cfg or not cfg.get("raw_dir"):
+                raise ValueError("This experiment cannot be retried (no saved job configuration)")
+            db.execute(
+                "UPDATE experiments SET status='queued', progress='Queued for retry — waiting for worker', error='', run_id=?, updated_at=? WHERE id=?",
+                (new_run_id, now, key),
+            )
+        self._queue.put((key, new_run_id))
+        return self.get_experiment(key)
+
+    def _update_status(
+        self,
+        exp_id: str,
+        status: str,
+        progress: str = "",
+        error: str = "",
+        *,
+        expected_run_id: str | None = None,
+        **extra,
+    ) -> bool:
         cols = ["status=?", "progress=?", "error=?", "updated_at=?"]
         vals: list[Any] = [status, progress, error, utc()]
         for k, v in extra.items():
             cols.append(f"{k}=?")
             vals.append(v)
+        where = "id=?"
         vals.append(exp_id)
+        if expected_run_id is not None:
+            where += " AND run_id=?"
+            vals.append(expected_run_id)
         with self.connect() as db:
-            db.execute(f"UPDATE experiments SET {', '.join(cols)} WHERE id=?", vals)
+            cur = db.execute(f"UPDATE experiments SET {', '.join(cols)} WHERE {where}", vals)
+            return int(cur.rowcount or 0) > 0
 
     def _worker_loop(self):
         while not self._closed:
-            exp_id = self._queue.get()
-            if exp_id is None:
+            item = self._queue.get()
+            if item is None:
                 return
+            exp_id, run_id = item
             try:
-                self._run_job(exp_id)
+                self._run_job(exp_id, run_id)
             except Exception as exc:
-                self._update_status(exp_id, "failed", progress="Failed", error=str(exc))
+                self._update_status(
+                    exp_id, "failed", progress="Failed", error=str(exc), expected_run_id=run_id
+                )
             finally:
                 self._queue.task_done()
 
-    def _run_job(self, exp_id: str):
+    def _run_job(self, exp_id: str, run_id: str):
         with self.connect() as db:
             row = db.execute(
-                "SELECT name, experiment_type, job_config, presets FROM experiments WHERE id=?",
+                "SELECT name, experiment_type, job_config, presets, run_id FROM experiments WHERE id=?",
                 (exp_id,),
             ).fetchone()
-        if row is None:
+        if row is None or str(row["run_id"] or "") != run_id:
             return
         exp_type = str(row["experiment_type"] or "microscopy")
         cfg = json.loads(row["job_config"] or "{}")
-        presets = cfg.get("presets") or ["raw_viewer"]
+        spec = get_experiment_type(exp_type)
+        assert spec.run_fn is not None
 
-        if exp_type == "scanlag":
-            summary = run_scanlag_job(
+        cancel_event = threading.Event()
+        active_entry: dict[str, Any] = {"run_id": run_id, "cancel": cancel_event, "proc": None}
+        with self._active_lock:
+            self._active_jobs[exp_id] = active_entry
+
+        def _register_proc(proc):
+            with self._active_lock:
+                if self._active_jobs.get(exp_id) is active_entry:
+                    active_entry["proc"] = proc
+
+        def _prog(msg: str):
+            if not cancel_event.is_set():
+                self._update_status(exp_id, "running", progress=msg, expected_run_id=run_id)
+
+        try:
+            if spec.viewer_kind == "static_artifacts":
+                try:
+                    summary = spec.run_fn(
+                        cfg,
+                        exp_name=str(row["name"]),
+                        progress_cb=_prog,
+                        cancel_event=cancel_event,
+                        register_proc=_register_proc,
+                    )
+                except Exception as exc:
+                    if not cancel_event.is_set():
+                        partial = {}
+                        if spec.id == "scanlag" and cfg.get("out_dir"):
+                            try:
+                                presets_set = set(cfg.get("presets") or ())
+                                partial = _collect_scanlag_summary(
+                                    Path(cfg["out_dir"]),
+                                    is_density_only=(presets_set == {"scanlag_density_only"}),
+                                )
+                            except Exception:
+                                partial = {}
+                        self._update_status(
+                            exp_id,
+                            "failed",
+                            progress="Failed",
+                            error=str(exc),
+                            summary_json=json.dumps(partial),
+                            expected_run_id=run_id,
+                        )
+                    return
+
+                if cancel_event.is_set():
+                    return
+                if cfg.get("auto_default_layout"):
+                    summary = dict(summary, auto_default_layout=True)
+                n_plates = int(summary.get("n_plates") or 0)
+                n_colonies = int(summary.get("n_colonies") or 0)
+                unit = "est. colonies" if summary.get("is_density_only") else "colonies"
+                self._update_status(
+                    exp_id,
+                    "ready",
+                    progress=f"Ready ({n_plates} plates, {n_colonies} {unit})",
+                    summary_json=json.dumps(summary),
+                    n_positions=n_plates,
+                    n_founders=n_colonies,
+                    expected_run_id=run_id,
+                )
+                return
+
+            manifest = spec.run_fn(
                 cfg,
                 exp_name=str(row["name"]),
-                progress_cb=lambda msg: self._update_status(exp_id, "running", progress=msg),
+                progress_cb=_prog,
+                cancel_event=cancel_event,
+                register_proc=_register_proc,
             )
-            n_plates = int(summary.get("n_plates") or 0)
-            n_colonies = int(summary.get("n_colonies") or 0)
-            self._update_status(
+            if cancel_event.is_set():
+                return
+            cache_dir = manifest["primary_cache_dir"]
+            reviews_db = manifest["reviews_db"]
+            metrics_csv = None
+            micro_summary: dict[str, Any] = {}
+            for res in manifest.get("results", {}).values():
+                if isinstance(res, dict):
+                    if res.get("metrics_csv"):
+                        metrics_csv = res["metrics_csv"]
+                    if "used_threshold_fallback" in res:
+                        micro_summary["used_threshold_fallback"] = bool(res["used_threshold_fallback"])
+                        micro_summary["segmentation_methods"] = res.get("segmentation_methods") or {}
+                        micro_summary["fallback_reasons"] = res.get("fallback_reasons") or {}
+            n_pos, n_founders, _ = _count_cache_stats([cache_dir], None, reviews_db)
+            updated = self._update_status(
                 exp_id,
                 "ready",
-                progress=f"Ready ({n_plates} plates, {n_colonies} colonies)",
-                summary_json=json.dumps(summary),
-                n_positions=n_plates,
-                n_founders=n_colonies,
+                progress=f"Ready ({n_pos} pos, {n_founders} founders)",
+                cache_dirs=json.dumps([cache_dir]),
+                metrics_csv=metrics_csv,
+                reviews_db=reviews_db,
+                summary_json=json.dumps(micro_summary),
+                n_positions=n_pos,
+                n_founders=n_founders,
+                expected_run_id=run_id,
             )
-            return
-
-        self._update_status(exp_id, "running", progress=f"Running {', '.join(presets)}…")
-        manifest = run_onboarding(
-            cfg["raw_dir"],
-            cfg["out_dir"],
-            position_map=cfg.get("position_map"),
-            presets=presets,
-            file_pattern=cfg.get("file_pattern"),
-            structure_channel=cfg.get("structure_channel"),
-            frame_interval_s=cfg.get("frame_interval_s"),
-            masks_dir=cfg.get("masks_dir"),
-            use_omnipose=cfg.get("use_omnipose", True),
-            allow_threshold_fallback=cfg.get("allow_threshold_fallback", True),
-        )
-        cache_dir = manifest["primary_cache_dir"]
-        reviews_db = manifest["reviews_db"]
-        metrics_csv = None
-        for res in manifest.get("results", {}).values():
-            if isinstance(res, dict) and res.get("metrics_csv"):
-                metrics_csv = res["metrics_csv"]
-        n_pos, n_founders, _ = _count_cache_stats([cache_dir], None, reviews_db)
-        self._update_status(
-            exp_id,
-            "ready",
-            progress=f"Ready ({n_pos} pos, {n_founders} founders)",
-            cache_dirs=json.dumps([cache_dir]),
-            metrics_csv=metrics_csv,
-            reviews_db=reviews_db,
-            n_positions=n_pos,
-            n_founders=n_founders,
-        )
-        if self._on_experiment_ready is not None:
-            try:
-                self._on_experiment_ready(exp_id)
-            except Exception:
-                pass
+            if updated and self._on_experiment_ready is not None:
+                try:
+                    self._on_experiment_ready(exp_id)
+                except Exception:
+                    pass
+        finally:
+            with self._active_lock:
+                if self._active_jobs.get(exp_id) is active_entry:
+                    del self._active_jobs[exp_id]
 
     def review_report(self, exp_id: str) -> dict[str, Any]:
         exp = self.get_experiment(exp_id)

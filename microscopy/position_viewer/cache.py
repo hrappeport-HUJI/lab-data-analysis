@@ -150,7 +150,9 @@ def _write_position(root, entry, times, records, channels, overlays, colony_mask
     _write_json(folder / "channels.json", {name: frames for name, (frames, _) in channels.items()})
     _write_json(folder / "tracking.json", dict(
         tracking or {}, times=times, records=records, height=height, width=width,
-        condition=entry["strain"], label=entry["label"],
+        condition=entry.get("condition") or entry.get("strain", ""),
+        strain=entry.get("strain", ""),
+        label=entry["label"],
     ))
 
 

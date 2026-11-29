@@ -14,7 +14,7 @@ import re
 import secrets
 import socket
 import threading
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import numpy as np
 
@@ -655,6 +655,7 @@ class PositionDataset:
             self.positions,
             tracking_by_pos,
             metrics_csv=self.metrics_csv,
+            title=f"{self.experiment_name} — Founder Data Explorer" if self.experiment_name else None,
             review_mode=review_mode,
             review_meta={
                 "review_enabled": self.review_enabled,
@@ -685,10 +686,17 @@ class PositionDataset:
         base_meta, _ = self._position_base(pos)
         frames = base_meta.get("frames")
         n_frames = len(base_meta["times"])
+        frames_set = {int(f) for f in frames} if isinstance(frames, list) else None
 
         def to_manifest_frame(idx_key, raw_key):
             if raw_key in payload and payload[raw_key] is not None:
-                return int(payload[raw_key])
+                raw_val = int(payload[raw_key])
+                if frames_set is not None:
+                    if raw_val not in frames_set:
+                        raise ValueError(f"Frame {raw_val} is not in this movie's frames")
+                elif not 0 <= raw_val < n_frames:
+                    raise ValueError(f"Frame out of range: {raw_val}")
+                return raw_val
             if idx_key in payload and payload[idx_key] is not None:
                 idx = int(payload[idx_key])
                 if not 0 <= idx < n_frames:
@@ -888,23 +896,8 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         self._exp_lock = threading.Lock()
         self._exp_datasets: OrderedDict[str, PositionDataset] = OrderedDict()
         self._default_exp_id = None
+        self._default_exp_mounted = False
         self.hub = None
-        if hub_dir is not None:
-            self.hub = HubManager(hub_dir, on_experiment_ready=self._invalidate_exp_dataset)
-            if self.default_dataset is not None:
-                reg_name = default_name or self.default_dataset.cache_roots[0].name
-                self._default_exp_id = _slugify(reg_name)
-                registered = self.hub.register_existing(
-                    self._default_exp_id,
-                    name=reg_name,
-                    owner=default_owner or "Hagai",
-                    cache_dirs=list(self.default_dataset.cache_roots),
-                    positions_file=self.default_dataset.positions_file,
-                    metrics_csv=self.default_dataset.metrics_csv,
-                    reviews_db=self.default_dataset.reviews_db_path,
-                )
-                if registered and registered.get("name"):
-                    self.default_dataset.experiment_name = registered["name"]
 
         self.key = None if no_auth else access_key()
         self.token = secrets.token_urlsafe(32)
@@ -921,6 +914,39 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         self._extra_host_literals = {
             h.lower() for h in (allow_hosts or ()) if ":" in str(h)
         }
+        self.cookie_name = f"{COOKIE}_{self.server_port}"
+
+        # Initialize HubManager only AFTER the socket has bound so a failed duplicate
+        # launch on an occupied port never disrupts jobs running on the live server.
+        if hub_dir is not None:
+            try:
+                self.hub = HubManager(
+                    hub_dir,
+                    on_experiment_ready=self._invalidate_exp_dataset,
+                    auto_recover=False,
+                )
+                self.hub.recover_interrupted_jobs()
+                if self.default_dataset is not None:
+                    reg_name = default_name or self.default_dataset.cache_roots[0].name
+                    registered = self.hub.register_existing(
+                        _slugify(reg_name),
+                        name=reg_name,
+                        owner=default_owner or "Hagai",
+                        cache_dirs=list(self.default_dataset.cache_roots),
+                        positions_file=self.default_dataset.positions_file,
+                        metrics_csv=self.default_dataset.metrics_csv,
+                        reviews_db=self.default_dataset.reviews_db_path,
+                    )
+                    if registered:
+                        self._default_exp_id = registered["id"]
+                        self._default_exp_mounted = True
+                        if registered.get("name"):
+                            self.default_dataset.experiment_name = registered["name"]
+            except Exception:
+                super().server_close()
+                if self.hub is not None:
+                    self.hub.close()
+                raise
 
     # Backwards-compatible delegation to default_dataset
     @property
@@ -980,10 +1006,20 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         return self.default_dataset.mask(pos, frame, overview, shape, height, width, x, y, n)
 
     def _invalidate_exp_dataset(self, exp_id):
+        key = str(exp_id)
         with self._exp_lock:
-            old = self._exp_datasets.pop(str(exp_id), None)
+            if self._default_exp_id is not None and key == self._default_exp_id:
+                self._default_exp_mounted = False
+            old = self._exp_datasets.pop(key, None)
         if old is not None:
             old.close()
+
+    def is_mounted_position_dataset(self, exp_id):
+        key = str(exp_id)
+        with self._exp_lock:
+            if self._default_exp_mounted and self._default_exp_id == key and self.default_dataset is not None:
+                return True
+            return key in self._exp_datasets
 
     def _sync_exp_dataset_name(self, exp_id, new_name):
         exp_id = str(exp_id)
@@ -1000,16 +1036,16 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         if exp_id is None:
             return self.default_dataset
         exp_id = str(exp_id)
-        if self._default_exp_id is not None and exp_id == self._default_exp_id and self.default_dataset is not None:
-            return self.default_dataset
-        if self.hub is None:
-            return None
         with self._exp_lock:
+            if self._default_exp_mounted and self._default_exp_id == exp_id and self.default_dataset is not None:
+                return self.default_dataset
             ds = self._exp_datasets.get(exp_id)
             if ds is not None:
                 self._exp_datasets.move_to_end(exp_id)
                 return ds
-        exp = self.hub.get_experiment(exp_id)
+        if self.hub is None:
+            return None
+        exp = self.hub.get_experiment(exp_id, include_live_reviews=False)
         if exp is None or exp["status"] != "ready" or not exp["cache_dirs"]:
             return None
         ds = PositionDataset(
@@ -1101,6 +1137,26 @@ class Handler(BaseHTTPRequestHandler):
                 if chunk:
                     self.wfile.write(chunk)
 
+    def reply_file(self, status, mime, path: Path, *, headers=None, cache_control="private, max-age=300"):
+        size = path.stat().st_size
+        self._headers_sent = True
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            with path.open("rb") as handle:
+                while True:
+                    buf = handle.read(65536)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+
     def json_reply(self, value, status=200):
         data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
         self.reply(status, "application/json", data)
@@ -1179,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorized(self):
         try:
-            token = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+            token = SimpleCookie(self.headers.get("Cookie", "")).get(self.server.cookie_name)
         except CookieError:
             return False
         return token is not None and secrets.compare_digest(
@@ -1337,6 +1393,11 @@ class Handler(BaseHTTPRequestHandler):
             created = s.hub.create_experiment(payload)
             return self.json_reply(created, status=201)
 
+        m_retry = re.fullmatch(r"/hub-api/experiments/([^/]+)/retry", url.path)
+        if m_retry and s.hub is not None:
+            retried = s.hub.retry_experiment(unquote(m_retry.group(1)))
+            return self.json_reply(retried)
+
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
         if m_exp and s.hub is not None:
             return self._update_experiment_route(unquote(m_exp.group(1)))
@@ -1400,7 +1461,7 @@ class Handler(BaseHTTPRequestHandler):
             if "key" in query and secrets.compare_digest(query["key"].encode(), s.key.encode()):
                 return self.reply(303, headers={
                     "Location": self._redirect_target(url),
-                    "Set-Cookie": f"{COOKIE}={s.token}; HttpOnly; SameSite=Strict; Path=/",
+                    "Set-Cookie": f"{s.cookie_name}={s.token}; HttpOnly; SameSite=Strict; Path=/",
                 })
             if not self._authorized():
                 return self.reply(403, data=b"Open the viewer using the access link printed at startup.")
@@ -1420,17 +1481,19 @@ class Handler(BaseHTTPRequestHandler):
         parsed = self._parse_exp_path(url.path)
         if parsed is not None:
             exp_id, sub = parsed
-            exp = s.hub.get_experiment(exp_id) if s.hub is not None else None
-            if exp is not None and exp.get("type_info", {}).get("viewer_kind") == "static_artifacts":
-                if exp["status"] != "ready":
-                    return self.reply(404, data=b"Experiment is not ready yet")
-                if sub in {"", "/"}:
-                    if exp.get("viewer_url"):
-                        return self.reply(303, headers={"Location": exp["viewer_url"]})
-                    return self.reply(404, data=b"No viewer generated for this experiment")
-                if sub.startswith("/files/"):
-                    return self._serve_experiment_artifact(exp, unquote(sub[len("/files/"):]))
-                return self.reply(404)
+            # Fast path: mounted position datasets skip hub.sqlite on every frame/tile GET
+            if not s.is_mounted_position_dataset(exp_id):
+                exp = s.hub.get_experiment(exp_id, include_live_reviews=False) if s.hub is not None else None
+                if exp is not None and exp.get("type_info", {}).get("viewer_kind") == "static_artifacts":
+                    if exp["status"] not in {"ready", "failed"}:
+                        return self.reply(404, data=b"Experiment is not ready yet")
+                    if sub in {"", "/"}:
+                        if exp["status"] == "ready" and exp.get("viewer_url"):
+                            return self.reply(303, headers={"Location": exp["viewer_url"]})
+                        return self.reply(404, data=b"No viewer generated for this experiment")
+                    if sub.startswith("/files/"):
+                        return self._serve_experiment_artifact(exp, unquote(sub[len("/files/"):]))
+                    return self.reply(404)
 
             ds = s.get_dataset(exp_id)
             if ds is None:
@@ -1505,20 +1568,30 @@ class Handler(BaseHTTPRequestHandler):
             ".tsv": "text/tab-separated-values; charset=utf-8",
             ".json": "application/json; charset=utf-8",
             ".txt": "text/plain; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
             ".js": "application/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
         }
         mime = mime_map.get(ext, "application/octet-stream")
-        raw_bytes = target.read_bytes()
         if ext in {".html", ".htm"}:
-            # Inject an unobtrusive back-to-Hub navigation bar into generated HTML reports
+            raw_bytes = target.read_bytes()
+            has_script = bool(re.search(rb"<script\b", raw_bytes, flags=re.IGNORECASE))
+            # Interactive reports (Plotly viewer/histograms) run in an opaque sandbox so scripts
+            # cannot access Hub API cookies. Static image-only reports (QC/density) disable JS
+            # outright while preserving SameSite=Strict cookies for relative <img> assets.
+            csp = (
+                "sandbox allow-scripts allow-popups allow-downloads allow-top-navigation-by-user-activation"
+                if has_script
+                else "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; object-src 'none'; base-uri 'none'"
+            )
             import html as _html
-            owner_hash = f"#folder={urlencode({'f': exp.get('owner') or ''})[2:]}" if exp.get("owner") else ""
+            owner = str(exp.get("owner") or "")
+            owner_hash = f"#folder={quote(owner, safe='')}" if owner else ""
             bar = (
                 f'<div style="position:sticky;top:0;z-index:9999;display:flex;align-items:center;gap:10px;'
                 f'padding:6px 14px;background:#141a1e;border-bottom:1px solid #344049;'
                 f'font:12.5px/1.3 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#e1e9ed;">'
-                f'<a href="/hub{owner_hash}" style="color:#89decb;text-decoration:none;font-weight:600;">'
+                f'<a href="/hub{owner_hash}" target="_top" style="color:#89decb;text-decoration:none;font-weight:600;">'
                 f'← NQB Lab Experiment Hub</a>'
                 f'<span style="color:#6c7d89;">/</span>'
                 f'<span>{_html.escape(str(exp.get("type_info", {}).get("icon", "")))} {_html.escape(str(exp.get("name", "")))}</span>'
@@ -1530,7 +1603,21 @@ class Handler(BaseHTTPRequestHandler):
                 raw_bytes = raw_bytes[:idx] + bar + raw_bytes[idx:]
             else:
                 raw_bytes = bar + raw_bytes
-        return self.reply(200, mime, raw_bytes, cache_control="no-store" if ext in {".html", ".htm"} else "private, max-age=300")
+            return self.reply(
+                200,
+                mime,
+                raw_bytes,
+                headers={"Content-Security-Policy": csp},
+                cache_control="no-store",
+            )
+        extra_headers = {"Content-Security-Policy": "sandbox"} if ext == ".svg" else None
+        return self.reply_file(
+            200,
+            mime,
+            target,
+            headers=extra_headers,
+            cache_control="no-store" if ext == ".log" else "private, max-age=300",
+        )
 
     def _dispatch_hub_api(self, path, query):
         s = self.server
@@ -1543,7 +1630,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/hub-api/presets":
             return self.json_reply({"presets": s.hub.presets()})
         if path == "/hub-api/browse":
-            return self.json_reply(browse_directories(query.get("path")))
+            refresh = str(query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
+            return self.json_reply(browse_directories(query.get("path"), refresh=refresh))
         m = re.fullmatch(r"/hub-api/experiments/([^/]+)/report", path)
         if m:
             exp_id = unquote(m.group(1))

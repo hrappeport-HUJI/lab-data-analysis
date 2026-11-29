@@ -201,16 +201,21 @@ def load_position_map(path: str | Path) -> list[dict[str, Any]]:
 
         extras = {}
         skip_keys = {pos_key, label_key} - {None}
+        actual_strain = ""
         for k, v in row.items():
             if k in skip_keys or v is None or v == "":
                 continue
-            if k == cond_key and k.lower() == "strain":
+            if k.lower() == "strain":
+                actual_strain = str(v).strip()
+                continue
+            if k == cond_key and k.lower() == "condition":
                 continue
             extras[k] = v
 
         entry = {
             "pos": pos,
-            "strain": condition,
+            "condition": condition,
+            "strain": actual_strain or condition,
             "label": label,
             **extras,
         }
@@ -478,7 +483,8 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                 bg_mask = ~ndimage.binary_dilation(mask, iterations=4)
                 row: dict[str, Any] = {
                     "pos": pos,
-                    "condition": entry.get("strain", ""),
+                    "condition": entry.get("condition") or entry.get("strain", ""),
+                    "strain": entry.get("strain", ""),
                     "frame_idx": idx,
                     "frame": fr,
                     "time_s": times[idx] if times[idx] is not None else "",
@@ -549,6 +555,8 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
 
     entries_out = []
     metric_rows: list[dict[str, Any]] = []
+    segmentation_methods: dict[str, str] = {}
+    fallback_reasons: dict[str, str] = {}
     total_founders = 0
 
     with _new_cache(out_dir) as root:
@@ -560,23 +568,28 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
             sources = _build_sources(finfo, structure)
             phase_seq = [tifffile.imread(finfo["paths"][structure][fr]) for fr in frames]
 
+            seg_method = "precomputed_masks"
             labels_seq = _load_mask_stack(masks_dir, pos, frames)
             if labels_seq is None:
                 if ctx.get("use_omnipose", True):
                     try:
                         from .fast_omnipose import segment_stack
                         labels_seq = [np.asarray(m, dtype=np.int32) for m in segment_stack(phase_seq)]
+                        seg_method = "omnipose"
                     except Exception as exc:
                         if not ctx.get("allow_threshold_fallback", False):
                             raise RuntimeError(
                                 f"founder_v2 requires --masks-dir or Omnipose for Pos {pos}: {exc}"
                             ) from exc
+                        fallback_reasons[pos] = str(exc)
                         labels_seq = None
                 if labels_seq is None:
+                    seg_method = "threshold_fallback"
                     labels_seq = [
                         ndimage.label(_threshold_colony_mask(img))[0].astype(np.int32)
                         for img in phase_seq
                     ]
+            segmentation_methods[pos] = seg_method
 
             pi_seq = None
             if pi_ch and pi_ch in finfo["paths"]:
@@ -673,7 +686,8 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                             assigned_labels_by_frame[int(f_idx)][int(lbl)].append(rec_idx)
                 metric_rows.append({
                     "pos": pos,
-                    "condition": entry.get("strain", ""),
+                    "condition": entry.get("condition") or entry.get("strain", ""),
+                    "strain": entry.get("strain", ""),
                     "founder_id": fid,
                     "decision": res.decision,
                     "event_frame": res.event_frame,
@@ -683,6 +697,7 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                     "elongation_ratio": res.elongation_ratio,
                     "pi_0": res.pi_0,
                     "pi_max": res.pi_max,
+                    "segmentation_method": seg_method,
                 })
 
             for ex_idx, ex in enumerate(excluded_items, start=1):
@@ -727,6 +742,7 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                     "frames": frames,
                     "structure_channel": structure,
                     "preset": "founder_v2",
+                    "segmentation_method": seg_method,
                 },
             )
             entries_out.append(entry)
@@ -745,6 +761,9 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
         "positions": len(entries_out),
         "total_founders": total_founders,
         "metrics_csv": str(metrics_out) if metric_rows else None,
+        "segmentation_methods": segmentation_methods,
+        "used_threshold_fallback": any(m == "threshold_fallback" for m in segmentation_methods.values()),
+        "fallback_reasons": fallback_reasons,
     }
 
 

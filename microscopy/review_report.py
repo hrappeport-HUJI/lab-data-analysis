@@ -143,7 +143,13 @@ def _collect_from_cache(cache_dirs, reviews_db, positions_file=None):
         tracking = json.loads(tracking_path.read_bytes())
         times = tracking.get("times") or []
         frames = tracking.get("frames")
-        condition = str(entry.get("strain") or tracking.get("condition") or tracking.get("strain") or "")
+        condition = str(
+            entry.get("condition")
+            or tracking.get("condition")
+            or entry.get("strain")
+            or tracking.get("strain")
+            or ""
+        )
         for rec in tracking.get("records") or ():
             fid = str(rec.get("founder_id") or "")
             op = ops_by_key.get((pos, fid))

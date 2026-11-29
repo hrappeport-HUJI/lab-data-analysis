@@ -904,18 +904,30 @@ function nextUnreviewedEvent() {
   }
   return null;
 }
-function applyServerFounderUpdate(updated, newRevision) {
-  if (meta && Number.isInteger(newRevision)) meta.review_revision = newRevision;
-  if (meta && updated && chosen != null && meta.records[chosen]) {
-    Object.assign(meta.records[chosen], updated);
+function applyServerFounderUpdate(updated, newRevision, targetPos = pos, targetFounderId = null) {
+  const targetMeta = targetPos === pos ? meta : positions.get(targetPos);
+  if (targetMeta && Number.isInteger(newRevision)) {
+    targetMeta.review_revision = newRevision;
   }
-  if (positions.has(pos)) positions.set(pos, meta);
-  updateReviewHint();
+  if (targetMeta && updated && Array.isArray(targetMeta.records)) {
+    const fid = targetFounderId != null ? String(targetFounderId) : (updated.founder_id != null ? String(updated.founder_id) : null);
+    let rec = fid != null ? targetMeta.records.find((r) => String(r.founder_id) === fid) : null;
+    if (!rec && targetPos === pos && chosen != null && targetMeta.records[chosen]) {
+      rec = targetMeta.records[chosen];
+    }
+    if (rec) Object.assign(rec, updated);
+    if (positions.has(targetPos)) positions.set(targetPos, targetMeta);
+  }
+  if (targetPos === pos) {
+    updateReviewHint();
+  }
   notifyExplorerReviewUpdated(newRevision);
 }
 async function reloadPositionMeta() {
-  const fresh = await get("meta", {}, false, { bypassCache: true });
-  positions.set(pos, fresh);
+  const targetPos = pos;
+  const fresh = await get("meta", { pos: targetPos }, false, { bypassCache: true });
+  positions.set(targetPos, fresh);
+  if (pos !== targetPos) return;
   meta = fresh;
   reviewConflict = null;
   updateReviewHint();
@@ -949,41 +961,55 @@ function defaultEventFrameFor(r, outcomeLabel) {
 }
 async function submitReviewPayload(payload, { advanceNext = false } = {}) {
   if (!meta?.review_enabled || reviewSaving) return false;
+  const reqPos = pos;
+  const reqFounderId = payload.founder_id != null
+    ? String(payload.founder_id)
+    : (chosen != null && meta.records?.[chosen] ? String(meta.records[chosen].founder_id) : null);
   reviewSaving = true;
   reviewConflict = null;
   card();
   try {
     const res = await postReview({
-      pos,
+      pos: reqPos,
       expected_revision: meta.review_revision ?? 0,
       ...payload,
     });
+    const stillSamePos = pos === reqPos;
+    const stillSameFounder = stillSamePos && chosen != null && meta?.records?.[chosen] && String(meta.records[chosen].founder_id) === reqFounderId;
     if (res.status === 409) {
-      reviewConflict = {
-        message: res.body?.error || "Another reviewer saved a newer revision.",
-        current_revision: res.body?.current_revision,
-        founder: res.body?.founder,
-      };
-      card();
+      if (stillSamePos) {
+        reviewConflict = {
+          message: res.body?.error || "Another reviewer saved a newer revision.",
+          current_revision: res.body?.current_revision,
+          founder: res.body?.founder,
+        };
+        card();
+      }
       return false;
     }
     if (!res.ok) {
-      reviewConflict = { message: res.body?.error || "Save failed (" + res.status + ")" };
-      card();
+      if (stillSamePos) {
+        reviewConflict = { message: res.body?.error || "Save failed (" + res.status + ")" };
+        card();
+      }
       return false;
     }
-    applyServerFounderUpdate(res.body.founder, res.body.revision);
-    editing = false;
-    sidebar();
-    redraw();
-    if (advanceNext) {
-      const nxt = nextUnreviewedEvent();
-      if (nxt) await jump(nxt);
+    applyServerFounderUpdate(res.body.founder, res.body.revision, reqPos, reqFounderId);
+    if (stillSamePos) {
+      if (stillSameFounder) editing = false;
+      sidebar();
+      redraw();
+      if (advanceNext && stillSameFounder) {
+        const nxt = nextUnreviewedEvent();
+        if (nxt) await jump(nxt);
+      }
     }
     return true;
   } catch (err) {
-    reviewConflict = { message: "Save failed · " + (err?.message || String(err)) };
-    card();
+    if (pos === reqPos) {
+      reviewConflict = { message: "Save failed · " + (err?.message || String(err)) };
+      card();
+    }
     return false;
   } finally {
     reviewSaving = false;

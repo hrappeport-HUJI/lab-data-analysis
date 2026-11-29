@@ -306,12 +306,15 @@ def _html(results: Path, table: pd.DataFrame, notes: list[str], sections) -> str
              "<h2>Notes</h2>" + ("<ul>" + "".join(f"<li>{html.escape(n)}</li>" for n in notes) + "</ul>"
                                  if notes else "<p>None.</p>"),
              "<h2>Plates</h2>" + fmt.to_html(index=False, na_rep="", escape=True, border=0)]
+    from urllib.parse import quote as _url_quote
     for name, outline, pics in sections:
-        parts.append(f"<h2 id='{name}'>{html.escape(name)}</h2>")
+        esc_name = html.escape(str(name), quote=True)
+        parts.append(f'<h2 id="{esc_name}">{esc_name}</h2>')
         if outline:
-            parts.append(f"<p><img class=plate src='{outline}' alt='{name} outlines'></p>")
+            parts.append(f'<p><img class=plate src="{_url_quote(str(outline))}" alt="{esc_name} outlines"></p>')
         for kind, n, fname in pics:
-            parts.append(f"<h3>{html.escape(kind)} ({n})</h3><img class=gallery src='{fname}' alt='{kind}'>")
+            esc_kind = html.escape(str(kind), quote=True)
+            parts.append(f'<h3>{esc_kind} ({n})</h3><img class=gallery src="{_url_quote(str(fname))}" alt="{esc_kind}">')
     style = ("body{font:14px system-ui,sans-serif;margin:24px;max-width:1300px;color:#222;background:#fff}"
              "table{border-collapse:collapse;font-size:12px}td,th{padding:3px 8px;border-bottom:1px solid #ddd;"
              "text-align:right}th{background:#f3f3f3}.muted{color:#777}img.plate{width:min(900px,100%)}"

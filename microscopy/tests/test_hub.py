@@ -435,17 +435,17 @@ def test_scanlag_conditions_csv_and_browse_detection(tmp_path):
 
 def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
     from pathlib import Path
-    from microscopy.position_viewer import hub as hub_mod
+    from microscopy.position_viewer import experiment_types as exp_types
 
     raw_dir = _make_scanlag_raw(tmp_path / "scanlag_exp")
     hub_dir = tmp_path / "hub"
 
-    def fake_scanlag_job(cfg, *, exp_name="", progress_cb=None):
+    def fake_scanlag_job(cfg, *, exp_name="", progress_cb=None, cancel_event=None, register_proc=None):
         out = Path(cfg["out_dir"])
         (out / "analysis").mkdir(parents=True, exist_ok=True)
         (out / "density").mkdir(parents=True, exist_ok=True)
         (out / "analysis" / "viewer.html").write_text(
-            "<!doctype html><html><body><h1>ScanLag Viewer</h1></body></html>",
+            "<!doctype html><html><body><h1>ScanLag Viewer</h1><script>console.log(1)</script></body></html>",
             encoding="utf-8",
         )
         (out / "analysis" / "histograms.html").write_text(
@@ -470,7 +470,7 @@ def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
             },
         }
 
-    monkeypatch.setattr(hub_mod, "run_scanlag_job", fake_scanlag_job)
+    monkeypatch.setattr(exp_types, "run_scanlag_job", fake_scanlag_job)
 
     with listening(hub_dir=hub_dir, no_auth=True, preload_ram=False) as srv:
         port = srv.server_port
@@ -500,7 +500,7 @@ def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
         assert scan["n_plates"] == 6
         assert scan["scanners"][0]["interval_min"] == 30.0
 
-        # Submit ScanLag experiment
+        # Submit ScanLag experiment (with space in owner name to verify %20 encoding!)
         st, _, body = http_req(
             port,
             "/hub-api/experiments",
@@ -508,7 +508,7 @@ def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
             body={
                 "experiment_type": "scanlag",
                 "name": "Plate Lag Test",
-                "owner": "Hagai",
+                "owner": "Lab Team",
                 "raw_dir": str(raw_dir),
                 "presets": ["scanlag_full"],
                 "detector": "unet",
@@ -539,11 +539,20 @@ def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
         st, hdrs, _ = http_req(port, f"/exp/{exp_id}")
         assert st == 303 and hdrs["Location"] == f"/exp/{exp_id}/files/analysis/viewer.html"
 
-        # HTML artifact served with sticky NQB Lab Experiment Hub back bar injected
+        # Script-bearing HTML artifact gets sticky bar with %20 encoding, target=_top, and sandbox CSP
         st, hdrs, body = http_req(port, f"/exp/{exp_id}/files/analysis/viewer.html")
         assert st == 200
         assert b"ScanLag Viewer" in body
         assert b"NQB Lab Experiment Hub" in body
+        assert b"#folder=Lab%20Team" in body
+        assert b'target="_top"' in body
+        assert "sandbox allow-scripts" in hdrs["Content-Security-Policy"]
+        assert "allow-same-origin" not in hdrs["Content-Security-Policy"]
+
+        # Script-free HTML report disables scripts while keeping same-origin image cookies working
+        st, hdrs, body = http_req(port, f"/exp/{exp_id}/files/density/index.html")
+        assert st == 200
+        assert "script-src 'none'" in hdrs["Content-Security-Policy"]
 
         # Binary asset served cleanly without injection
         st, hdrs, body = http_req(port, f"/exp/{exp_id}/files/density/plate1.png")
@@ -553,4 +562,308 @@ def test_hub_experiment_types_and_scanlag_artifacts(tmp_path, monkeypatch):
         # Path traversal outside out_dir rejected
         st, _, _ = http_req(port, f"/exp/{exp_id}/files/../../hub.sqlite")
         assert st in (403, 404)
+
+
+def test_omnipose_segment_stack_and_condition_vs_strain(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from microscopy import fast_omnipose, onboarding
+
+    raw_dir = _make_raw_experiment(tmp_path / "cond_vs_strain_raw")
+    out_dir = tmp_path / "cond_vs_strain_out"
+    pos_map = tmp_path / "position_map.csv"
+    pos_map.write_text(
+        "pos,condition,strain\n0,Control,WT\n1,Amp 5ug/mL,WT\n",
+        encoding="utf-8",
+    )
+
+    called = {"frames": 0, "loads": 0}
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def gpu_session(self, *_args, **_kwargs):
+            return nullcontext()
+
+        def load_model(self):
+            called["loads"] += 1
+            return 0.0
+
+        def segment_normalized_fp32(self, norm, **_kwargs):
+            called["frames"] += 1
+            m = np.zeros(norm.shape, dtype=np.int32)
+            m[18:30, 18:30] = 1
+            return m, 0.0, 0.0
+
+    monkeypatch.setattr(fast_omnipose, "FastOmniposeRunner", FakeRunner)
+
+    manifest = onboarding.run_onboarding(
+        raw_dir,
+        out_dir,
+        position_map=pos_map,
+        presets=["founder_v2"],
+        frame_interval_s=300,
+        use_omnipose=True,
+        allow_threshold_fallback=False,
+    )
+    assert called["loads"] == 2
+    assert called["frames"] == 6
+    res = manifest["results"]["founder_v2"]
+    assert res["used_threshold_fallback"] is False
+    assert res["segmentation_methods"] == {"0": "omnipose", "1": "omnipose"}
+
+    cache_dir = Path(res["cache_dir"])
+    t0 = json.loads((cache_dir / "0" / "tracking.json").read_bytes())
+    t1 = json.loads((cache_dir / "1" / "tracking.json").read_bytes())
+    assert t0["condition"] == "Control" and t0["strain"] == "WT"
+    assert t1["condition"] == "Amp 5ug/mL" and t1["strain"] == "WT"
+    assert t0["segmentation_method"] == "omnipose"
+
+
+def test_delete_and_recreate_allocates_fresh_output_dir(tmp_path):
+    raw_dir = _make_raw_experiment(tmp_path / "recreate_raw")
+    hub_dir = tmp_path / "hub"
+
+    with listening(hub_dir=hub_dir, no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        payload = {
+            "name": "Repeat Exp",
+            "owner": "Hagai",
+            "raw_dir": str(raw_dir),
+            "presets": ["raw_viewer"],
+            "frame_interval_s": 300,
+        }
+        st, _, body = http_req(port, "/hub-api/experiments", method="POST", body=payload)
+        assert st == 201
+        first = json.loads(body)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and first["status"] in {"queued", "running"}:
+            time.sleep(0.05)
+            first = json.loads(http_req(port, f"/hub-api/experiments/{first['id']}")[2])
+        assert first["status"] == "ready"
+
+        # Delete from Hub, then recreate with the exact same name & owner
+        st, _, _ = http_req(port, f"/hub-api/experiments/{first['id']}", method="DELETE")
+        assert st == 200
+
+        st, _, body = http_req(port, "/hub-api/experiments", method="POST", body=payload)
+        assert st == 201
+        second = json.loads(body)
+        assert second["id"] != first["id"]
+        assert second["out_dir"] != first["out_dir"]
+
+
+def test_scanlag_conditions_csv_case_insensitive_and_layout_roundtrip(tmp_path):
+    import csv
+    import subprocess
+    from microscopy.position_viewer.experiment_types import (
+        find_scanlag_python,
+        scanlag_code_dir,
+        write_scanlag_conditions_csv,
+    )
+
+    out_csv = tmp_path / "conditions.csv"
+    rows = [
+        {"Scanner": "S1", "Plate": "1", "Plates": "ignored", "Condition": "Control", "Strain": "WT", "Exclude": "false"},
+        {"Scanner": "S1", "Plate": "2", "Plates": "ignored", "Condition": "Control", "Strain": "WT", "Exclude": "0"},
+        {"Scanner": "S1", "Plate": "3", "Plates": "ignored", "Condition": "Drug", "Strain": "WT", "Exclude": "no"},
+        {"Scanner": "S1", "Plate": "6", "Condition": "Bad", "Exclude": "YES"},
+    ]
+    csv_path, excludes = write_scanlag_conditions_csv(rows, out_csv)
+    assert csv_path == out_csv
+    assert excludes == ["S1:6"]
+    with out_csv.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames is not None
+        assert reader.fieldnames.count("plates") == 1
+        parsed_rows = list(reader)
+    by_cond = {r["condition"]: r["plates"] for r in parsed_rows}
+    assert by_cond == {"Control": "1-2", "Drug": "3"}
+
+    # Fallback scanner grouping when zero conditions are labelled
+    fb_csv, fb_excl = write_scanlag_conditions_csv(
+        [{"scanner": "S1", "plate": "6", "condition": "", "exclude": True}],
+        tmp_path / "fallback.csv",
+        fallback_scanners=["S1"],
+        plates_per_scanner=6,
+    )
+    assert fb_csv is not None and fb_excl == ["S1:6"]
+    with fb_csv.open("r", encoding="utf-8", newline="") as handle:
+        fb_rows = list(csv.DictReader(handle))
+    assert fb_rows == [{"condition": "S1", "scanner": "S1", "plates": "1-5"}]
+
+    # Round-trip through ScanLag's actual read_layout() using env-scanlag
+    sl_py = find_scanlag_python()
+    check_code = (
+        "import json, sys; from pathlib import Path; "
+        f"sys.path.append({str(scanlag_code_dir())!r}); "
+        "from scanlag.analysis.conditions import read_layout; "
+        f"df = read_layout(Path({str(out_csv)!r})); "
+        "print(json.dumps(df.to_dict(orient='records')))"
+    )
+    res = subprocess.run([sl_py, "-c", check_code], capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    entries = json.loads(res.stdout)
+    assert entries == [
+        {"condition": "Control", "scanner": "S1", "plate": 1},
+        {"condition": "Control", "scanner": "S1", "plate": 2},
+        {"condition": "Drug", "scanner": "S1", "plate": 3},
+    ]
+
+
+def test_scanlag_subprocess_args_and_retry_and_unc_and_frame_validation(tmp_path, monkeypatch):
+    from pathlib import Path
+    import subprocess
+    from microscopy.position_viewer import experiment_types as exp_types
+
+    # 1. UNC paths are blocked everywhere
+    with pytest.raises(ValueError, match="UNC"):
+        browse_directories(r"\\evil-server\share")
+
+    # 2. Verify run_scanlag_job CLI flags (--max-colonies 500, stdin=DEVNULL) and job.log
+    raw_dir = _make_scanlag_raw(tmp_path / "sl_cli_raw")
+    out_dir = tmp_path / "sl_cli_out"
+    cond_csv = out_dir / "conditions.csv"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cond_csv.write_text("condition,scanner,plates\nCtrl,1-5.1u,1-5\n", encoding="utf-8")
+
+    seen_cmds = []
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            assert kwargs.get("stdin") == subprocess.DEVNULL
+            seen_cmds.append(list(cmd))
+            if "scanlag_pipeline.py" in cmd[1]:
+                (out_dir / "density").mkdir(parents=True, exist_ok=True)
+                (out_dir / "density" / "density.csv").write_text("scanner,plate,est_colonies,verdict\n1-5.1u,1,42,ok\n", encoding="utf-8")
+            elif "scanlag_analysis.py" in cmd[1]:
+                (out_dir / "analysis").mkdir(parents=True, exist_ok=True)
+                (out_dir / "analysis" / "all_colonies.csv").write_text("condition,plate\nCtrl,1\n", encoding="utf-8")
+            elif "scanlag_viewer.py" in cmd[1]:
+                (out_dir / "analysis" / "viewer.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+            self.stdout = iter(["step progress line\n"])
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(exp_types.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(exp_types, "gpu_lock_disabled", lambda: True)
+
+    summary = exp_types.run_scanlag_job(
+        {
+            "raw_dir": str(raw_dir),
+            "out_dir": str(out_dir),
+            "presets": ["scanlag_full"],
+            "detector": "unet",
+            "plates_per_scanner": 6,
+            "conditions_csv": str(cond_csv),
+            "exclude_specs": ["1-5.1u:6"],
+        },
+        exp_name="CLI Check",
+    )
+    assert len(seen_cmds) == 3
+    pipe_cmd = seen_cmds[0]
+    assert "--max-colonies" in pipe_cmd and pipe_cmd[pipe_cmd.index("--max-colonies") + 1] == "500"
+    assert "--exclude" in pipe_cmd and "1-5.1u:6" in pipe_cmd
+    assert (out_dir / "job.log").is_file()
+    assert summary["artifacts"]["job_log"] == "job.log"
+    assert summary["artifacts"]["density"] == "density/index.html"
+
+    # 3. Retry a failed ScanLag job + verify UNC blocked via HTTP + invalid raw frame rejected + port-scoped cookie
+    attempts = {"n": 0}
+
+    def flaky_scanlag(cfg, *, exp_name="", progress_cb=None, cancel_event=None, register_proc=None):
+        attempts["n"] += 1
+        out = Path(cfg["out_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "job.log").write_text(f"attempt {attempts['n']}\n", encoding="utf-8")
+        if attempts["n"] == 1:
+            raise RuntimeError("Transient GPU OOM")
+        (out / "density").mkdir(parents=True, exist_ok=True)
+        (out / "density" / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+        return {
+            "n_scanners": 1,
+            "n_plates": 6,
+            "n_colonies": 50,
+            "n_conditions": 1,
+            "n_flagged": 0,
+            "artifacts": {"density": "density/index.html", "job_log": "job.log"},
+        }
+
+    monkeypatch.setattr(exp_types, "run_scanlag_job", flaky_scanlag)
+    cache = tmp_path / "def_cache"
+    _make_cache(cache, pos="0", condition="Ctrl")
+    hub_dir = tmp_path / "hub2"
+    reviews_db = tmp_path / "rev.sqlite"
+
+    with listening(cache, reviews_db=reviews_db, hub_dir=hub_dir, default_name="DefExp", no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        assert srv.cookie_name == f"{viewer.COOKIE}_{port}"
+
+        # UNC path blocked over HTTP
+        st, _, _ = http_req(port, "/hub-api/browse?path=%5C%5Cserver%5Cshare")
+        assert st == 400
+
+        # Invalid raw frame rejected by review endpoint
+        st, _, _ = http_req(
+            port,
+            "/exp/defexp/position-data/review",
+            method="POST",
+            body={
+                "pos": "0",
+                "founder_id": "0_f1",
+                "expected_revision": 0,
+                "action": "set_event",
+                "decision": "divided",
+                "lower_frame": 0,
+                "upper_frame": 999,
+            },
+        )
+        assert st == 400
+
+        # Deleting default experiment unmounts /exp/defexp/position
+        st, _, _ = http_req(port, "/hub-api/experiments/defexp", method="DELETE")
+        assert st == 200
+        st, _, _ = http_req(port, "/exp/defexp/position")
+        assert st == 404
+
+        # Failed ScanLag job exposes job.log and succeeds on /retry
+        st, _, body = http_req(
+            port,
+            "/hub-api/experiments",
+            method="POST",
+            body={
+                "experiment_type": "scanlag",
+                "name": "Flaky Plate",
+                "owner": "Hagai",
+                "raw_dir": str(raw_dir),
+                "presets": ["scanlag_density_only"],
+            },
+        )
+        assert st == 201
+        exp_id = json.loads(body)["id"]
+        deadline = time.monotonic() + 10
+        exp = json.loads(body)
+        while time.monotonic() < deadline and exp["status"] in {"queued", "running"}:
+            time.sleep(0.05)
+            exp = json.loads(http_req(port, f"/hub-api/experiments/{exp_id}")[2])
+        assert exp["status"] == "failed"
+        assert "job_log" in exp["artifact_urls"]
+        st, _, log_body = http_req(port, exp["artifact_urls"]["job_log"])
+        assert st == 200 and b"attempt 1" in log_body
+
+        st, _, body = http_req(port, f"/hub-api/experiments/{exp_id}/retry", method="POST")
+        assert st == 200
+        exp = json.loads(body)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and exp["status"] in {"queued", "running"}:
+            time.sleep(0.05)
+            exp = json.loads(http_req(port, f"/hub-api/experiments/{exp_id}")[2])
+        assert exp["status"] == "ready"
+        assert attempts["n"] == 2
+
 

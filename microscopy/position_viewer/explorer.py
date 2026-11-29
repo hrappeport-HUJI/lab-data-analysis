@@ -336,8 +336,9 @@ def build_explorer_bundle(
         times = tracking.get("times") or []
         t0 = _time_at(times, 0)
         strain = str(
-            entry.get("strain")
+            entry.get("condition")
             or tracking.get("condition")
+            or entry.get("strain")
             or tracking.get("strain")
             or f"Pos {pos}"
         ).strip()

@@ -164,6 +164,7 @@ def summarize(project, data):
             return project.frames[(field, frame, structure)]["time_s"]
 
         lo, hi = seconds(lower), seconds(upper)
+        raw_lo, raw_hi = seconds(raw_lower), seconds(raw_upper)
         last_nodes = [byid[n] for n in reachable if byid[n]["frame"] == end]
         last_x = (
             sum(n["x"] for n in last_nodes) / len(last_nodes)
@@ -189,6 +190,11 @@ def summarize(project, data):
             "raw_decision": raw_decision,
             "raw_lower_frame": raw_lower,
             "raw_upper_frame": raw_upper,
+            "raw_division_midpoint_s": (
+                (raw_lo + raw_hi) / 2
+                if raw_decision == "division" and raw_lo is not None and raw_hi is not None
+                else None
+            ),
             "decision": decision,
             "reviewed": bool(override),
             "lower_frame": lower,

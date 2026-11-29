@@ -794,5 +794,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def segment_stack(
+    images: Sequence[np.ndarray],
+    *,
+    model_type: str = "bact_phase_omni",
+    gpu: bool = True,
+    runner: FastOmniposeRunner | None = None,
+) -> list[np.ndarray]:
+    """Segment a sequence of 2D phase images using ``FastOmniposeRunner``.
+
+    Acquires the shared GPU lock once for the whole stack (when ``gpu=True``),
+    quantile-normalizes each frame, and returns a list of ``int32`` instance
+    label masks matching ``images``.
+    """
+    frames = list(images)
+    if not frames:
+        return []
+    active = runner if runner is not None else FastOmniposeRunner(model_type=model_type, gpu=gpu)
+    masks: list[np.ndarray] = []
+    with active.gpu_session("FastOmnipose.segment_stack"):
+        active.load_model()
+        for img in frames:
+            lo, hi, _ = normalize_frame_quantiles(img)
+            norm = normalize_array(img, lo, hi)
+            lbl, _, _ = active.segment_normalized_fp32(norm)
+            masks.append(np.asarray(lbl, dtype=np.int32))
+    return masks
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

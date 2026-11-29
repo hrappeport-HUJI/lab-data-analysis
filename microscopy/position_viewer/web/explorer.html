@@ -325,7 +325,9 @@ function bootViewer(B, opts = {}) {
   const SEP = " · ";
   const L = k => COLS[k]?.label || k;
   const short = k => (COLS[k]?.short || L(k).split(" (")[0]);
-  const STORE = "pv2_explorer:" + (S.title || "data");
+  const PREF_STORE = "pv2_explorer_pref";
+  const EXP_SCOPE = (window.location.pathname || "/data-explorer").replace(/\/+$/, "");
+  const STORE = "pv2_explorer:" + EXP_SCOPE + ":" + (S.title || "data");
 
   // ---------------------------------------------------------------- modules
   const MODULES = [];
@@ -335,11 +337,11 @@ function bootViewer(B, opts = {}) {
   // ---------------------------------------------------------------- auto-jump preference
   const autoJumpEl = document.getElementById("autojump");
   try {
-    const saved = localStorage.getItem(STORE + ":autojump");
+    const saved = localStorage.getItem(PREF_STORE + ":autojump");
     if (saved !== null) autoJumpEl.checked = saved === "1";
   } catch (e) {}
   autoJumpEl.onchange = () => {
-    try { localStorage.setItem(STORE + ":autojump", autoJumpEl.checked ? "1" : "0"); } catch (e) {}
+    try { localStorage.setItem(PREF_STORE + ":autojump", autoJumpEl.checked ? "1" : "0"); } catch (e) {}
     draw();
   };
 

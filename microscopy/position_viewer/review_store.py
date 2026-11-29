@@ -71,9 +71,16 @@ class StandaloneReviewStore:
             row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
         return int(row[0]) if row else 0
 
-    def snapshot(self):
-        """Return (revision, {(pos, founder_id): operation_dict})."""
+    def count(self):
+        """Fast count of currently reviewed founders without deserializing payloads."""
         with self.connect() as db:
+            row = db.execute("SELECT COUNT(*) FROM current_reviews").fetchone()
+        return int(row[0]) if row else 0
+
+    def snapshot(self):
+        """Return (revision, {(pos, founder_id): operation_dict}) from one consistent snapshot."""
+        with self.connect() as db:
+            db.execute("BEGIN")
             rev_row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
             rev = int(rev_row[0]) if rev_row else 0
             rows = db.execute(
