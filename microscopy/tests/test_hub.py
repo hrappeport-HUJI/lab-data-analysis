@@ -90,14 +90,23 @@ def test_browse_directories(tmp_path):
     assert root_listing["path"] == ""
     assert root_listing["parent"] is None
     assert len(root_listing["dirs"]) >= 1
+    assert len(root_listing["drives"]) >= 1
+    assert isinstance(root_listing["shortcuts"], list)
+    assert root_listing["breadcrumbs"] == []
 
     raw = _make_raw_experiment(tmp_path / "exp_raw")
     res = browse_directories(str(raw))
     assert res["pos_dirs"] == 2
     assert [d["name"] for d in res["dirs"]] == ["Pos0", "Pos1"]
+    assert all(d["is_pos"] is True for d in res["dirs"])
+    assert len(res["breadcrumbs"]) >= 2
+    assert res["breadcrumbs"][-1]["name"] == "exp_raw"
 
     sub = browse_directories(str(raw / "Pos0"))
     assert sub["tiff_count"] == 3
+    assert sub["total_files"] == 3
+    assert len(sub["files"]) == 3
+    assert all(f["ext"] == ".tif" and f["size"] > 0 for f in sub["files"])
     assert sub["parent"] == str(raw.resolve())
 
     with pytest.raises(FileNotFoundError):
@@ -276,3 +285,86 @@ def test_hub_standalone_end_to_end_onboarding_job(tmp_path):
         assert st == 200 and json.loads(body)["deleted"] is True
         assert (raw_dir / "Pos0" / "img_000000000_Phase_000.tif").is_file()
         assert http_req(port, f"/exp/{exp_id}/position")[0] == 404
+
+
+def test_hub_user_folders_and_experiment_rename_persists(tmp_path):
+    cache = tmp_path / "exp_cache"
+    _make_cache(cache, pos="0", condition="KLYEPEC")
+    reviews_db = tmp_path / "reviews.sqlite"
+    hub_dir = tmp_path / "hub"
+
+    with listening(
+        cache,
+        reviews_db=reviews_db,
+        hub_dir=hub_dir,
+        default_name="KLYEPEC v2",
+        no_auth=True,
+        preload_ram=False,
+    ) as srv:
+        port = srv.server_port
+
+        # Default user folder is "Hagai" with the default experiment inside
+        st, _, body = http_req(port, "/hub-api/users")
+        assert st == 200
+        users = json.loads(body)["users"]
+        assert [u["name"] for u in users] == ["Hagai"]
+        assert users[0]["experiment_count"] == 1
+        assert (hub_dir / "users" / "hagai").is_dir()
+
+        # Cannot delete a non-empty user folder
+        st, _, body = http_req(port, "/hub-api/users/Hagai", method="DELETE")
+        assert st == 400
+
+        # Create a new user folder "Bob"
+        st, _, body = http_req(port, "/hub-api/users", method="POST", body={"name": "Bob"})
+        assert st == 201
+        assert json.loads(body)["name"] == "Bob"
+        assert (hub_dir / "users" / "bob").is_dir()
+
+        # Duplicate user (case-insensitive) rejected
+        st, _, _ = http_req(port, "/hub-api/users", method="POST", body={"name": "bob"})
+        assert st == 400
+
+        # Rename experiment and move it to Bob's folder via PATCH
+        st, _, body = http_req(
+            port,
+            "/hub-api/experiments/klyepec-v2",
+            method="PATCH",
+            body={"name": "KLYEPEC Renamed", "owner": "Bob"},
+        )
+        assert st == 200
+        updated = json.loads(body)
+        assert updated["name"] == "KLYEPEC Renamed"
+        assert updated["owner"] == "Bob"
+
+        # Viewer meta reflects renamed experiment immediately (cache invalidated)
+        st, _, body = http_req(port, "/exp/klyepec-v2/position-data/meta?pos=0")
+        assert st == 200
+        assert json.loads(body)["experiment_name"] == "KLYEPEC Renamed"
+
+        # Empty "Hagai" folder can now be deleted, while "Bob" cannot
+        st, _, _ = http_req(port, "/hub-api/users/Bob", method="DELETE")
+        assert st == 400
+        st, _, body = http_req(port, "/hub-api/users/Hagai", method="DELETE")
+        assert st == 200 and json.loads(body)["deleted"] is True
+
+    # Restart server pointing to the same hub_dir & cache: custom name & owner persist!
+    with listening(
+        cache,
+        reviews_db=reviews_db,
+        hub_dir=hub_dir,
+        default_name="KLYEPEC v2",
+        no_auth=True,
+        preload_ram=False,
+    ) as srv2:
+        port2 = srv2.server_port
+        st, _, body = http_req(port2, "/hub-api/experiments")
+        assert st == 200
+        exps = json.loads(body)["experiments"]
+        assert len(exps) == 1
+        assert exps[0]["name"] == "KLYEPEC Renamed"
+        assert exps[0]["owner"] == "Bob"
+
+        st, _, body = http_req(port2, "/exp/klyepec-v2/position-data/meta?pos=0")
+        assert st == 200
+        assert json.loads(body)["experiment_name"] == "KLYEPEC Renamed"

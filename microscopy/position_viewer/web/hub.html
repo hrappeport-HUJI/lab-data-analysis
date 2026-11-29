@@ -9,9 +9,11 @@
   --bg: #10151a;
   --panel: #141a1e;
   --panel2: #1b2228;
+  --panel3: #0f1419;
   --ink: #e1e9ed;
   --muted: #9eb0bc;
   --line: #344049;
+  --line-soft: #253038;
   --accent: #89decb;
   --accent-dim: rgba(137, 222, 203, 0.14);
   --ok: #69e9ae;
@@ -23,6 +25,7 @@
   color-scheme: dark;
 }
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font: 13.5px/1.45 var(--sans); }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -48,6 +51,18 @@ button.primary:hover:not(:disabled), a.btn.primary:hover {
   text-decoration: none;
 }
 button.danger:hover:not(:disabled) { border-color: var(--err); color: var(--err); }
+button.icon-btn {
+  padding: 3px 7px;
+  font-size: 12px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+button.icon-btn:hover:not(:disabled) {
+  background: #222d35;
+  border-color: #45535e;
+  color: var(--accent);
+}
 a.btn {
   display: inline-flex;
   align-items: center;
@@ -67,7 +82,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
   flex-wrap: wrap;
   align-items: center;
   gap: 12px 16px;
-  padding: 14px 22px;
+  padding: 13px 22px;
   background: var(--panel2);
   border-bottom: 1px solid var(--line);
 }
@@ -76,35 +91,114 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .topbar .spacer { flex: 1; }
 .topbar .actions { display: flex; gap: 8px; align-items: center; }
 
-.container { max-width: 1220px; margin: 0 auto; padding: 18px 22px 48px; }
+.hub-layout {
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 18px 22px 48px;
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+@media (max-width: 840px) {
+  .hub-layout { grid-template-columns: minmax(0, 1fr); }
+}
 
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 12px;
-  margin-bottom: 16px;
-}
-.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.chip {
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
+/* User Folders Sidebar */
+.folders-panel {
   background: var(--panel);
-  color: var(--muted);
-  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.chip.active {
+.folders-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.folders-head h2 {
+  margin: 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  font-weight: 650;
+}
+.folder-list { display: flex; flex-direction: column; gap: 4px; }
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.folder-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  min-width: 0;
+}
+.folder-btn:hover { background: #1a232b; border-color: #2f3c46; color: var(--ink); }
+.folder-btn.active {
   background: var(--accent-dim);
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
 }
-.search-box { margin-left: auto; min-width: 240px; }
+.folder-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #1f2a32;
+  color: var(--muted);
+}
+.folder-btn.active .folder-count { background: rgba(137, 222, 203, 0.2); color: var(--accent); }
+.folder-del {
+  padding: 4px 6px;
+  font-size: 12px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+}
+.folder-del:hover { color: var(--err); border-color: rgba(255, 107, 139, 0.4); }
+.add-folder-btn {
+  margin-top: 4px;
+  width: 100%;
+  text-align: center;
+  border-style: dashed;
+  background: #131a20;
+  color: var(--accent);
+  border-color: #3a4c57;
+}
+.add-folder-btn:hover { border-color: var(--accent); background: var(--accent-dim); }
+
+/* Main Content */
+.main-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.main-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+.main-head h2 { margin: 0; font-size: 17px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+.search-box { margin-left: auto; min-width: 240px; flex: 0 1 300px; }
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 14px;
 }
 .card {
@@ -116,15 +210,16 @@ input[type="checkbox"] { accent-color: var(--accent); }
   flex-direction: column;
   gap: 10px;
 }
-.card-head { display: flex; align-items: flex-start; gap: 8px; }
-.card-title { font-size: 15.5px; font-weight: 650; margin: 0; flex: 1; word-break: break-word; }
+.card-head { display: flex; align-items: flex-start; gap: 6px; }
+.card-title-wrap { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+.card-title { font-size: 15.5px; font-weight: 650; margin: 0; word-break: break-word; }
 .badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -143,7 +238,6 @@ input[type="checkbox"] { accent-color: var(--accent); }
   color: var(--muted);
   font-size: 12px;
 }
-.meta-line code { font-family: var(--mono); color: var(--ink); font-size: 11.5px; }
 .stats-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -177,31 +271,31 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .progress-note { font-size: 12px; color: var(--warn); }
 .error-note { font-size: 12px; color: var(--err); background: rgba(255,107,139,0.08); border: 1px solid rgba(255,107,139,0.3); border-radius: 5px; padding: 6px 8px; word-break: break-word; }
 
-.card-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-top: auto; padding-top: 4px; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: auto; padding-top: 4px; }
 .card-actions .spacer { flex: 1; }
 
 .empty {
   text-align: center;
-  padding: 56px 24px;
+  padding: 48px 24px;
   background: var(--panel);
   border: 1px dashed var(--line);
   border-radius: 10px;
   color: var(--muted);
 }
-.empty h2 { color: var(--ink); margin: 0 0 6px; font-size: 16px; }
+.empty h3 { color: var(--ink); margin: 0 0 6px; font-size: 16px; }
 
 /* Modals */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(5, 9, 13, 0.76);
+  background: rgba(5, 9, 13, 0.78);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   z-index: 100;
 }
-.modal-backdrop[hidden] { display: none; }
+.modal-backdrop.top-layer { z-index: 200; }
 .modal {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -212,16 +306,18 @@ input[type="checkbox"] { accent-color: var(--accent); }
   flex-direction: column;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
 }
+.modal.small { width: min(460px, 100%); }
+.modal.file-browser-modal { width: min(980px, 96vw); height: min(720px, 88vh); }
 .modal-head {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 13px 18px;
   border-bottom: 1px solid var(--line);
   background: var(--panel2);
   border-radius: 10px 10px 0 0;
 }
-.modal-head h2 { margin: 0; font-size: 16.5px; flex: 1; }
+.modal-head h2 { margin: 0; font-size: 16px; flex: 1; }
 .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
 .modal-foot {
   display: flex;
@@ -249,43 +345,181 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .step-pill.active { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); font-weight: 650; }
 .step-pill.done { border-color: rgba(105, 233, 174, 0.4); color: var(--ok); }
 
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
 @media (max-width: 680px) { .form-grid { grid-template-columns: 1fr; } }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field.full { grid-column: 1 / -1; }
 .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
 .input-row { display: flex; gap: 6px; }
-.input-row input { flex: 1; min-width: 0; }
+.input-row input, .input-row select { flex: 1; min-width: 0; }
 
-.browser-box {
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: #0f1419;
+/* Desktop-style File Browser Modal */
+.fb-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 225px minmax(0, 1fr);
+  overflow: hidden;
+}
+@media (max-width: 720px) {
+  .fb-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+}
+.fb-sidebar {
+  background: var(--panel3);
+  border-right: 1px solid var(--line);
   padding: 10px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
-.browser-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.browser-path { font-family: var(--mono); color: var(--accent); flex: 1; word-break: break-all; }
-.browser-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 6px;
-  max-height: 200px;
-  overflow-y: auto;
+.fb-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  font-weight: 650;
+  padding: 0 4px 4px;
 }
-.dir-btn {
+.fb-side-list { display: flex; flex-direction: column; gap: 3px; }
+.fb-side-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   text-align: left;
-  padding: 5px 8px;
+  padding: 6px 8px;
   font-size: 12.5px;
-  background: #172028;
-  border: 1px solid #2b3842;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.dir-btn:hover { border-color: var(--accent); color: var(--accent); }
+.fb-side-btn:hover { background: #1a232b; border-color: #2f3c46; color: var(--accent); }
+.fb-side-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+.fb-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--panel);
+}
+.fb-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  background: #131a20;
+}
+.fb-nav-btns { display: flex; gap: 4px; }
+.fb-nav-btns button { padding: 4px 8px; font-size: 12.5px; }
+.fb-crumbs {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px 6px;
+  background: #0d1216;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  min-height: 30px;
+}
+.fb-crumb {
+  padding: 2px 6px;
+  font-size: 12px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--ink);
+}
+.fb-crumb:hover { background: #1c2730; border-color: #364754; color: var(--accent); }
+.fb-crumb-sep { color: var(--muted); font-size: 11px; user-select: none; }
+.fb-path-input {
+  flex: 1;
+  min-width: 180px;
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.fb-filter { width: 165px; padding: 5px 8px; font-size: 12px; }
+
+.fb-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  background: #10161b;
+  border-bottom: 1px solid var(--line-soft);
+}
+.fb-status-bar.detected {
+  background: rgba(105, 233, 174, 0.08);
+  color: var(--ok);
+  border-bottom-color: rgba(105, 233, 174, 0.25);
+}
+
+.fb-table-wrap { flex: 1; overflow-y: auto; }
+table.fb-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.fb-table th {
+  position: sticky;
+  top: 0;
+  background: #172027;
+  color: var(--muted);
+  text-align: left;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+table.fb-table tbody tr {
+  border-bottom: 1px solid #1e272f;
+  user-select: none;
+}
+table.fb-table tbody tr.dir-row { cursor: pointer; }
+table.fb-table tbody tr.dir-row:hover { background: #1a242c; }
+table.fb-table tbody tr.dir-row.selected { background: rgba(137, 222, 203, 0.16); }
+table.fb-table tbody tr.file-row { color: var(--muted); }
+table.fb-table td { padding: 6px 12px; }
+table.fb-table td.name-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+table.fb-table tr.file-row td.name-cell { font-weight: 400; }
+table.fb-table td.type-cell { color: var(--muted); font-size: 12px; white-space: nowrap; }
+table.fb-table td.size-cell { color: var(--muted); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; text-align: right; }
+table.fb-table td.act-cell { width: 70px; text-align: right; padding-right: 10px; }
+.pos-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(105, 233, 174, 0.14);
+  color: var(--ok);
+  border: 1px solid rgba(105, 233, 174, 0.3);
+}
+.fb-foot-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .scan-banner {
   padding: 9px 12px;
@@ -304,6 +538,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 
 .map-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.paste-box { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .map-table-wrap { max-height: 310px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
 table.map-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.map-table th {
@@ -368,18 +603,30 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   </div>
 </header>
 
-<main class="container">
-  <div class="filter-bar">
-    <div class="chips" id="owner-chips"></div>
-    <input type="search" id="search-input" class="search-box" placeholder="Search experiments, owner, status…" />
-  </div>
-  <div id="hub-error" class="warn-banner" hidden></div>
-  <div id="exp-grid" class="grid"></div>
-  <div id="exp-empty" class="empty" hidden>
-    <h2>No experiments match</h2>
-    <p>Click <b>+ New Experiment</b> to point the Hub at a folder of microscopy TIFFs.</p>
-  </div>
-</main>
+<div class="hub-layout">
+  <!-- User Folders Sidebar -->
+  <aside class="folders-panel" aria-label="User folders">
+    <div class="folders-head">
+      <h2>User Folders</h2>
+    </div>
+    <div class="folder-list" id="folder-list"></div>
+    <button type="button" class="add-folder-btn" id="btn-add-user">+ Add User Folder</button>
+  </aside>
+
+  <!-- Experiments Panel -->
+  <main class="main-panel">
+    <div class="main-head">
+      <h2 id="active-folder-heading">All Experiments</h2>
+      <input type="search" id="search-input" class="search-box" placeholder="Search experiments, status, preset…" />
+    </div>
+    <div id="hub-error" class="warn-banner" hidden></div>
+    <div id="exp-grid" class="grid"></div>
+    <div id="exp-empty" class="empty" hidden>
+      <h3 id="empty-title">No experiments in this folder yet</h3>
+      <p>Click <b>+ New Experiment</b> to browse a folder of microscopy TIFFs and start an analysis.</p>
+    </div>
+  </main>
+</div>
 
 <!-- New Experiment 3-Step Wizard Modal -->
 <div class="modal-backdrop" id="wizard-backdrop" hidden>
@@ -404,30 +651,22 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
             <input type="text" id="wiz-name" placeholder="e.g. 2026-04-12 Ampicillin washout" />
           </div>
           <div class="field">
-            <label for="wiz-owner">Your name *</label>
-            <input type="text" id="wiz-owner" placeholder="e.g. Bob" />
+            <label for="wiz-owner">User folder *</label>
+            <div class="input-row">
+              <select id="wiz-owner"></select>
+              <button type="button" id="wiz-new-user" title="Create a new user folder">+ New</button>
+            </div>
           </div>
           <div class="field full">
             <label for="wiz-raw-dir">Raw images folder on this PC or external drive *</label>
             <div class="input-row">
-              <input type="text" id="wiz-raw-dir" placeholder="e.g. F:\MyExperiment_2026-04-12" />
-              <button type="button" id="wiz-browse-toggle">Browse drives</button>
+              <input type="text" id="wiz-raw-dir" placeholder="Click Browse… or paste a folder path (e.g. F:\MyExperiment)" />
+              <button type="button" class="primary" id="wiz-browse-raw">📁 Browse…</button>
             </div>
           </div>
         </div>
 
-        <div class="browser-box" id="folder-browser" style="margin-top: 10px;">
-          <div class="browser-head">
-            <button type="button" id="fb-root">Drives</button>
-            <button type="button" id="fb-up" disabled>↑ Up</button>
-            <span class="browser-path" id="fb-path">Computer drives</span>
-            <span id="fb-stats" style="color: var(--muted);"></span>
-            <button type="button" class="primary" id="fb-use" disabled>Use this folder</button>
-          </div>
-          <div class="browser-list" id="fb-list"></div>
-        </div>
-
-        <details style="margin-top: 10px;">
+        <details style="margin-top: 12px;">
           <summary>Advanced options (custom filenames, frame interval, pre-computed masks)</summary>
           <div class="form-grid" style="margin-top: 10px;">
             <div class="field">
@@ -444,7 +683,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
             </div>
             <div class="field">
               <label for="wiz-masks-dir">Pre-computed masks folder (optional)</label>
-              <input type="text" id="wiz-masks-dir" placeholder="Blank = run Omnipose automatically" />
+              <div class="input-row">
+                <input type="text" id="wiz-masks-dir" placeholder="Blank = run Omnipose automatically" />
+                <button type="button" id="wiz-browse-masks">Browse…</button>
+              </div>
             </div>
           </div>
         </details>
@@ -461,7 +703,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
           <button type="button" id="btn-add-col">+ Column</button>
           <button type="button" id="btn-paste-toggle">Paste Excel / CSV</button>
         </div>
-        <div id="paste-box" hidden style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+        <div id="paste-box" class="paste-box" hidden>
           <textarea id="paste-text" rows="5" placeholder="Paste directly from Excel (tab-separated) or CSV with header row, e.g.:&#10;pos,condition,strain,treatment&#10;0,Control,WT,None&#10;1,Ampicillin,WT,5ug/mL"></textarea>
           <div style="display: flex; gap: 8px;">
             <button type="button" class="primary" id="btn-paste-apply">Apply pasted table</button>
@@ -494,6 +736,112 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   </div>
 </div>
 
+<!-- Desktop-style File Browser Modal -->
+<div class="modal-backdrop top-layer" id="fb-backdrop" hidden>
+  <div class="modal file-browser-modal" role="dialog" aria-modal="true" aria-labelledby="fb-title">
+    <div class="modal-head">
+      <h2 id="fb-title">Select Folder</h2>
+      <button type="button" id="fb-close" aria-label="Close">×</button>
+    </div>
+    <div class="fb-body">
+      <aside class="fb-sidebar">
+        <div>
+          <div class="fb-sec-head">
+            <span>Drives</span>
+            <button type="button" class="icon-btn" id="fb-refresh-drives" title="Refresh drives (detect newly plugged-in USB drives)">↻</button>
+          </div>
+          <div class="fb-side-list" id="fb-drives-list"></div>
+        </div>
+        <div id="fb-shortcuts-sec" hidden>
+          <div class="fb-sec-head"><span>Quick Access</span></div>
+          <div class="fb-side-list" id="fb-shortcuts-list"></div>
+        </div>
+      </aside>
+      <div class="fb-main">
+        <div class="fb-nav">
+          <div class="fb-nav-btns">
+            <button type="button" id="fb-back" title="Back" disabled>←</button>
+            <button type="button" id="fb-fwd" title="Forward" disabled>→</button>
+            <button type="button" id="fb-up" title="Up one folder" disabled>↑</button>
+          </div>
+          <div class="fb-crumbs" id="fb-crumbs"></div>
+          <input type="text" class="fb-path-input" id="fb-path-edit" hidden placeholder="Type a path and press Enter…" />
+          <button type="button" id="fb-edit-path-btn" title="Type or paste path directly">✎ Path</button>
+          <input type="search" class="fb-filter" id="fb-filter" placeholder="Filter…" />
+        </div>
+        <div class="fb-status-bar" id="fb-status-bar">Select a drive or folder. Double-click a folder to open it.</div>
+        <div id="fb-error" class="warn-banner" style="margin: 8px 12px 0;" hidden></div>
+        <div class="fb-table-wrap">
+          <table class="fb-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th style="text-align:right;">Size</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="fb-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="fb-foot-path" id="fb-selected-display">No folder selected</span>
+      <button type="button" id="fb-cancel">Cancel</button>
+      <button type="button" class="primary" id="fb-confirm" disabled>Select Folder</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add User Folder Modal -->
+<div class="modal-backdrop top-layer" id="user-backdrop" hidden>
+  <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+    <div class="modal-head">
+      <h2 id="user-modal-title">Add User Folder</h2>
+      <button type="button" id="user-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="user-error" class="warn-banner" hidden></div>
+      <div class="field">
+        <label for="user-name-input">User / folder name *</label>
+        <input type="text" id="user-name-input" placeholder="e.g. Bob" maxlength="64" />
+      </div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button type="button" id="user-cancel">Cancel</button>
+      <button type="button" class="primary" id="user-save">Create Folder</button>
+    </div>
+  </div>
+</div>
+
+<!-- Rename / Move Experiment Modal -->
+<div class="modal-backdrop top-layer" id="edit-backdrop" hidden>
+  <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+    <div class="modal-head">
+      <h2 id="edit-modal-title">Rename Experiment</h2>
+      <button type="button" id="edit-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="edit-error" class="warn-banner" hidden></div>
+      <div class="field">
+        <label for="edit-exp-name">Experiment name *</label>
+        <input type="text" id="edit-exp-name" maxlength="120" />
+      </div>
+      <div class="field">
+        <label for="edit-exp-owner">User folder</label>
+        <select id="edit-exp-owner"></select>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button type="button" id="edit-cancel">Cancel</button>
+      <button type="button" class="primary" id="edit-save">Save Changes</button>
+    </div>
+  </div>
+</div>
+
 <!-- Review Report Modal -->
 <div class="modal-backdrop" id="report-backdrop" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="rep-title">
@@ -519,8 +867,9 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 const $ = (id) => document.getElementById(id);
 
 let experiments = [];
+let userFolders = [];
 let presetsCatalog = [];
-let activeOwner = "All";
+let activeFolder = "__ALL__";
 let pollTimer = 0;
 
 // Wizard state
@@ -528,8 +877,18 @@ let wizStep = 1;
 let scanResult = null;
 let mapColumns = ["pos", "condition", "strain", "notes"];
 let mapRows = [];
-let fbCurrentPath = "";
-let fbParentPath = null;
+
+// File browser modal state
+let fbTargetInputId = "wiz-raw-dir";
+let fbCurrentData = null;
+let fbSelectedPath = "";
+let fbHistory = [];
+let fbHistIdx = -1;
+let fbEditingPath = false;
+
+// User / Edit modal state
+let onUserCreatedCallback = null;
+let editingExpId = null;
 
 async function apiJson(url, opts = {}) {
   const r = await fetch(url, { cache: "no-store", ...opts });
@@ -551,6 +910,14 @@ function fmtDate(iso) {
   }
 }
 
+function fmtSize(bytes) {
+  if (bytes == null || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function escapeHtml(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -559,30 +926,95 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
-function renderOwnerChips() {
-  const owners = Array.from(new Set(experiments.map((e) => e.owner || "Lab"))).sort((a, b) => a.localeCompare(b));
-  const box = $("owner-chips");
-  box.replaceChildren();
-  const choices = ["All", ...owners];
-  if (!choices.includes(activeOwner)) activeOwner = "All";
-  for (const name of choices) {
+function showHubError(msg) {
+  const el = $("hub-error");
+  el.hidden = !msg;
+  el.textContent = msg || "";
+}
+
+// ---------------- User Folders Sidebar ----------------
+function renderFolderSidebar() {
+  const list = $("folder-list");
+  list.replaceChildren();
+
+  const knownNames = new Set(userFolders.map((u) => u.name.toLowerCase()));
+  if (activeFolder !== "__ALL__" && !knownNames.has(activeFolder.toLowerCase())) {
+    activeFolder = "__ALL__";
+  }
+
+  // All Experiments item
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "folder-btn" + (activeFolder === "__ALL__" ? " active" : "");
+  allBtn.innerHTML = `<span>📂</span><span class="folder-name">All Experiments</span><span class="folder-count">${experiments.length}</span>`;
+  allBtn.onclick = () => {
+    activeFolder = "__ALL__";
+    renderHub();
+  };
+  list.append(allBtn);
+
+  // Per-user folders
+  for (const u of userFolders) {
+    const row = document.createElement("div");
+    row.className = "folder-row";
+
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "chip" + (name === activeOwner ? " active" : "");
-    btn.textContent = name === "All" ? `All (${experiments.length})` : name;
+    const isAct = activeFolder.toLowerCase() === u.name.toLowerCase();
+    btn.className = "folder-btn" + (isAct ? " active" : "");
+    btn.innerHTML = `<span>📁</span><span class="folder-name">${escapeHtml(u.name)}</span><span class="folder-count">${u.experiment_count || 0}</span>`;
     btn.onclick = () => {
-      activeOwner = name;
-      renderExperiments();
+      activeFolder = u.name;
+      renderHub();
     };
-    box.append(btn);
+    row.append(btn);
+
+    if ((u.experiment_count || 0) === 0 && userFolders.length > 1) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "folder-del";
+      del.title = `Delete empty folder "${u.name}"`;
+      del.textContent = "×";
+      del.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (!confirm(`Delete empty user folder "${u.name}"?`)) return;
+        try {
+          await apiJson(`/hub-api/users/${encodeURIComponent(u.name)}`, { method: "DELETE" });
+          if (activeFolder.toLowerCase() === u.name.toLowerCase()) activeFolder = "__ALL__";
+          await loadHubData();
+        } catch (err) {
+          showHubError(err.message);
+        }
+      };
+      row.append(del);
+    }
+
+    list.append(row);
   }
 }
 
-function renderExperiments() {
-  renderOwnerChips();
+function populateUserSelect(selectEl, selectedName = "") {
+  selectEl.replaceChildren();
+  for (const u of userFolders) {
+    selectEl.add(new Option(u.name, u.name));
+  }
+  if (selectedName) {
+    const match = userFolders.find((u) => u.name.toLowerCase() === selectedName.toLowerCase());
+    if (match) selectEl.value = match.name;
+  }
+}
+
+function renderHub() {
+  renderFolderSidebar();
+
+  const heading = $("active-folder-heading");
+  heading.textContent = activeFolder === "__ALL__" ? "📂 All Experiments" : `📁 ${activeFolder}`;
+
   const q = ($("search-input").value || "").trim().toLowerCase();
   const filtered = experiments.filter((e) => {
-    if (activeOwner !== "All" && (e.owner || "Lab") !== activeOwner) return false;
+    if (activeFolder !== "__ALL__" && (e.owner || "").toLowerCase() !== activeFolder.toLowerCase()) {
+      return false;
+    }
     if (!q) return true;
     const hay = `${e.name} ${e.owner} ${e.status} ${e.id} ${(e.presets || []).join(" ")}`.toLowerCase();
     return hay.includes(q);
@@ -590,12 +1022,18 @@ function renderExperiments() {
 
   const runningCount = experiments.filter((e) => e.status === "running" || e.status === "queued").length;
   $("hub-subtitle").textContent =
-    `${experiments.length} experiment${experiments.length === 1 ? "" : "s"}` +
-    (runningCount ? ` · ${runningCount} processing…` : " · Ready");
+    `${experiments.length} experiment${experiments.length === 1 ? "" : "s"} · ` +
+    `${userFolders.length} user folder${userFolders.length === 1 ? "" : "s"}` +
+    (runningCount ? ` · ${runningCount} processing…` : "");
 
   const grid = $("exp-grid");
   grid.replaceChildren();
   $("exp-empty").hidden = filtered.length > 0;
+  $("empty-title").textContent = q
+    ? "No experiments match your search"
+    : activeFolder === "__ALL__"
+      ? "No experiments yet"
+      : `No experiments in ${activeFolder}'s folder yet`;
 
   for (const exp of filtered) {
     const card = document.createElement("article");
@@ -608,11 +1046,14 @@ function renderExperiments() {
 
     card.innerHTML = `
       <div class="card-head">
-        <h3 class="card-title">${escapeHtml(exp.name)}</h3>
+        <div class="card-title-wrap">
+          <h3 class="card-title">${escapeHtml(exp.name)}</h3>
+          <button type="button" class="icon-btn btn-rename" title="Rename experiment or move folder">✎</button>
+        </div>
         <span class="badge ${escapeHtml(exp.status)}">${escapeHtml(exp.status)}</span>
       </div>
       <div class="meta-line">
-        <span>Owner: <b>${escapeHtml(exp.owner || "Lab")}</b></span>
+        <span>Folder: <b>📁 ${escapeHtml(exp.owner || "Hagai")}</b></span>
         <span>Updated: ${escapeHtml(fmtDate(exp.updated_at))}</span>
       </div>
       <div class="stats-row">
@@ -636,6 +1077,8 @@ function renderExperiments() {
       <div class="card-actions"></div>
     `;
 
+    card.querySelector(".btn-rename").onclick = () => openEditExperimentModal(exp);
+
     const actions = card.querySelector(".card-actions");
     if (exp.status === "ready" && exp.viewer_url) {
       const openLink = document.createElement("a");
@@ -653,6 +1096,12 @@ function renderExperiments() {
       }
     }
 
+    const renBtn = document.createElement("button");
+    renBtn.type = "button";
+    renBtn.textContent = "Rename";
+    renBtn.onclick = () => openEditExperimentModal(exp);
+    actions.append(renBtn);
+
     const spacer = document.createElement("div");
     spacer.className = "spacer";
     actions.append(spacer);
@@ -668,7 +1117,7 @@ function renderExperiments() {
       }
       try {
         await apiJson(`/hub-api/experiments/${encodeURIComponent(exp.id)}`, { method: "DELETE" });
-        await loadExperiments();
+        await loadHubData();
       } catch (err) {
         showHubError(err.message);
       }
@@ -679,31 +1128,24 @@ function renderExperiments() {
   }
 }
 
-function showHubError(msg) {
-  const el = $("hub-error");
-  if (!msg) {
-    el.hidden = true;
-    el.textContent = "";
-  } else {
-    el.hidden = false;
-    el.textContent = msg;
-  }
-}
-
 function schedulePoll() {
   if (pollTimer) clearTimeout(pollTimer);
   const anyActive = experiments.some((e) => e.status === "queued" || e.status === "running");
-  pollTimer = setTimeout(() => loadExperiments(true), anyActive ? 3000 : 15000);
+  pollTimer = setTimeout(() => loadHubData(true), anyActive ? 3000 : 15000);
 }
 
-async function loadExperiments(silent = false) {
+async function loadHubData(silent = false) {
   try {
-    const data = await apiJson("/hub-api/experiments");
-    experiments = Array.isArray(data.experiments) ? data.experiments : [];
+    const [expRes, userRes] = await Promise.all([
+      apiJson("/hub-api/experiments"),
+      apiJson("/hub-api/users"),
+    ]);
+    experiments = Array.isArray(expRes.experiments) ? expRes.experiments : [];
+    userFolders = Array.isArray(userRes.users) ? userRes.users : [];
     showHubError("");
-    renderExperiments();
+    renderHub();
   } catch (err) {
-    if (!silent) showHubError("Could not load experiments: " + err.message);
+    if (!silent) showHubError("Could not load hub data: " + err.message);
   } finally {
     schedulePoll();
   }
@@ -718,55 +1160,314 @@ async function loadPresets() {
   }
 }
 
-// ---------------- Folder browser ----------------
-async function browseTo(pathStr = "") {
-  try {
-    const qs = pathStr ? "?path=" + encodeURIComponent(pathStr) : "";
-    const res = await apiJson("/hub-api/browse" + qs);
-    fbCurrentPath = res.path || "";
-    fbParentPath = res.parent;
-    $("fb-path").textContent = fbCurrentPath || "Computer drives (select a drive or USB disk)";
-    $("fb-up").disabled = fbParentPath === null;
-    $("fb-use").disabled = !fbCurrentPath;
-    const stats = [];
-    if (res.pos_dirs) stats.push(`${res.pos_dirs} Pos* folders`);
-    if (res.tiff_count) stats.push(`${res.tiff_count} TIFFs`);
-    $("fb-stats").textContent = stats.join(" · ");
+// ---------------- Add User Folder Modal ----------------
+function openAddUserModal(onCreated = null) {
+  onUserCreatedCallback = onCreated;
+  $("user-error").hidden = true;
+  $("user-name-input").value = "";
+  $("user-backdrop").hidden = false;
+  $("user-name-input").focus();
+}
 
-    const list = $("fb-list");
-    list.replaceChildren();
-    if (!res.dirs.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--muted)";
-      empty.style.fontSize = "12px";
-      empty.textContent = res.tiff_count ? "No subfolders here (TIFF images found in this folder)." : "No subfolders found.";
-      list.append(empty);
-      return;
-    }
-    for (const d of res.dirs) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dir-btn";
-      btn.textContent = (d.is_drive ? "💾 " : "📁 ") + d.name;
-      btn.title = d.path;
-      btn.onclick = () => browseTo(d.path);
-      list.append(btn);
+function closeAddUserModal() {
+  $("user-backdrop").hidden = true;
+  onUserCreatedCallback = null;
+}
+
+async function saveNewUser() {
+  const name = $("user-name-input").value.trim();
+  if (!name) {
+    $("user-error").hidden = false;
+    $("user-error").textContent = "Please enter a user folder name.";
+    return;
+  }
+  $("user-save").disabled = true;
+  try {
+    const created = await apiJson("/hub-api/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const cb = onUserCreatedCallback;
+    closeAddUserModal();
+    await loadHubData();
+    if (cb) {
+      cb(created.name);
+    } else {
+      activeFolder = created.name;
+      renderHub();
     }
   } catch (err) {
-    setWizError(err.message);
+    $("user-error").hidden = false;
+    $("user-error").textContent = err.message;
+  } finally {
+    $("user-save").disabled = false;
   }
 }
 
-// ---------------- Wizard ----------------
-function setWizError(msg) {
-  const el = $("wiz-error");
-  if (!msg) {
-    el.hidden = true;
-    el.textContent = "";
-  } else {
-    el.hidden = false;
-    el.textContent = msg;
+// ---------------- Rename / Move Experiment Modal ----------------
+function openEditExperimentModal(exp) {
+  editingExpId = exp.id;
+  $("edit-error").hidden = true;
+  $("edit-exp-name").value = exp.name || "";
+  populateUserSelect($("edit-exp-owner"), exp.owner || "");
+  $("edit-backdrop").hidden = false;
+  $("edit-exp-name").focus();
+  $("edit-exp-name").select();
+}
+
+function closeEditExperimentModal() {
+  $("edit-backdrop").hidden = true;
+  editingExpId = null;
+}
+
+async function saveEditExperiment() {
+  if (!editingExpId) return;
+  const name = $("edit-exp-name").value.trim();
+  const owner = $("edit-exp-owner").value;
+  if (!name) {
+    $("edit-error").hidden = false;
+    $("edit-error").textContent = "Experiment name cannot be empty.";
+    return;
   }
+  $("edit-save").disabled = true;
+  try {
+    await apiJson(`/hub-api/experiments/${encodeURIComponent(editingExpId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, owner }),
+    });
+    closeEditExperimentModal();
+    await loadHubData();
+  } catch (err) {
+    $("edit-error").hidden = false;
+    $("edit-error").textContent = err.message;
+  } finally {
+    $("edit-save").disabled = false;
+  }
+}
+
+// ---------------- Desktop-style File Browser Modal ----------------
+function setFbError(msg) {
+  $("fb-error").hidden = !msg;
+  $("fb-error").textContent = msg || "";
+}
+
+function updateFbSelectionDisplay() {
+  const chosen = fbSelectedPath || (fbCurrentData ? fbCurrentData.path : "");
+  if (chosen) {
+    $("fb-selected-display").textContent = chosen;
+    $("fb-confirm").disabled = false;
+    $("fb-confirm").textContent = fbSelectedPath && fbCurrentData && fbSelectedPath !== fbCurrentData.path
+      ? "Select Highlighted Folder"
+      : "Select This Folder";
+  } else {
+    $("fb-selected-display").textContent = "Choose a drive or folder above";
+    $("fb-confirm").disabled = true;
+    $("fb-confirm").textContent = "Select Folder";
+  }
+}
+
+function setFbPathEditMode(editing) {
+  fbEditingPath = editing;
+  $("fb-crumbs").hidden = editing;
+  $("fb-path-edit").hidden = !editing;
+  $("fb-edit-path-btn").textContent = editing ? "Done" : "✎ Path";
+  if (editing) {
+    $("fb-path-edit").value = (fbCurrentData && fbCurrentData.path) || "";
+    $("fb-path-edit").focus();
+    $("fb-path-edit").select();
+  }
+}
+
+function renderFbSidebar(data) {
+  const drivesEl = $("fb-drives-list");
+  drivesEl.replaceChildren();
+  const curPath = (data.path || "").toLowerCase();
+  for (const d of data.drives || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = curPath && curPath.startsWith(d.path.toLowerCase());
+    btn.className = "fb-side-btn" + (isAct ? " active" : "");
+    const icon = d.kind === "removable" ? "🔌" : d.kind === "network" ? "🌐" : "💾";
+    btn.textContent = `${icon} ${d.label || d.name}`;
+    btn.title = d.path;
+    btn.onclick = () => fbNavigate(d.path);
+    drivesEl.append(btn);
+  }
+
+  const sc = data.shortcuts || [];
+  $("fb-shortcuts-sec").hidden = sc.length === 0;
+  const scEl = $("fb-shortcuts-list");
+  scEl.replaceChildren();
+  for (const item of sc) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isAct = curPath === item.path.toLowerCase();
+    btn.className = "fb-side-btn" + (isAct ? " active" : "");
+    btn.textContent = `⭐ ${item.label}`;
+    btn.title = item.path;
+    btn.onclick = () => fbNavigate(item.path);
+    scEl.append(btn);
+  }
+}
+
+function renderFbCrumbs(data) {
+  const box = $("fb-crumbs");
+  box.replaceChildren();
+
+  const rootBtn = document.createElement("button");
+  rootBtn.type = "button";
+  rootBtn.className = "fb-crumb";
+  rootBtn.textContent = "💻 Computer";
+  rootBtn.onclick = () => fbNavigate("");
+  box.append(rootBtn);
+
+  for (const c of data.breadcrumbs || []) {
+    const sep = document.createElement("span");
+    sep.className = "fb-crumb-sep";
+    sep.textContent = "›";
+    box.append(sep);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fb-crumb";
+    btn.textContent = c.name;
+    btn.title = c.path;
+    btn.onclick = () => fbNavigate(c.path);
+    box.append(btn);
+  }
+}
+
+function renderFbTable() {
+  const data = fbCurrentData;
+  const tbody = $("fb-tbody");
+  tbody.replaceChildren();
+  if (!data) return;
+
+  const q = ($("fb-filter").value || "").trim().toLowerCase();
+  const dirs = (data.dirs || []).filter((d) => !q || (d.label || d.name).toLowerCase().includes(q));
+  const files = (data.files || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+
+  for (const d of dirs) {
+    const tr = document.createElement("tr");
+    tr.className = "dir-row" + (fbSelectedPath === d.path ? " selected" : "");
+    const icon = d.is_drive ? (d.kind === "removable" ? "🔌" : "💾") : "📁";
+    const label = d.label || d.name;
+    const typeText = d.is_drive
+      ? (d.kind === "removable" ? "Removable Drive" : "Drive")
+      : d.is_pos
+        ? "Microscopy Position"
+        : "Folder";
+
+    tr.innerHTML = `
+      <td class="name-cell"><span>${icon}</span><span>${escapeHtml(label)}</span>${d.is_pos ? '<span class="pos-pill">Pos</span>' : ""}</td>
+      <td class="type-cell">${escapeHtml(typeText)}</td>
+      <td class="size-cell">—</td>
+      <td class="act-cell"><button type="button" class="icon-btn btn-open-dir">Open →</button></td>
+    `;
+    tr.onclick = () => {
+      fbSelectedPath = d.path;
+      for (const row of tbody.querySelectorAll("tr.selected")) row.classList.remove("selected");
+      tr.classList.add("selected");
+      updateFbSelectionDisplay();
+    };
+    tr.ondblclick = () => fbNavigate(d.path);
+    tr.querySelector(".btn-open-dir").onclick = (ev) => {
+      ev.stopPropagation();
+      fbNavigate(d.path);
+    };
+    tbody.append(tr);
+  }
+
+  for (const f of files) {
+    const tr = document.createElement("tr");
+    tr.className = "file-row";
+    const isTif = f.ext === ".tif" || f.ext === ".tiff";
+    const icon = isTif ? "🖼️" : "📄";
+    const typeText = isTif ? "TIFF Image" : (f.ext ? f.ext.slice(1).toUpperCase() + " File" : "File");
+    tr.innerHTML = `
+      <td class="name-cell"><span>${icon}</span><span>${escapeHtml(f.name)}</span></td>
+      <td class="type-cell">${escapeHtml(typeText)}</td>
+      <td class="size-cell">${escapeHtml(fmtSize(f.size))}</td>
+      <td class="act-cell"></td>
+    `;
+    tbody.append(tr);
+  }
+
+  if (!dirs.length && !files.length) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td colspan="4" style="text-align:center;color:var(--muted);padding:24px;">${q ? "No matching items in this folder." : "This folder is empty."}</td>`;
+    tbody.append(tr);
+  }
+}
+
+async function fbNavigate(pathStr, { pushHistory = true } = {}) {
+  setFbError("");
+  setFbPathEditMode(false);
+  try {
+    const qs = pathStr ? "?path=" + encodeURIComponent(pathStr) : "";
+    const data = await apiJson("/hub-api/browse" + qs);
+    fbCurrentData = data;
+    fbSelectedPath = "";
+    $("fb-filter").value = "";
+
+    if (pushHistory) {
+      fbHistory = fbHistory.slice(0, fbHistIdx + 1);
+      if (fbHistory[fbHistory.length - 1] !== data.path) {
+        fbHistory.push(data.path);
+        fbHistIdx = fbHistory.length - 1;
+      }
+    }
+    $("fb-back").disabled = fbHistIdx <= 0;
+    $("fb-fwd").disabled = fbHistIdx >= fbHistory.length - 1;
+    $("fb-up").disabled = data.parent === null;
+
+    renderFbSidebar(data);
+    renderFbCrumbs(data);
+    renderFbTable();
+
+    const statusEl = $("fb-status-bar");
+    const badges = [];
+    if (data.pos_dirs > 0) badges.push(`✓ ${data.pos_dirs} Pos* folder${data.pos_dirs === 1 ? "" : "s"}`);
+    if (data.tiff_count > 0) badges.push(`✓ ${data.tiff_count} TIFF image${data.tiff_count === 1 ? "" : "s"}`);
+    if (data.has_metadata) badges.push("✓ Micro-Manager metadata.txt");
+    if (badges.length) {
+      statusEl.className = "fb-status-bar detected";
+      statusEl.textContent = badges.join("  ·  ") + " — click 'Select This Folder' below to use it.";
+    } else if (!data.path) {
+      statusEl.className = "fb-status-bar";
+      statusEl.textContent = "Double-click a drive (or plugged-in USB hard drive) to browse folders.";
+    } else {
+      statusEl.className = "fb-status-bar";
+      statusEl.textContent = `${data.total_dirs || 0} folder${data.total_dirs === 1 ? "" : "s"}, ${data.total_files || 0} file${data.total_files === 1 ? "" : "s"} · Click to highlight, double-click to open.`;
+    }
+    updateFbSelectionDisplay();
+  } catch (err) {
+    setFbError(err.message);
+  }
+}
+
+function openFileBrowser(targetInputId, title = "Select Folder") {
+  fbTargetInputId = targetInputId;
+  $("fb-title").textContent = title;
+  fbHistory = [];
+  fbHistIdx = -1;
+  fbSelectedPath = "";
+  setFbError("");
+  $("fb-backdrop").hidden = false;
+  const startPath = ($(targetInputId).value || "").trim();
+  fbNavigate(startPath || "").catch(() => fbNavigate(""));
+}
+
+function closeFileBrowser() {
+  $("fb-backdrop").hidden = true;
+}
+
+// ---------------- New Experiment Wizard ----------------
+function setWizError(msg) {
+  $("wiz-error").hidden = !msg;
+  $("wiz-error").textContent = msg || "";
 }
 
 function setWizStep(step) {
@@ -789,11 +1490,10 @@ function openWizard() {
   mapColumns = ["pos", "condition", "strain", "notes"];
   mapRows = [];
   $("wiz-name").value = "";
-  try {
-    $("wiz-owner").value = localStorage.getItem("lab_hub_owner") || "";
-  } catch {
-    $("wiz-owner").value = "";
-  }
+  const defaultOwner = activeFolder !== "__ALL__"
+    ? activeFolder
+    : (userFolders[0] ? userFolders[0].name : "Hagai");
+  populateUserSelect($("wiz-owner"), defaultOwner);
   $("wiz-raw-dir").value = "";
   $("wiz-struct-ch").value = "";
   $("wiz-interval").value = "";
@@ -802,7 +1502,6 @@ function openWizard() {
   $("paste-box").hidden = true;
   setWizStep(1);
   $("wizard-backdrop").hidden = false;
-  browseTo("");
   $("wiz-name").focus();
 }
 
@@ -943,8 +1642,8 @@ function renderPresetsStep() {
   }
   const labelled = mapRows.filter((r) => (r.condition || "").trim()).length;
   $("run-summary").innerHTML =
-    `<b>${escapeHtml($("wiz-name").value.trim())}</b> · Owner: <b>${escapeHtml($("wiz-owner").value.trim() || "Lab")}</b><br>` +
-    `Folder: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_positions}</b> positions (${labelled} with condition labels) · Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b>`;
+    `<b>${escapeHtml($("wiz-name").value.trim())}</b> · Folder: <b>📁 ${escapeHtml($("wiz-owner").value || "Hagai")}</b><br>` +
+    `Images: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_positions}</b> positions (${labelled} with condition labels) · Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b>`;
 }
 
 async function handleWizardNext() {
@@ -954,11 +1653,8 @@ async function handleWizardNext() {
     const owner = $("wiz-owner").value.trim();
     const rawDir = $("wiz-raw-dir").value.trim();
     if (!name) return setWizError("Please enter an experiment name.");
-    if (!owner) return setWizError("Please enter your name.");
+    if (!owner) return setWizError("Please choose a user folder.");
     if (!rawDir) return setWizError("Please select or enter a raw images folder.");
-    try {
-      localStorage.setItem("lab_hub_owner", owner);
-    } catch {}
 
     $("wiz-next").disabled = true;
     $("wiz-next").textContent = "Scanning…";
@@ -1017,7 +1713,7 @@ async function handleWizardSubmit() {
   const intervalVal = $("wiz-interval").value.trim();
   const payload = {
     name: $("wiz-name").value.trim(),
-    owner: $("wiz-owner").value.trim() || "Lab",
+    owner: $("wiz-owner").value.trim() || "Hagai",
     raw_dir: $("wiz-raw-dir").value.trim(),
     presets: selectedPresets,
     position_rows: cleanRows,
@@ -1038,7 +1734,7 @@ async function handleWizardSubmit() {
       body: JSON.stringify(payload),
     });
     closeWizard();
-    await loadExperiments();
+    await loadHubData();
   } catch (err) {
     setWizError(err.message);
   } finally {
@@ -1098,23 +1794,22 @@ async function openReportModal(exp) {
 
 // ---------------- Bindings ----------------
 $("btn-new").onclick = openWizard;
-$("btn-refresh").onclick = () => loadExperiments();
-$("search-input").oninput = renderExperiments;
+$("btn-refresh").onclick = () => loadHubData();
+$("btn-add-user").onclick = () => openAddUserModal();
+$("search-input").oninput = renderHub;
+
+// Wizard controls
 $("wiz-close").onclick = closeWizard;
 $("wiz-cancel").onclick = closeWizard;
 $("wiz-back").onclick = () => setWizStep(Math.max(1, wizStep - 1));
 $("wiz-next").onclick = handleWizardNext;
 $("wiz-submit").onclick = handleWizardSubmit;
-$("wiz-browse-toggle").onclick = () => {
-  const fb = $("folder-browser");
-  fb.hidden = !fb.hidden;
-  if (!fb.hidden) browseTo($("wiz-raw-dir").value.trim() || "");
-};
-$("fb-root").onclick = () => browseTo("");
-$("fb-up").onclick = () => browseTo(fbParentPath || "");
-$("fb-use").onclick = () => {
-  if (fbCurrentPath) $("wiz-raw-dir").value = fbCurrentPath;
-};
+$("wiz-new-user").onclick = () => openAddUserModal((createdName) => {
+  populateUserSelect($("wiz-owner"), createdName);
+});
+$("wiz-browse-raw").onclick = () => openFileBrowser("wiz-raw-dir", "Select Raw Microscopy Images Folder");
+$("wiz-browse-masks").onclick = () => openFileBrowser("wiz-masks-dir", "Select Pre-computed Masks Folder");
+
 $("bulk-apply").onclick = applyBulkFill;
 $("btn-add-col").onclick = () => {
   const col = (prompt("New column name (e.g. concentration, antibiotic, media):") || "").trim();
@@ -1123,12 +1818,8 @@ $("btn-add-col").onclick = () => {
   for (const r of mapRows) r[col] = "";
   renderMapTable();
 };
-$("btn-paste-toggle").onclick = () => {
-  $("paste-box").hidden = !$("paste-box").hidden;
-};
-$("btn-paste-cancel").onclick = () => {
-  $("paste-box").hidden = true;
-};
+$("btn-paste-toggle").onclick = () => { $("paste-box").hidden = !$("paste-box").hidden; };
+$("btn-paste-cancel").onclick = () => { $("paste-box").hidden = true; };
 $("btn-paste-apply").onclick = () => {
   setWizError("");
   try {
@@ -1150,10 +1841,71 @@ $("btn-paste-apply").onclick = () => {
   }
 };
 
+// File browser modal controls
+$("fb-close").onclick = closeFileBrowser;
+$("fb-cancel").onclick = closeFileBrowser;
+$("fb-refresh-drives").onclick = () => fbNavigate((fbCurrentData && fbCurrentData.path) || "", { pushHistory: false });
+$("fb-back").onclick = () => {
+  if (fbHistIdx > 0) {
+    fbHistIdx--;
+    fbNavigate(fbHistory[fbHistIdx], { pushHistory: false });
+  }
+};
+$("fb-fwd").onclick = () => {
+  if (fbHistIdx < fbHistory.length - 1) {
+    fbHistIdx++;
+    fbNavigate(fbHistory[fbHistIdx], { pushHistory: false });
+  }
+};
+$("fb-up").onclick = () => {
+  if (fbCurrentData && fbCurrentData.parent !== null) fbNavigate(fbCurrentData.parent);
+};
+$("fb-edit-path-btn").onclick = () => {
+  if (fbEditingPath) {
+    const p = $("fb-path-edit").value.trim();
+    fbNavigate(p);
+  } else {
+    setFbPathEditMode(true);
+  }
+};
+$("fb-path-edit").onkeydown = (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    fbNavigate($("fb-path-edit").value.trim());
+  } else if (ev.key === "Escape") {
+    setFbPathEditMode(false);
+  }
+};
+$("fb-filter").oninput = renderFbTable;
+$("fb-confirm").onclick = () => {
+  const chosen = fbSelectedPath || (fbCurrentData ? fbCurrentData.path : "");
+  if (chosen) {
+    $(fbTargetInputId).value = chosen;
+    closeFileBrowser();
+  }
+};
+
+// User folder modal controls
+$("user-close").onclick = closeAddUserModal;
+$("user-cancel").onclick = closeAddUserModal;
+$("user-save").onclick = saveNewUser;
+$("user-name-input").onkeydown = (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); saveNewUser(); }
+};
+
+// Rename / Move experiment modal controls
+$("edit-close").onclick = closeEditExperimentModal;
+$("edit-cancel").onclick = closeEditExperimentModal;
+$("edit-save").onclick = saveEditExperiment;
+$("edit-exp-name").onkeydown = (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); saveEditExperiment(); }
+};
+
+// Report modal controls
 $("rep-close").onclick = () => { $("report-backdrop").hidden = true; };
 $("rep-ok").onclick = () => { $("report-backdrop").hidden = true; };
 
-Promise.all([loadPresets(), loadExperiments()]);
+Promise.all([loadPresets(), loadHubData()]);
 </script>
 </body>
 </html>

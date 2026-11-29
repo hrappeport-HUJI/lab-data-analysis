@@ -28,8 +28,8 @@ def main(argv=None):
                        help="Enable the Lab Microscopy Hub backed by SQLite in this directory")
     serve.add_argument("--default-name",
                        help="Display name for the --cache-dir dataset inside the Lab Hub")
-    serve.add_argument("--default-owner", default="Lab",
-                       help="Owner name for the --cache-dir dataset inside the Lab Hub")
+    serve.add_argument("--default-owner", default="Hagai",
+                       help="Owner folder name for the --cache-dir dataset inside the Lab Hub")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8896)
     serve.add_argument("--allow-client", action="append", default=[], metavar="IP_OR_CIDR")

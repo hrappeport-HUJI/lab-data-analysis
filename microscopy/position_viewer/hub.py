@@ -1,9 +1,10 @@
-"""Multi-experiment Lab Microscopy Hub registry, folder browser, and background job queue."""
+"""Multi-experiment Lab Microscopy Hub registry, file browser, user folders, and job queue."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 import csv
+import ctypes
 import io
 import json
 import os
@@ -32,39 +33,117 @@ def _slugify(text: str) -> str:
     return slug[:48] or "experiment"
 
 
+def _windows_drive_info(root_str: str) -> tuple[str, str]:
+    """Return (volume_label, drive_kind) for a Windows drive root like 'C:\\'."""
+    label = ""
+    kind = "drive"
+    if os.name != "nt":
+        return label, kind
+    try:
+        kernel32 = ctypes.windll.kernel32
+        dtype = int(kernel32.GetDriveTypeW(root_str))
+        # 2=REMOVABLE, 3=FIXED, 4=REMOTE, 5=CDROM, 6=RAMDISK
+        kind = {2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "ramdisk"}.get(dtype, "drive")
+        vol_buf = ctypes.create_unicode_buffer(261)
+        fs_buf = ctypes.create_unicode_buffer(261)
+        ok = kernel32.GetVolumeInformationW(
+            root_str, vol_buf, len(vol_buf), None, None, None, fs_buf, len(fs_buf)
+        )
+        if ok:
+            label = vol_buf.value.strip()
+    except Exception:
+        pass
+    return label, kind
+
+
 def _list_windows_drives() -> list[dict[str, Any]]:
     drives = []
     if os.name == "nt":
         for letter in string.ascii_uppercase:
             root = Path(f"{letter}:\\")
+            root_str = f"{letter}:\\"
             try:
                 if root.exists() and root.is_dir():
-                    drives.append({"name": f"{letter}:\\", "path": str(root), "is_drive": True})
+                    label, kind = _windows_drive_info(root_str)
+                    display = f"{label} ({letter}:)" if label else (
+                        f"Removable Drive ({letter}:)" if kind == "removable"
+                        else f"Network Drive ({letter}:)" if kind == "network"
+                        else f"Local Disk ({letter}:)"
+                    )
+                    drives.append({
+                        "name": root_str,
+                        "label": display,
+                        "path": str(root),
+                        "is_drive": True,
+                        "kind": kind,
+                    })
             except OSError:
                 continue
     else:
-        drives.append({"name": "/", "path": "/", "is_drive": True})
+        drives.append({"name": "/", "label": "Root (/)", "path": "/", "is_drive": True, "kind": "fixed"})
     return drives
 
 
+def _quick_shortcuts() -> list[dict[str, str]]:
+    """Return existing helpful starting folders for the file browser sidebar."""
+    candidates: list[tuple[str, Path]] = []
+    microscopy_root = Path("E:\\microscopy")
+    if microscopy_root.is_dir():
+        candidates.append(("Microscopy (E:\\microscopy)", microscopy_root))
+    home = Path.home()
+    for name in ("Desktop", "Downloads", "Documents"):
+        p = home / name
+        if p.is_dir():
+            candidates.append((name, p))
+    seen: set[str] = set()
+    out = []
+    for label, p in candidates:
+        resolved = str(p.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append({"label": label, "path": resolved})
+    return out
+
+
+def _build_breadcrumbs(target: Path) -> list[dict[str, str]]:
+    crumbs = []
+    chain = [target, *target.parents]
+    chain.reverse()
+    for p in chain:
+        name = p.name or str(p)
+        crumbs.append({"name": name, "path": str(p)})
+    return crumbs
+
+
 def browse_directories(path_str: str | None = None) -> dict[str, Any]:
-    """Read-only folder browser for selecting a raw acquisition or masks directory."""
+    """Read-only file browser for selecting a raw acquisition or masks directory."""
     raw = (path_str or "").strip()
+    drives = _list_windows_drives()
+    shortcuts = _quick_shortcuts()
     if not raw:
         return {
             "path": "",
             "parent": None,
-            "dirs": _list_windows_drives(),
+            "breadcrumbs": [],
+            "drives": drives,
+            "shortcuts": shortcuts,
+            "dirs": drives,
+            "files": [],
+            "total_dirs": len(drives),
+            "total_files": 0,
             "tiff_count": 0,
             "pos_dirs": 0,
+            "has_metadata": False,
         }
     target = Path(raw).resolve()
     if not target.exists() or not target.is_dir():
         raise FileNotFoundError(f"Folder not found: {target}")
 
     dirs = []
+    files = []
     tiff_count = 0
     pos_dirs = 0
+    has_metadata = False
     try:
         entries = list(target.iterdir())
     except PermissionError as exc:
@@ -72,26 +151,64 @@ def browse_directories(path_str: str | None = None) -> dict[str, Any]:
 
     for child in entries:
         try:
+            name = child.name
+            if name in {"$RECYCLE.BIN", "System Volume Information", "Recovery"}:
+                continue
             if child.is_dir():
-                name = child.name
-                if name.startswith(".") or name in {"$RECYCLE.BIN", "System Volume Information"}:
+                if name.startswith("."):
                     continue
-                if re.fullmatch(r"Pos\d+", name, flags=re.IGNORECASE):
+                is_pos = bool(re.fullmatch(r"Pos\d+", name, flags=re.IGNORECASE))
+                if is_pos:
                     pos_dirs += 1
-                dirs.append({"name": name, "path": str(child), "is_drive": False})
-            elif child.suffix.lower() in {".tif", ".tiff"}:
-                tiff_count += 1
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                dirs.append({
+                    "name": name,
+                    "path": str(child),
+                    "is_drive": False,
+                    "is_pos": is_pos,
+                    "mtime": mtime,
+                })
+            elif child.is_file():
+                ext = child.suffix.lower()
+                if ext in {".tif", ".tiff"}:
+                    tiff_count += 1
+                if name.lower() == "metadata.txt":
+                    has_metadata = True
+                try:
+                    st = child.stat()
+                    size = int(st.st_size)
+                    mtime = st.st_mtime
+                except OSError:
+                    size = 0
+                    mtime = 0.0
+                files.append({
+                    "name": name,
+                    "ext": ext,
+                    "size": size,
+                    "mtime": mtime,
+                })
         except OSError:
             continue
 
     dirs.sort(key=lambda d: (natural_key(d["name"]), d["name"].lower()))
+    files.sort(key=lambda f: (natural_key(f["name"]), f["name"].lower()))
     parent = str(target.parent) if target.parent != target else ""
     return {
         "path": str(target),
         "parent": parent,
-        "dirs": dirs[:250],
+        "breadcrumbs": _build_breadcrumbs(target),
+        "drives": drives,
+        "shortcuts": shortcuts,
+        "dirs": dirs[:300],
+        "files": files[:150],
+        "total_dirs": len(dirs),
+        "total_files": len(files),
         "tiff_count": tiff_count,
         "pos_dirs": pos_dirs,
+        "has_metadata": has_metadata,
     }
 
 
@@ -147,15 +264,24 @@ def _count_cache_stats(cache_dirs: list[str], positions_file: str | None, review
 
 
 class HubManager:
-    """SQLite-backed multi-experiment registry and single-worker onboarding queue."""
+    """SQLite-backed multi-experiment registry, user folders, and single-worker onboarding queue."""
 
-    def __init__(self, hub_dir: str | Path, *, on_experiment_ready=None):
+    def __init__(
+        self,
+        hub_dir: str | Path,
+        *,
+        on_experiment_ready=None,
+        default_users: tuple[str, ...] = ("Hagai",),
+    ):
         self.root = Path(hub_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.experiments_dir = self.root / "experiments"
         self.experiments_dir.mkdir(parents=True, exist_ok=True)
+        self.users_dir = self.root / "users"
+        self.users_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "hub.sqlite"
         self._on_experiment_ready = on_experiment_ready
+        self._default_users = tuple(u.strip() for u in default_users if str(u).strip())
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._closed = False
         self._init_db()
@@ -176,7 +302,16 @@ class HubManager:
             db.close()
 
     def _init_db(self):
+        now = utc()
         with self.connect() as db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    name TEXT PRIMARY KEY COLLATE NOCASE,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS experiments (
@@ -201,10 +336,25 @@ class HubManager:
                 )
                 """
             )
+            # Ensure default user folders (e.g. Hagai) and any existing experiment owners exist.
+            for uname in self._default_users:
+                db.execute(
+                    "INSERT OR IGNORE INTO users (name, created_at) VALUES (?, ?)",
+                    (uname, now),
+                )
+                (self.users_dir / _slugify(uname)).mkdir(parents=True, exist_ok=True)
+            for row in db.execute("SELECT DISTINCT owner FROM experiments WHERE owner != ''").fetchall():
+                owner = str(row["owner"]).strip()
+                if owner:
+                    db.execute(
+                        "INSERT OR IGNORE INTO users (name, created_at) VALUES (?, ?)",
+                        (owner, now),
+                    )
+                    (self.users_dir / _slugify(owner)).mkdir(parents=True, exist_ok=True)
             # Any job left mid-flight from a prior crash/restart is marked failed cleanly.
             db.execute(
                 "UPDATE experiments SET status='failed', error='Server restarted while job was running', updated_at=? WHERE status IN ('running', 'queued')",
-                (utc(),),
+                (now,),
             )
 
     def close(self):
@@ -213,6 +363,77 @@ class HubManager:
             self._queue.put_nowait(None)
         except Exception:
             pass
+
+    def _ensure_user_in_db(self, db: sqlite3.Connection, name: str) -> str:
+        clean = str(name or "").strip()[:64]
+        if not clean:
+            clean = self._default_users[0] if self._default_users else "Hagai"
+        existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
+        if existing is not None:
+            return str(existing["name"])
+        db.execute("INSERT OR IGNORE INTO users (name, created_at) VALUES (?, ?)", (clean, utc()))
+        (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
+        return clean
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT u.name, u.created_at, COUNT(e.id) AS exp_count
+                FROM users u
+                LEFT JOIN experiments e ON LOWER(e.owner) = LOWER(u.name)
+                GROUP BY u.name
+                ORDER BY u.created_at ASC, LOWER(u.name) ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "name": row["name"],
+                "slug": _slugify(row["name"]),
+                "experiment_count": int(row["exp_count"] or 0),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def create_user(self, name: str) -> dict[str, Any]:
+        clean = str(name or "").strip()[:64]
+        if not clean:
+            raise ValueError("Enter a folder name (e.g. Bob)")
+        if any(ch in clean for ch in ("/", "\\", "\x00")):
+            raise ValueError("Folder name cannot contain slashes")
+        now = utc()
+        with self.connect() as db:
+            existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
+            if existing is not None:
+                raise ValueError(f"User folder '{existing['name']}' already exists")
+            db.execute("INSERT INTO users (name, created_at) VALUES (?, ?)", (clean, now))
+        (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
+        return {
+            "name": clean,
+            "slug": _slugify(clean),
+            "experiment_count": 0,
+            "created_at": now,
+        }
+
+    def delete_user(self, name: str) -> bool:
+        clean = str(name or "").strip()
+        if not clean:
+            return False
+        with self.connect() as db:
+            row = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
+            if row is None:
+                return False
+            actual = row["name"]
+            count = db.execute(
+                "SELECT COUNT(*) FROM experiments WHERE LOWER(owner)=LOWER(?)", (actual,)
+            ).fetchone()[0]
+            if int(count) > 0:
+                raise ValueError(
+                    f"Folder '{actual}' still contains {count} experiment(s). Move or remove them first."
+                )
+            cur = db.execute("DELETE FROM users WHERE name=?", (actual,))
+            return cur.rowcount > 0
 
     def _row_to_dict(self, row: sqlite3.Row, *, include_live_reviews: bool = True) -> dict[str, Any]:
         cache_dirs = json.loads(row["cache_dirs"] or "[]")
@@ -266,12 +487,44 @@ class HubManager:
             row = db.execute("SELECT * FROM experiments WHERE id=?", (str(exp_id),)).fetchone()
         return self._row_to_dict(row) if row is not None else None
 
+    def update_experiment(
+        self,
+        exp_id: str,
+        *,
+        name: str | None = None,
+        owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Rename an experiment and/or move it into a different user folder."""
+        updates: list[str] = []
+        vals: list[Any] = []
+        with self.connect() as db:
+            existing = db.execute("SELECT * FROM experiments WHERE id=?", (str(exp_id),)).fetchone()
+            if existing is None:
+                raise KeyError(f"Unknown experiment: {exp_id}")
+            if name is not None:
+                clean_name = str(name).strip()[:120]
+                if not clean_name:
+                    raise ValueError("Experiment name cannot be empty")
+                updates.append("name=?")
+                vals.append(clean_name)
+            if owner is not None:
+                clean_owner = self._ensure_user_in_db(db, owner)
+                updates.append("owner=?")
+                vals.append(clean_owner)
+            if not updates:
+                raise ValueError("Provide a new name or user folder")
+            updates.append("updated_at=?")
+            vals.append(utc())
+            vals.append(str(exp_id))
+            db.execute(f"UPDATE experiments SET {', '.join(updates)} WHERE id=?", vals)
+        return self.get_experiment(exp_id)
+
     def register_existing(
         self,
         exp_id: str,
         *,
         name: str,
-        owner: str = "Lab",
+        owner: str = "Hagai",
         cache_dirs: list[str | Path],
         positions_file: str | Path | None = None,
         metrics_csv: str | Path | None = None,
@@ -279,7 +532,10 @@ class HubManager:
         presets: list[str] | tuple[str, ...] = ("founder_v2",),
         raw_dir: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Idempotently register an existing pre-built cache into the Hub."""
+        """Idempotently register an existing pre-built cache into the Hub.
+
+        Preserves any user-customized ``name`` or ``owner`` across restarts.
+        """
         slug = _slugify(exp_id)
         dirs_str = [str(Path(d).resolve()) for d in cache_dirs]
         pfile = str(Path(positions_file).resolve()) if positions_file else None
@@ -288,8 +544,11 @@ class HubManager:
         n_pos, n_founders, _ = _count_cache_stats(dirs_str, pfile, rdb)
         now = utc()
         with self.connect() as db:
-            existing = db.execute("SELECT created_at FROM experiments WHERE id=?", (slug,)).fetchone()
+            existing = db.execute("SELECT created_at, name, owner FROM experiments WHERE id=?", (slug,)).fetchone()
             created = existing["created_at"] if existing else now
+            final_name = existing["name"] if existing else name
+            final_owner = existing["owner"] if existing else self._ensure_user_in_db(db, owner or "Hagai")
+            self._ensure_user_in_db(db, final_owner)
             db.execute(
                 """
                 INSERT INTO experiments (
@@ -298,8 +557,6 @@ class HubManager:
                     presets, job_config, n_positions, n_founders, created_at, updated_at
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name,
-                    owner=excluded.owner,
                     status='ready',
                     progress='Ready',
                     error='',
@@ -314,8 +571,8 @@ class HubManager:
                 """,
                 (
                     slug,
-                    name,
-                    owner or "Lab",
+                    final_name,
+                    final_owner,
                     "ready",
                     "Ready",
                     "",
@@ -374,10 +631,12 @@ class HubManager:
 
     def create_experiment(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate a Hub submission, save its position map, and enqueue the background job."""
-        name = str(payload.get("name") or "").strip()
+        name = str(payload.get("name") or "").strip()[:120]
         if not name:
             raise ValueError("Give the experiment a short name")
-        owner = str(payload.get("owner") or "").strip()[:64] or "Lab"
+        raw_owner = str(payload.get("owner") or "").strip()[:64] or (
+            self._default_users[0] if self._default_users else "Hagai"
+        )
         raw_dir = str(payload.get("raw_dir") or "").strip()
         if not raw_dir:
             raise ValueError("Select a raw image folder")
@@ -392,16 +651,17 @@ class HubManager:
             if p not in PRESETS:
                 raise ValueError(f"Unknown preset: {p!r}")
 
-        # Generate a unique slug
+        # Generate a unique slug and ensure user folder exists
         base_slug = _slugify(name)
         slug = base_slug
         with self.connect() as db:
+            owner = self._ensure_user_in_db(db, raw_owner)
             idx = 2
             while db.execute("SELECT 1 FROM experiments WHERE id=?", (slug,)).fetchone():
                 slug = f"{base_slug}-{idx}"
                 idx += 1
 
-        out_dir = self.experiments_dir / slug
+        out_dir = self.users_dir / _slugify(owner) / slug
         out_dir.mkdir(parents=True, exist_ok=True)
 
         # Save free-form position map CSV if provided as structured rows or raw CSV text
@@ -442,7 +702,7 @@ class HubManager:
             "allow_threshold_fallback": bool(payload.get("allow_threshold_fallback", True)),
         }
 
-        # Validate early before enqueueing so Bob gets immediate feedback on typos!
+        # Validate early before enqueueing so the user gets immediate feedback on typos!
         self.scan_raw(
             job_cfg["raw_dir"],
             file_pattern=job_cfg["file_pattern"],

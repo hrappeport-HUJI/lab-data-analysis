@@ -844,7 +844,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         preload_ram=None,
         hub_dir=None,
         default_name=None,
-        default_owner="Lab",
+        default_owner="Hagai",
         allow_hosts=(),
         host="127.0.0.1",
         port=0,
@@ -894,15 +894,17 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             if self.default_dataset is not None:
                 reg_name = default_name or self.default_dataset.cache_roots[0].name
                 self._default_exp_id = _slugify(reg_name)
-                self.hub.register_existing(
+                registered = self.hub.register_existing(
                     self._default_exp_id,
                     name=reg_name,
-                    owner=default_owner or "Lab",
+                    owner=default_owner or "Hagai",
                     cache_dirs=list(self.default_dataset.cache_roots),
                     positions_file=self.default_dataset.positions_file,
                     metrics_csv=self.default_dataset.metrics_csv,
                     reviews_db=self.default_dataset.reviews_db_path,
                 )
+                if registered and registered.get("name"):
+                    self.default_dataset.experiment_name = registered["name"]
 
         self.key = None if no_auth else access_key()
         self.token = secrets.token_urlsafe(32)
@@ -982,6 +984,17 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             old = self._exp_datasets.pop(str(exp_id), None)
         if old is not None:
             old.close()
+
+    def _sync_exp_dataset_name(self, exp_id, new_name):
+        exp_id = str(exp_id)
+        if self._default_exp_id == exp_id and self.default_dataset is not None:
+            self.default_dataset.experiment_name = new_name
+            self.default_dataset._position_data_cache.invalidate()
+        with self._exp_lock:
+            ds = self._exp_datasets.get(exp_id)
+            if ds is not None:
+                ds.experiment_name = new_name
+                ds._position_data_cache.invalidate()
 
     def get_dataset(self, exp_id=None):
         if exp_id is None:
@@ -1134,6 +1147,23 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             self._safe_error(500, str(exc) or "Could not save request", as_json=True)
 
+    def do_PATCH(self):
+        self._headers_sent = False
+        try:
+            self.dispatch_patch()
+        except FileNotFoundError as exc:
+            self._safe_error(404, str(exc), as_json=True)
+        except KeyError as exc:
+            self._safe_error(404, str(exc), as_json=True)
+        except PermissionError as exc:
+            self._safe_error(403, str(exc), as_json=True)
+        except (ValueError, IndexError, json.JSONDecodeError) as exc:
+            self._safe_error(400, str(exc), as_json=True)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        except OSError as exc:
+            self._safe_error(500, str(exc) or "Could not update request", as_json=True)
+
     def do_DELETE(self):
         self._headers_sent = False
         try:
@@ -1246,6 +1276,31 @@ class Handler(BaseHTTPRequestHandler):
         )
         return self.reply(200, "text/html; charset=utf-8", html.encode("utf-8"))
 
+    def _update_experiment_route(self, exp_id):
+        s = self.server
+        payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+        updated = s.hub.update_experiment(
+            exp_id,
+            name=payload.get("name"),
+            owner=payload.get("owner"),
+        )
+        s._sync_exp_dataset_name(exp_id, updated["name"])
+        return self.json_reply(updated)
+
+    def dispatch_patch(self):
+        s = self.server
+        if not self._check_origin_and_client(require_origin=False):
+            return self.reply(403)
+        if s.key is not None and not self._authorized():
+            return self._safe_error(403, "Open the viewer using the access link printed at startup.", as_json=True)
+        if s.hub is None:
+            return self.reply(404)
+        url = urlsplit(self.path)
+        m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
+        if m_exp:
+            return self._update_experiment_route(unquote(m_exp.group(1)))
+        return self.reply(404)
+
     def dispatch_post(self):
         s = self.server
         if not self._check_origin_and_client(require_origin=False):
@@ -1266,12 +1321,23 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self.json_reply(result)
 
+        if url.path == "/hub-api/users":
+            if s.hub is None:
+                return self.reply(404)
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            created = s.hub.create_user(payload.get("name", ""))
+            return self.json_reply(created, status=201)
+
         if url.path == "/hub-api/experiments":
             if s.hub is None:
                 return self.reply(404)
             payload = self._read_json_body(MAX_HUB_BODY_BYTES)
             created = s.hub.create_experiment(payload)
             return self.json_reply(created, status=201)
+
+        m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
+        if m_exp and s.hub is not None:
+            return self._update_experiment_route(unquote(m_exp.group(1)))
 
         if url.path == DATA_PREFIX + "review":
             ds = s.get_dataset(None)
@@ -1303,15 +1369,23 @@ class Handler(BaseHTTPRequestHandler):
         if s.hub is None:
             return self.reply(404)
         url = urlsplit(self.path)
-        prefix = "/hub-api/experiments/"
-        if url.path.startswith(prefix):
-            exp_id = unquote(url.path[len(prefix):]).strip("/")
+        exp_prefix = "/hub-api/experiments/"
+        if url.path.startswith(exp_prefix):
+            exp_id = unquote(url.path[len(exp_prefix):]).strip("/")
             if exp_id and "/" not in exp_id:
                 deleted = s.hub.delete_experiment(exp_id)
                 s._invalidate_exp_dataset(exp_id)
                 if not deleted:
                     return self._safe_error(404, f"Unknown experiment: {exp_id}", as_json=True)
                 return self.json_reply({"deleted": True, "id": exp_id})
+        user_prefix = "/hub-api/users/"
+        if url.path.startswith(user_prefix):
+            uname = unquote(url.path[len(user_prefix):]).strip("/")
+            if uname and "/" not in uname:
+                deleted = s.hub.delete_user(uname)
+                if not deleted:
+                    return self._safe_error(404, f"Unknown user folder: {uname}", as_json=True)
+                return self.json_reply({"deleted": True, "name": uname})
         return self.reply(404)
 
     def dispatch(self):
@@ -1392,6 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if path == "/hub-api/experiments":
             return self.json_reply({"experiments": s.hub.list_experiments()})
+        if path == "/hub-api/users":
+            return self.json_reply({"users": s.hub.list_users()})
         if path == "/hub-api/presets":
             return self.json_reply({"presets": s.hub.presets()})
         if path == "/hub-api/browse":
