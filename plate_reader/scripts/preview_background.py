@@ -5,9 +5,9 @@ Usage:
     python preview_background.py EXPERIMENT_FOLDER/experiment_config.json
 
 Checks the config against its files, loads the plate with the library, and prints which background
-each well gets and everything that needs the experimenter's decision. Saves background_table.csv and
-figures/<channel>_background_qc.png in the experiment folder. Exits with 0 when nothing is open, 1 on
-config problems, and 2 when something needs a decision.
+each well gets and everything that needs the experimenter's decision. Saves background_table.csv in the
+experiment folder, and figures/<channel>_background_qc.png too when the config has "figures": true or --figures
+is given. Exits with 0 when nothing is open, 1 on config problems, and 2 when something needs a decision.
 """
 import argparse
 import json
@@ -23,6 +23,7 @@ from build_notebook import check_config  # noqa: E402
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("config", type=Path)
+    parser.add_argument("--figures", action="store_true", help="Save the background QC figures even if the config doesn't ask for figures")
     args = parser.parse_args()
     folder = args.config.resolve().parent
     config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -82,10 +83,13 @@ def main():
             print(" ".join(cells))
 
     rb.background_table(result).to_csv("background_table.csv", index=False)
-    Path("figures").mkdir(exist_ok=True)
-    for channel in config["measurements"]:
-        rb.plot_background_qc(exp, result, channel, save_path=f"figures/{channel}_background_qc.png")
-    print("\nSaved background_table.csv and figures/*_background_qc.png")
+    if args.figures or config.get("figures"):
+        Path("figures").mkdir(exist_ok=True)
+        for channel in config["measurements"]:
+            rb.plot_background_qc(exp, result, channel, save_path=f"figures/{channel}_background_qc.png")
+        print("\nSaved background_table.csv and figures/*_background_qc.png")
+    else:
+        print("\nSaved background_table.csv (no figures; add --figures for the QC figures)")
     sys.exit(2 if result.unresolved else 0)
 
 

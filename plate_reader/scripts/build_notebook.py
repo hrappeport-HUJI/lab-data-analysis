@@ -95,7 +95,7 @@ def selected_sheets(config):
 
 ALLOWED_TOP = {"title", "purpose", "reader_file", "sheet", "plate_map", "measurements", "od_channel", "reader_parser",
                "exclude_time_windows", "layout_description", "background", "plots", "analyses", "notebook",
-               "overwrite_notebook", "zettelkasten_note"}
+               "overwrite_notebook", "zettelkasten_note", "figures", "viewer"}
 ALLOWED_BACKGROUND = {"control_wells", "match_traits", "control_decisions", "manual", "exclude_wells",
                       "accept_blank_drift", "accept_own_start", "offset"}
 ALLOWED_PLOTS = {"color_trait", "group_traits", "bio_rep_trait", "tech_rep_trait", "annotate_traits"}
@@ -178,6 +178,9 @@ def check_config(config, folder):
         return problems, {}
     problems += _unknown_keys(config["background"], ALLOWED_BACKGROUND, "background")
     problems += _unknown_keys(config.get("plots", {}), ALLOWED_PLOTS, "plots")
+    for key in ("figures", "viewer"):
+        if key in config and not isinstance(config[key], bool):
+            problems.append(f"{key} must be true or false")
 
     reader_path = folder / config["reader_file"]
     map_path = folder / config["plate_map"]
@@ -532,8 +535,7 @@ sns.set_style("whitegrid")
 pd.set_option("display.max_columns", 100)
 pd.set_option("display.width", 180)
 FIG_DIR = NOTEBOOK_DIR / "figures"
-FIG_DIR.mkdir(exist_ok=True)
-'''
+@@MKDIR@@'''
 
 LOAD = r'''
 exp = rf.ReaderExperiment(READER_FILE, PLATE_MAP, MEASUREMENTS, reader=READER_PARSER, sheet_name=SHEET)
@@ -587,10 +589,19 @@ if len(background.controls):
 if len(background.constants):
     display(background.constants)
 rb.background_table(background).to_csv("background_table.csv", index=False)
+'''
 
+BACKGROUND_QC = r'''
 for channel in MEASUREMENTS:
     rb.plot_background_qc(exp, background, channel, save_path=FIG_DIR / f"{channel}_background_qc.png")
     plt.show()
+'''
+
+VIEWER = r'''
+# The interactive results page: every well's curves and numbers, filters by plate-map trait, observables added in the page.
+sys.path.insert(0, str(CODE_DIR / "scripts"))
+import build_reader_viewer
+build_reader_viewer.build_viewer(NOTEBOOK_DIR / @@CONFIG@@, exp=exp, background=background, corrected=CORRECTED)
 '''
 
 CORRECTED_GRID = r'''
@@ -729,6 +740,7 @@ def analysis_cells(nb, analysis, config):
     default_groups = plots.get("group_traits", [])
     groups = analysis.get("group_traits", default_groups)
     note = analysis.get("note", "")
+    figures = bool(config.get("figures", False))
 
     if kind == "custom":
         nb.md(f"## {title}\n\n{note}")
@@ -755,6 +767,9 @@ def analysis_cells(nb, analysis, config):
         filters = analysis.get("filter", {})
         scale = analysis.get("yscale", "linear")
         reps = [t for t in (plots.get("bio_rep_trait"), plots.get("tech_rep_trait")) if t]
+        if not figures:
+            nb.md(f"## {title}\n\nNot drawn here: the curves are in `results.html`. Set `figures` to true in the config to draw them in the notebook. {note}")
+            return
         reading = ("Lines are means over replicate wells, and bands are ±1 SD across them as `plot_data_static` computes it "
                    "(population SD)." if reps else "Each line is one well.")
         nb.md(f"## {title}\n\n{reading} {note}")
@@ -812,9 +827,10 @@ stats = summarize_metric(table, {metric!r}, {py(groups)})
 stats.to_csv({name + "_summary.csv"!r}, index=False)
 METRICS[{name!r}] = table
 display(stats)
-plot_metric(table, stats, {metric!r}, {py(groups)}, {("Time [h]")!r}, {name!r})
 ''')
-        nb.code(f'''
+        if figures:
+            nb.code(f'''
+plot_metric(table, stats, {metric!r}, {py(groups)}, {("Time [h]")!r}, {name!r})
 fig, axes = exp.plot_plate_grid(channel, color_by_trait=COLOR_TRAIT, show_well_id=True, title={title!r})
 for well, value in zip(table["well"], table[{metric!r}]):
     if np.isfinite(value):
@@ -886,7 +902,6 @@ stats = summarize_metric(table, {metric!r}, {py(groups)})
 stats.to_csv({name + "_summary.csv"!r}, index=False)
 METRICS[{name!r}] = table
 display(stats)
-plot_metric(table, stats, {metric!r}, {py(groups)}, {("Time [h]")!r}, {name!r})
 
 too_fast = sum(not rb.jump_assessable(exp.data[({source!r}, w)], {source!r} == OD_CHANNEL) for w in table["well"])
 print(f"A jump was found in {{int((jumps[table['well']] > 0).sum())}} of {{len(table)}} wells. In {{too_fast}} wells the reads after "
@@ -898,7 +913,9 @@ sensitivity = sensitivity.groupby({py(groups)}, dropna=False, sort=False)[[f"dro
 sensitivity.to_csv({name + "_start_sensitivity.csv"!r}, index=False)
 display(sensitivity)
 ''')
-        nb.code(f'''
+        if figures:
+            nb.code(f'''
+plot_metric(table, stats, {metric!r}, {py(groups)}, {("Time [h]")!r}, {name!r})
 fig, axes = exp.plot_plate_grid(channel, color_by_trait=COLOR_TRAIT, show_well_id=True, title={title!r})
 for well, value, start in zip(table["well"], table[{metric!r}], table["start_corrected"]):
     if np.isfinite(value):
@@ -926,9 +943,10 @@ stats = summarize_metric(table, {metric!r}, {py(groups)})
 stats.to_csv({name + "_summary.csv"!r}, index=False)
 METRICS[{name!r}] = table
 display(stats)
-plot_metric(table, stats, {metric!r}, {py(groups)}, "Max growth rate [1/h]", {name!r})
 ''')
-        nb.code(f'''
+        if figures:
+            nb.code(f'''
+plot_metric(table, stats, {metric!r}, {py(groups)}, "Max growth rate [1/h]", {name!r})
 fig, axes = exp.plot_plate_grid(channel, yscale="log", ylim=(1e-3, None), color_by_trait=COLOR_TRAIT, show_well_id=True, title={title!r})
 for well, fit in fits.items():
     if np.isfinite(fit["mu"]):
@@ -965,7 +983,9 @@ rt_replicates.to_csv({name + "_replicates.csv"!r}, index=False)
 display(rt_summary[["reporter", "condition", "readthrough_percent", "se_percent", "sd_replicates_percent", "n_test", "n_in_frame", "n_autofluorescence", "test_ratio", "in_frame_ratio", "red_autofluorescence"]].round(4))
 display(rt_replicates.round(4))
 ''')
-    nb.code(f'''
+    figures = bool(config.get("figures", False))
+    if figures:
+        nb.code(f'''
 fig, ax = rt.plot_readthrough(rt_summary, rt_replicates, {condition!r}, expected_percent=RT_EXPECTED, title={title!r} + f", {{RT_TIME_H}} h")
 fig.savefig(FIG_DIR / {name + ".png"!r}, dpi=200, bbox_inches="tight")
 plt.show()
@@ -974,14 +994,15 @@ fig.savefig(FIG_DIR / {name + "_signals.png"!r}, dpi=200, bbox_inches="tight")
 plt.show()
 ''')
     nb.md("### Over the run\n\nThe same calculation at each time. Wells below OD 0.1 are left out, because their signals are too close to the medium.")
+    course_out = f'''
+fig, axes = rt.plot_time_course(rt_course, {condition!r}, chosen_time=RT_TIME_H, title="Readthrough over the run")
+fig.savefig(FIG_DIR / {name + "_time_course.png"!r}, dpi=200, bbox_inches="tight")
+plt.show()''' if figures else '''
+display(rt_course.pivot_table(index="time_h", columns=["reporter", "condition"], values="readthrough_percent").round(3))'''
     nb.code(f'''
 last_h = min(np.nanmax(exp.data[(CORRECTED[c], "time")]) for c in (RT_DESIGN.red, RT_DESIGN.green))
 rt_course = rt.time_course(exp, CORRECTED, RT_DESIGN, SAMPLE_WELLS, np.arange({step!r}, last_h, {step!r}), RT_WINDOW_H)
-rt_course.to_csv({name + "_time_course.csv"!r}, index=False)
-fig, axes = rt.plot_time_course(rt_course, {condition!r}, chosen_time=RT_TIME_H, title="Readthrough over the run")
-fig.savefig(FIG_DIR / {name + "_time_course.png"!r}, dpi=200, bbox_inches="tight")
-plt.show()
-''')
+rt_course.to_csv({name + "_time_course.csv"!r}, index=False)''' + course_out)
     nb.md("### Sanity tests\n\n`FAIL` means don't interpret the number until it is explained. `WARN` means look at it and report it.")
     stability_code = py(stability) if stability else f"[t for t in (RT_TIME_H - 4, RT_TIME_H, RT_TIME_H + 6) if t < last_h]"
     nb.code(f'''
@@ -1020,7 +1041,9 @@ def build(config, facts):
           + (f"\n\n**Lab notebook.** [[{config['zettelkasten_note']}]]" if config.get("zettelkasten_note") else ""))
     code_dir = Path(__file__).resolve().parents[1]
     recorded = facts.get("record_code_dir") or str(code_dir)
-    nb.code(SETUP.replace("@@CODE_DIR@@", repr(recorded)).replace("@@BUILT_FROM@@", built_from(code_dir)))
+    figures = bool(config.get("figures", False))
+    nb.code(SETUP.replace("@@CODE_DIR@@", repr(recorded)).replace("@@BUILT_FROM@@", built_from(code_dir))
+            .replace("@@MKDIR@@", "FIG_DIR.mkdir(exist_ok=True)\n" if figures else ""))
     nb.md("## Settings")
     offsets = {channel: background.get("offset", {}).get(channel, 0.0) for channel in config["measurements"]}
     annotate = plots.get("annotate_traits")
@@ -1049,21 +1072,33 @@ def build(config, facts):
         f"ANNOTATE_TRAITS = {tuple(annotate) if annotate else None!r}",
         f"BIO_REP_TRAIT = {plots.get('bio_rep_trait')!r}",
         f"TECH_REP_TRAIT = {plots.get('tech_rep_trait')!r}",
+        "",
+        f"# Figures are {'drawn here' if figures else 'not drawn here: the results page (results.html) shows the data'}. "
+        "Set figures in experiment_config.json and rebuild to change this.",
     ]))
     nb.md("## Load and verify")
     nb.code(LOAD)
-    nb.md("## Raw traces on the plate")
-    nb.code(RAW_GRID)
-    nb.md("## Medium background\n\nThe panels show the medium controls with the constant subtracted, the first reads of each "
-          "sample well after subtraction (the jump shows at read 0), and the value subtracted in each well. The text lists any flagged wells.")
+    if figures:
+        nb.md("## Raw traces on the plate")
+        nb.code(RAW_GRID)
+        nb.md("## Medium background\n\nThe panels show the medium controls with the constant subtracted, the first reads of each "
+              "sample well after subtraction (the jump shows at read 0), and the value subtracted in each well. The text lists any flagged wells.")
+    else:
+        nb.md("## Medium background\n\nThe text lists any flagged wells; `background_table.csv` has every well and channel.")
     nb.code(BACKGROUND)
-    nb.md("## Background-subtracted traces on the plate")
-    nb.code(CORRECTED_GRID)
+    if figures:
+        nb.code(BACKGROUND_QC)
+        nb.md("## Background-subtracted traces on the plate")
+        nb.code(CORRECTED_GRID)
     if config.get("analyses"):
         nb.md("## Analysis helpers")
         nb.code(HELPERS)
         for analysis in config["analyses"]:
             analysis_cells(nb, analysis, config)
+    if config.get("viewer", True):
+        nb.md("## Results page\n\n`results.html` in this folder: every well's raw and background-subtracted curves, the per-well numbers above, "
+              "and filters by plate-map trait. Observables (such as a ratio of two channels, or a number read off each curve) can be added in the page.")
+        nb.code(VIEWER.replace("@@CONFIG@@", repr(facts.get("config_name", "experiment_config.json"))))
     return nb
 
 
@@ -1078,6 +1113,7 @@ def main():
     config = json.loads(args.config.read_text(encoding="utf-8"))
     problems, facts = check_config(config, folder)
     facts["record_code_dir"] = args.record_code_dir
+    facts["config_name"] = args.config.name
     if problems:
         print("Config problems. No notebook written:")
         for problem in problems:

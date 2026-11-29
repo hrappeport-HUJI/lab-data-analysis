@@ -26,6 +26,11 @@ The spec says how to show the table; every key but `columns` is optional:
       "ring_when":   {"column": "lag_source", "values": ["estimated"]},     # drawn with a ring
       "views": [{"name": "...", "x": "a", "y": "b", "x_scale": "log", "color_by": "strain", "split_by": "day", "split_style": "style",
                  "filters": {"strain": ["KLY"]}}],
+      "derived": [                         # observables computed in the page (SKILL.md, "Observables"); the viewer can add more
+        {"kind": "column", "name": "ratio", "expr": "a / b"},
+        {"kind": "channel", "name": "RG", "expr": "red / green"},                       # needs timeseries
+        {"kind": "metric", "name": "t02", "panel": 0, "channel": "OD", "stat": "cross_up", "threshold": 0.2},
+      ],
       "features": {                        # optional modules, see SKILL.md; leave out for none
         "links": [{"name": "Open in review viewer", "url": "http://host:8891/?founder={id}"}],
         "chat": {"placeholder": "an example question"},
@@ -131,6 +136,7 @@ def check_spec(df, spec):
             for ch, s in chans.items():
                 if len(s.get("t", [])) != len(s.get("v", [])):
                     errs.append(f"timeseries series {sid!r} channel {ch!r}: t and v differ in length")
+    errs += _check_derived(spec, nums, cats, ts)
     cdf = (spec.get("features") or {}).get("cdf")
     if cdf is not None:
         for c in [cdf.get("column")] * bool(cdf.get("column")) + list(cdf.get("columns") or []):
@@ -142,6 +148,88 @@ def check_spec(df, spec):
             errs.append(f"cdf: x_scale must be 'log' or 'linear', not {cdf.get('x_scale')!r}")
     if errs:
         raise ValueError("data-viewer spec problems:\n  " + "\n  ".join(errs))
+
+
+EXPR_FUNCTIONS = {"log", "ln", "log10", "log2", "exp", "sqrt", "abs", "min", "max", "pow", "asinh"}  # as in core.html
+METRIC_STATS = {"at", "max", "min", "mean", "t_max", "cross_up", "cross_down"}
+_TOKEN = re.compile(r"\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|`([^`]+)`|(\*\*|[-+*/^(),]))")
+
+
+def expression_names(expr):
+    """The names an expression reads (not its functions), as the page's parser sees them. Raises ValueError on text it can't read."""
+    expr, pos, toks = str(expr or ""), 0, []
+    while pos < len(expr):
+        m = _TOKEN.match(expr, pos)
+        if not m:
+            if expr[pos:].strip():
+                raise ValueError(f"cannot read {expr[pos:].strip()!r}")
+            break
+        pos = m.end()
+        toks.append(("name", m.group(2) or m.group(3)) if (m.group(2) or m.group(3)) else ("other", m.group(0).strip()))
+    if not toks:
+        raise ValueError("the expression is empty")
+    names = []
+    for k, (kind, v) in enumerate(toks):
+        is_call = k + 1 < len(toks) and toks[k + 1] == ("other", "(")
+        if kind == "name" and is_call and v not in EXPR_FUNCTIONS:
+            raise ValueError(f"unknown function {v}()")
+        if kind == "name" and not is_call and v not in names:
+            names.append(v)
+    return names
+
+
+def _check_derived(spec, nums, cats, ts):
+    """Problems with spec['derived'] (observables defined by the page; see SKILL.md)."""
+    errs, nums, chans = [], set(nums), set((ts or {}).get("channels") or {})
+    panels = (ts or {}).get("panels") or []
+    for d in spec.get("derived") or []:
+        kind, name = d.get("kind"), d.get("name")
+        where = f"derived {name!r}"
+        if kind not in ("column", "channel", "metric"):
+            errs.append(f"{where}: kind must be 'column', 'channel' or 'metric'")
+            continue
+        if kind in ("channel", "metric") and ts is None:
+            errs.append(f"{where}: kind {kind!r} needs the timeseries feature")
+            continue
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+            errs.append(f"{where}: name must be letters, digits and _, not starting with a digit")
+            continue
+        if name in nums or name in cats or name in chans:
+            errs.append(f"{where}: name is already a column or channel")
+            continue
+        if kind in ("column", "channel"):
+            try:
+                used = expression_names(d.get("expr"))
+            except ValueError as e:
+                errs.append(f"{where}: {e}")
+                continue
+            pool = nums if kind == "column" else chans
+            bad = [u for u in used if u not in pool]
+            if bad:
+                errs.append(f"{where}: {', '.join(bad)} {'is' if len(bad) == 1 else 'are'} not {'numeric columns' if kind == 'column' else 'channels'}")
+            if kind == "channel" and not used:
+                errs.append(f"{where}: use at least one channel")
+            (nums if kind == "column" else chans).add(name)
+        else:
+            p = d.get("panel", 0)
+            try:
+                p = int(p)
+                panel = panels[p]
+            except (ValueError, TypeError, IndexError):
+                errs.append(f"{where}: panel {d.get('panel')!r} is not a timeseries panel index")
+                continue
+            if d.get("channel") not in chans:
+                errs.append(f"{where}: channel {d.get('channel')!r} is not a channel")
+            if d.get("stat") not in METRIC_STATS:
+                errs.append(f"{where}: stat must be one of {', '.join(sorted(METRIC_STATS))}")
+            if d.get("stat") == "at" and not isinstance(d.get("t"), (int, float)):
+                errs.append(f"{where}: stat 'at' needs a number t")
+            if str(d.get("stat", "")).startswith("cross") and not isinstance(d.get("threshold"), (int, float)):
+                errs.append(f"{where}: stat {d.get('stat')!r} needs a number threshold")
+            if d.get("x", "absolute") not in ["absolute", *(panel.get("events") or {})]:
+                errs.append(f"{where}: x {d.get('x')!r} is neither 'absolute' nor an event of panel {p}")
+            nums.add(name)
+    return errs
 
 
 def _num(v):
@@ -186,13 +274,24 @@ def agent_guide(b, data_note):
         lines.append(f"  {k}: {m.get('label', k)} ({m.get('kind', 'number')}){desc}{' - ' + extra if extra else ''}")
     if s.get("notes"):
         lines += ["Definitions:", "  " + s["notes"]]
+    if s.get("derived"):
+        lines.append("Observables computed in the page (not in the data; they become columns or curve channels when the page loads):")
+        for d in s["derived"]:
+            what = d.get("expr") if d.get("kind") in ("column", "channel") else (
+                f"{d.get('stat')} of curve channel {d.get('channel')} (panel {d.get('panel', 0)}"
+                + "".join(f", {k} {d[k]}" for k in ("t", "threshold", "t0", "t1", "x") if d.get(k) is not None) + ")")
+            lines.append(f"  {d.get('name')} ({d.get('kind')}): {what}")
+    lines.append("The viewer can add observables in the page ('Add observable' box, or the add_observable tool): "
+                 "columns from expressions" + (", curve channels from expressions and one number per row from a curve"
+                                               if "timeseries" in (s.get("features") or {}) else "") + ".")
     if s.get("views"):
         lines.append("Preset views: " + "; ".join(f"{v['name']} ({v.get('y')} vs {v.get('x')})" for v in s["views"]))
     lines += [
         "In a browser, the page exposes window.viewer with the same tools a chat model would use:",
         "  describe_data(), query_rows({where, columns, sort_by, descending, limit}), summarize({group_by, columns}),",
         "  correlate({x, y, group_by}), compare_groups({column, group_by}), set_view({x, y, x_scale, filters, ...}),",
-        "  remove_points({ids | where, restore}). window.viewer.tools lists their input schemas.",
+        "  remove_points({ids | where, restore}), add_observable({kind, name, ...}), remove_observable({name}).",
+        "  window.viewer.tools lists their input schemas.",
         "  where = [{column, op, value}], op one of == != < <= > >= in 'not in' 'is null' 'not null'.",
         f"Features in this page: {', '.join(s.get('features') or {}) or 'none'}.",
     ]

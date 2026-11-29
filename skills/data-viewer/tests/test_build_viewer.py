@@ -253,3 +253,100 @@ def test_log_ticks_cover_narrow_ranges():
     # narrow log ranges fall back to 1-2-5 steps and then to even ticks, so an axis never loses its labels
     assert "for (const m of [1, 2, 5])" in page and "if (inside.length < 3) inside = niceTicks(" in page
     assert 'hook("drawn", sel)' in page and 'hook("picked", r)' in page
+
+
+def ts_toy():
+    """Toy table with curves: wells w0..w4, channels A (rising) and B (constant 2), an event at 1 h."""
+    df, spec = toy()
+    df["well"] = [f"w{i % 5}" for i in range(40)]
+    df["t_event"] = 1.0
+    spec["columns"]["well"] = {"label": "Well", "kind": "category"}
+    spec["columns"]["t_event"] = {"label": "Event time (h)"}
+    t = [0, 1, 2, 3, 4]
+    series = {f"w{k}": {"A": {"t": t, "v": [k, k + 1, k + 2, k + 3, k + 4]}, "B": {"t": t, "v": [2, 2, 2, 2, 2]}} for k in range(5)}
+    series["w4"]["B"] = {"t": [0, 2, 4], "v": [2, 4, 6]}  # other times: interpolated onto A's
+    spec["features"] = {"timeseries": {"series": series, "channels": {"A": {"label": "A"}, "B": {"label": "B"}},
+                                       "panels": [{"name": "Wells", "series_col": "well", "events": {"ev": "t_event"}, "channels": ["A", "B"]}]}}
+    return df, spec
+
+
+def test_derived_spec_is_checked(tmp_path):
+    df, spec = ts_toy()
+    spec["derived"] = [{"kind": "column", "name": "ratio", "expr": "y / x"},
+                       {"kind": "channel", "name": "AB", "expr": "A / B"},
+                       {"kind": "metric", "name": "AB_at2", "panel": 0, "channel": "AB", "stat": "at", "t": 2},
+                       {"kind": "column", "name": "twice", "expr": "2 * AB_at2 + log10(abs(ratio))"}]
+    bv.write_viewer(df, spec, tmp_path / "ok.html")
+    page = (tmp_path / "ok.html").read_text(encoding="utf-8")
+    assert "AB_at2 (metric): at of curve channel AB (panel 0, t 2)" in page and "add_observable" in page
+    bad = copy_spec(spec)
+    bad["derived"] = [{"kind": "column", "name": "x", "expr": "y"}, {"kind": "column", "name": "c1", "expr": "grp + nope"},
+                      {"kind": "column", "name": "c2", "expr": "foo(y)"}, {"kind": "channel", "name": "c3", "expr": "A $ B"},
+                      {"kind": "metric", "name": "m1", "panel": 3, "channel": "A", "stat": "at", "t": 1},
+                      {"kind": "metric", "name": "m2", "panel": 0, "channel": "Z", "stat": "cross_up", "x": "later"},
+                      {"kind": "ratio", "name": "r"}, {"kind": "column", "name": "2bad", "expr": "y"}]
+    with pytest.raises(ValueError) as e:
+        bv.write_viewer(df, bad, tmp_path / "bad.html")
+    msg = str(e.value)
+    for part in ("'x': name is already", "grp, nope are not numeric columns", "unknown function foo()", "cannot read '$ B'",
+                 "panel 3 is not a timeseries panel", "channel 'Z' is not a channel", "needs a number threshold",
+                 "x 'later' is neither", "kind must be 'column'", "'2bad': name must be"):
+        assert part in msg, part
+    no_ts = copy_spec(spec)
+    no_ts.pop("features")
+    no_ts["derived"] = [{"kind": "channel", "name": "AB", "expr": "A / B"}]
+    with pytest.raises(ValueError, match="needs the timeseries feature"):
+        bv.write_viewer(df, no_ts, tmp_path / "bad2.html")
+    assert bv.expression_names("log10(`odd name`) / x ^ -2 + min(x, y)") == ["odd name", "x", "y"]
+
+
+DERIVED_PROBE = """<script>setTimeout(() => { const o = document.createElement('pre'); o.id = 'probe';
+try {
+  const S2 = (S.features || {}).timeseries, v = window.viewer, out = {};
+  out.specRatio = ROWS.slice(0, 3).map(r => r.ratio === null ? null : +(r.ratio / (r.y / r.x)).toFixed(6));
+  out.ab4 = S2.series.w4.AB.v;                                    // A / B with B interpolated: [4/2, 5/3, 6/4, 7/5, 8/6]
+  out.ab0 = S2.series.w0.AB.v;
+  out.at = ROWS.filter(r => r.well === 'w1').map(r => r.AB_at2)[0]; // w1: A=3, B=2 at t=2 -> 1.5
+  out.axisHasMetric = [...document.querySelectorAll('#v-y option')].some(op => op.value === 'AB_at2');
+  out.panelHasAB = TS.channelsOf(TS.def(0)).includes('AB');
+  v.add_observable({kind: 'metric', name: 'rise', panel: 0, channel: 'A', stat: 'cross_up', threshold: 3.5, x: 'ev'});
+  out.rise = ROWS.filter(r => r.well === 'w1').map(r => r.rise)[0]; // w1: A = 1,2,3,4,5 -> crosses 3.5 at t=2.5, i.e. 1.5 h after the event
+  out.riseNull = ROWS.filter(r => r.well === 'w4').map(r => r.rise)[0]; // w4 starts at 4, already past
+  out.maxWin = (v.add_observable({kind: 'metric', name: 'amax', panel: 0, channel: 'A', stat: 'max', t0: 0, t1: 2}), ROWS.find(r => r.well === 'w2').amax); // 4
+  try { v.add_observable({kind: 'column', name: 'bad', expr: 'x +'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
+  try { v.add_observable({kind: 'column', name: 'x', expr: 'y'}); out.dupErr = 'none'; } catch (e) { out.dupErr = e.message; }
+  // the form: a column from an expression
+  const kind = document.getElementById('dv-kind'); kind.value = 'column'; kind.onchange();
+  const inputs = document.querySelectorAll('#dv-fields input');
+  inputs[0].value = 'neg'; inputs[0].oninput(); inputs[1].value = '-x * 2'; inputs[1].oninput();
+  document.getElementById('dv-add').click();
+  out.form = ROWS.slice(0, 2).map(r => +(r.neg / r.x).toFixed(6)); out.formY = state.y;
+  out.chips = [...document.querySelectorAll('#dv-list .chip')].map(c => c.firstChild.textContent);
+  out.saved = JSON.parse(localStorage.getItem(STORE + ':derived')).map(d => d.name);
+  out.viewCarries = (viewOf().derived || []).map(d => d.name);
+  v.remove_observable({name: 'neg'}); out.afterRemove = 'neg' in ROWS[0] || NUM.includes('neg'); out.yAfter = state.y;
+  try { v.remove_observable({name: 'ratio'}); out.specRemove = 'none'; } catch (e) { out.specRemove = e.message; }
+  localStorage.removeItem(STORE + ':derived');
+  o.textContent = JSON.stringify(out);
+} catch (e) { o.textContent = 'ERROR ' + e.message + ' ' + e.stack; } document.body.appendChild(o); }, 2000);</script>"""
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+def test_derived_observables_in_the_browser(tmp_path):
+    df, spec = ts_toy()
+    spec["derived"] = [{"kind": "column", "name": "ratio", "expr": "y / x"},
+                       {"kind": "channel", "name": "AB", "expr": "A / B"},
+                       {"kind": "metric", "name": "AB_at2", "panel": 0, "channel": "AB", "stat": "at", "t": 2}]
+    bv.write_viewer(df, spec, tmp_path / "d.html")
+    page = tmp_path / "d.html"
+    page.write_text(page.read_text(encoding="utf-8").replace("</body>", DERIVED_PROBE + "</body>"), encoding="utf-8")
+    got = _render(page)
+    assert got["specRatio"] == [1, 1, 1]
+    assert got["ab4"] == pytest.approx([2, 5 / 3, 1.5, 1.4, 8 / 6]) and got["ab0"] == pytest.approx([0, .5, 1, 1.5, 2])
+    assert got["at"] == pytest.approx(1.5) and got["axisHasMetric"] and got["panelHasAB"]
+    assert got["rise"] == pytest.approx(1.5) and got["riseNull"] is None and got["maxWin"] == 4
+    assert "ends too early" in got["badErr"] and "already used" in got["dupErr"]
+    assert got["form"] == [-2, -2] and got["formY"] == "neg"
+    assert got["chips"] == ["ratio", "AB", "AB_at2", "rise", "amax", "neg"]
+    assert got["saved"] == ["rise", "amax", "neg"] and got["viewCarries"] == ["rise", "amax", "neg"]
+    assert got["afterRemove"] is False and got["yAfter"] != "neg" and "part of the page" in got["specRemove"]

@@ -224,4 +224,9 @@ def test_generated_readthrough_notebook_runs_and_gets_the_known_answer(tmp_path,
     assert summary["readthrough_percent"].tolist() == pytest.approx([2.0, 2.0, 2.0], abs=1e-6)
     checks = pd.read_csv(tmp_path / "rt_sanity.csv")
     assert "FAIL" not in checks["status"].values, checks.to_string()
-    assert (tmp_path / "rt_time_course.csv").exists() and (tmp_path / "figures" / "rt.png").exists()
+    assert (tmp_path / "rt_time_course.csv").exists() and not (tmp_path / "figures").exists()  # figures are off by default
+    sys.path.insert(0, str(CODE_DIR.parent / "skills" / "data-viewer"))
+    import build_viewer
+    df, spec = build_viewer.read_viewer_data(tmp_path / "results.html")
+    assert df["rt_percent"].dropna().tolist() == pytest.approx([2.0] * int(df["rt_percent"].notna().sum()), abs=1e-3)
+    assert {"kind": "channel", "name": "RG_rt", "expr": "mScarlet / GFP"}.items() <= spec["derived"][0].items()

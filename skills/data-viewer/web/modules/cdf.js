@@ -75,4 +75,9 @@ CDF.draw = () => {
 viewerModule("cdf", {
   init(cfg) { CDF.init(cfg); },
   drawn() { CDF.draw(); },
+  derivedChanged() {  // observables added or removed: offer the current numeric columns
+    if (!CDF.cfg) return; const offered = CDF.offered(), sel = document.getElementById("cdf-col"); if (!offered.length) return;
+    if (!offered.includes(CDF.col)) CDF.col = offered[0];
+    sel.replaceChildren(...offered.map(c => new Option(L(c), c))); sel.value = CDF.col;
+    document.getElementById("cdf-card").hidden = false; },
 });

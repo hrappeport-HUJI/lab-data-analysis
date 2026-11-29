@@ -446,6 +446,7 @@ def test_generated_notebook_runs_and_gets_the_known_answers(tmp_path, monkeypatc
             {"type": "curves", "name": "ratio_curves", "channel": "yfp_per_od", "filter": grow},
             {"type": "custom", "name": "extra", "code": "print('custom cell ran')"},
         ],
+        "figures": True,
     }
     path = tmp_path / "experiment_config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
@@ -473,6 +474,43 @@ def test_generated_notebook_runs_and_gets_the_known_answers(tmp_path, monkeypatc
     assert pd.read_csv(tmp_path / "mgr.csv").iloc[:, -1].notna().all()
     for figure in ("od_curves_LB.png", "od_curves_M9.png", "t_02.png", "ratio_curves.png"):
         assert (tmp_path / "figures" / figure).exists(), figure
+    assert (tmp_path / "results.html").exists()
+
+
+def test_default_notebook_draws_no_figures_and_writes_the_results_page(tmp_path, monkeypatch):
+    """By default the notebook computes and checks, draws nothing, and its last cell writes results.html."""
+    nbformat = pytest.importorskip("nbformat")
+    nbclient = pytest.importorskip("nbclient")
+    pytest.importorskip("ipykernel")
+    sys.path.insert(0, str(CODE_DIR.parent / "skills" / "data-viewer"))
+    import build_viewer
+    make_full_plate(tmp_path / "run.xlsx")
+    rows, cols, blocks = make_plate_map.build_blocks(docstring_layout())
+    make_plate_map.write_plate_map(tmp_path / "map.xlsx", rows, cols, blocks)
+    config = {
+        "title": "Full plate", "purpose": "Test.", "reader_file": "run.xlsx", "sheet": "Sheet2", "plate_map": "map.xlsx",
+        "measurements": {"OD": "OD", "YFP": "YFP"}, "layout_description": "See the documented example.",
+        "background": {"control_wells": [f"{row}11" for row in "BCDEFG"], "match_traits": ["medium"]},
+        "plots": {"color_trait": "dilution", "group_traits": ["medium", "dilution"], "tech_rep_trait": "tech_rep"},
+        "analyses": [{"type": "curves", "name": "od_curves", "channel": "OD"},
+                     {"type": "threshold_time", "name": "t_02", "channel": "OD", "threshold": 0.2, "filter": {"medium": "LB"}}],
+    }
+    path = tmp_path / "experiment_config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert run_build(path).returncode == 0
+    notebook = nbformat.read(tmp_path / f"{tmp_path.name}_analysis.ipynb", as_version=4)
+    code = "\n".join(c.source for c in notebook.cells if c.cell_type == "code")
+    assert "plot_plate_grid" not in code and "plot_data_static" not in code and "plot_background_qc(" not in code
+    assert "build_reader_viewer.build_viewer" in code
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    nbclient.NotebookClient(notebook, timeout=170, kernel_name="python3", resources={"metadata": {"path": str(tmp_path)}}).execute()
+    assert not (tmp_path / "figures").exists()
+    df, spec = build_viewer.read_viewer_data(tmp_path / "results.html")
+    assert len(df) == 60 and set(df["role"]) == {"sample", "medium control"}  # 54 culture wells and 6 controls
+    assert df.loc[df["medium"] == "LB", "t_02_h"].dropna().between(4.4, 4.5).all()
+    assert df.loc[df["well"] == "B11", "OD_background"].iloc[0] == pytest.approx(0.088, abs=0.0002)
+    series = spec["features"]["timeseries"]["series"]
+    assert {"OD", "OD_raw", "YFP", "YFP_raw"} <= set(series["B2"]) and len(series["B2"]["OD"]["t"]) == len(series["B2"]["OD"]["v"])
 
 
 def test_build_refuses_a_figure_with_too_many_colors(tmp_path):

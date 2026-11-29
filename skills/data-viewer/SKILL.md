@@ -43,6 +43,23 @@ Writing the spec: start from the questions the person asked. Give each preset vi
 
 Reading a page back: `read_viewer_data(path)` returns `(DataFrame, spec)`; `python build_viewer.py dump page.html out.csv` writes the table.
 
+## Observables ("Add observable")
+
+Every page has an **Add observable** box in the rail, so the person can make the quantity they want without a rebuild:
+
+| Kind | Needs | Definition | Result |
+|---|---|---|---|
+| `column` | | `{"kind": "column", "name": "rg", "expr": "red_24h / green_24h"}` | A numeric column: on the X/Y menus, in the statistics, the 1 − CDF card and the agent tools |
+| `channel` | `timeseries` | `{"kind": "channel", "name": "RG", "expr": "mScarlet / GFP", "scale": "log"}` | A curve channel, computed point by point on every series that has the channels it reads (others interpolated onto the first one's times); offered in every curve panel |
+| `metric` | `timeseries` | `{"kind": "metric", "name": "lag", "panel": 0, "channel": "OD", "stat": "cross_up", "threshold": 0.2, "t0": 1, "x": "transfer"}` | One number per row from its curve in that panel, as a numeric column. `stat`: `at` (needs `t`), `max`, `min`, `mean`, `t_max`, `cross_up` / `cross_down` (need `threshold`; no value when already past it at the first read). `t0`/`t1` limit the window, `x` is `absolute` or an event of the panel |
+
+Expressions are parsed, never `eval`ed: numbers, names (or `` `any name` `` in backticks), `+ - * / ^`, parentheses, and `log ln log10 log2 exp sqrt abs min max pow asinh`. A missing input or a non-finite result gives a missing value.
+
+- What the person defines is kept in their browser and travels in "Copy as text" and saved views, so a copied view recreates its observables.
+- Put observables that should always be there in `spec["derived"]` (a list of definitions, applied in order, so a later one can use an earlier one). `check_spec` checks names, kinds, channels and expression names at build time. They are marked "page" in the list and cannot be removed in the page.
+- Agents: `window.viewer.add_observable({...})` and `remove_observable({name})`.
+- A module adds its own kinds with `derivedKind(kind, {label, fields, names, apply, remove, after, describe, taken})` (see `timeseries.js`), and hears changes through the `derivedChanged` hook.
+
 ## Modules (optional features)
 
 Switch a module on by naming it in `spec["features"]`; a module not named is not put in the page.

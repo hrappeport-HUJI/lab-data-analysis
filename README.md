@@ -28,7 +28,8 @@ pip install -r requirements.txt
 | `scripts/inspect_reader.py` | Reports which reader was used and what it measured |
 | `scripts/make_plate_map.py` | Writes a plate map from a layout description |
 | `scripts/preview_background.py` | Checks a config and shows what background each well gets |
-| `scripts/build_notebook.py` | Writes an experiment's notebook from its config |
+| `scripts/build_notebook.py` | Writes an experiment's notebook from its config. Figures only with `"figures": true`; its last cell writes the results page |
+| `scripts/build_reader_viewer.py` | Writes `results.html`, the interactive page of an experiment: every well's curves and numbers, filters by plate-map trait, observables added in the page |
 
 To analyze a run, give an agent the `reader-experiment` skill, or follow it yourself. Each notebook prints the commit it ran on, so a result can be traced back to its code.
 
@@ -92,7 +93,7 @@ python -m pytest microscopy/tests plate_reader/tests
 
 ## Data viewer
 
-The [data-viewer skill](skills/data-viewer/SKILL.md) turns any results table into an interactive page: a scatter with histograms on the sides, filters, live statistics, preset and saved views. The page opens by double-click on any computer and can be emailed. Optional modules add links from a point to its source data and a chat box. The skill folder holds the builder, the page and its tests, and can be copied into a skills directory as it is.
+The [data-viewer skill](skills/data-viewer/SKILL.md) turns any results table into an interactive page: a scatter with histograms on the sides, filters, live statistics, preset and saved views. The page opens by double-click on any computer and can be emailed. The person can add observables in the page: a column or a curve channel from an expression such as `red / green`, or a number read off each curve (value at a time, maximum, time to a threshold). Optional modules add curve panels, links from a point to its source data and a chat box. The skill folder holds the builder, the page and its tests, and can be copied into a skills directory as it is.
 
 ```sh
 python skills/data-viewer/build_viewer.py build table.csv spec.json viewer.html

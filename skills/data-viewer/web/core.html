@@ -79,6 +79,8 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
 .excl-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--chip); border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 9px; font-size: 12px; }
 .chip button { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 5px; }
+.dv-fields { display: grid; gap: 4px; }
+.dv-fields .sub-l { margin: 2px 0 0; }
 .foot { font-size: 12px; color: var(--muted); line-height: 1.5; max-width: 110ch; white-space: pre-wrap; margin: 0; }
 /*MODULE_CSS*/
 </style>
@@ -110,6 +112,13 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
       <div class="axis" id="axis-x"></div>
       <div class="axis" id="axis-y"></div>
       <button class="btn" id="swap" type="button">Swap X and Y</button>
+    </fieldset>
+    <fieldset id="derived"><legend>Add observable</legend>
+      <select id="dv-kind" aria-label="Kind of observable"></select>
+      <div id="dv-fields" class="dv-fields"></div>
+      <button class="btn" id="dv-add" type="button">Add</button>
+      <div class="note" id="dv-msg" role="status"></div>
+      <div class="views" id="dv-list"></div>
     </fieldset>
     <fieldset><legend>Points</legend>
       <label><input type="checkbox" id="outliers" checked> Remove far outliers</label>
@@ -184,6 +193,81 @@ const MODULES = [];
 function viewerModule(name, m) { MODULES.push({ name, cfg: (S.features || {})[name] || {}, ...m }); }
 function hook(h, ...args) { for (const m of MODULES) if (m[h]) try { m[h](m.cfg, ...args); } catch (e) { console.error(`module ${m.name}:`, e); } }
 
+// ---------------------------------------------------------------- expressions: parsed into closures, never eval'd
+// Numbers, names (letters, digits, _; or any text in `backticks`), + - * / ^ (or **), parentheses and the functions below.
+// A missing input (null) makes the result missing; so does a result that is not finite (e.g. x / 0).
+const EXPR_FUN = { log: Math.log, ln: Math.log, log10: Math.log10, log2: Math.log2, exp: Math.exp, sqrt: Math.sqrt, abs: Math.abs,
+  min: Math.min, max: Math.max, pow: Math.pow, asinh: Math.asinh };
+function compileExpr(src) {
+  src = String(src ?? ""); const toks = [], re = /\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|`([^`]+)`|(\*\*|[-+*/^(),]))/y;
+  for (let pos = 0; pos < src.length;) { re.lastIndex = pos; const m = re.exec(src);
+    if (!m) { if (/^\s*$/.test(src.slice(pos))) break; throw new Error(`Cannot read "${src.slice(pos).trim()}"`); }
+    pos = re.lastIndex; if (m[1]) toks.push({ t: "num", v: +m[1] }); else if (m[2] || m[3]) toks.push({ t: "name", v: m[2] || m[3] }); else toks.push({ t: "op", v: m[4] === "**" ? "^" : m[4] }); }
+  if (!toks.length) throw new Error("The expression is empty");
+  let i = 0; const vars = new Set(), peek = () => toks[i], isOp = (...v) => peek() && peek().t === "op" && v.includes(peek().v);
+  const eat = v => { if (!isOp(v)) throw new Error(`Expected "${v}"${peek() ? ` before "${peek().v}"` : " at the end"}`); i++; };
+  const bin = (a, b, f) => g => { const x = a(g); if (x == null) return null; const y = b(g); return y == null ? null : f(x, y); };
+  const expr = () => { let a = term(); while (isOp("+", "-")) { const o = toks[i++].v, b = term(); a = bin(a, b, o === "+" ? (x, y) => x + y : (x, y) => x - y); } return a; };
+  const term = () => { let a = unary(); while (isOp("*", "/")) { const o = toks[i++].v, b = unary(); a = bin(a, b, o === "*" ? (x, y) => x * y : (x, y) => x / y); } return a; };
+  const unary = () => { if (isOp("-", "+")) { const o = toks[i++].v, a = unary(); return o === "-" ? g => { const x = a(g); return x == null ? null : -x; } : a; } return power(); };
+  const power = () => { const a = atom(); if (isOp("^")) { i++; return bin(a, unary(), Math.pow); } return a; };
+  const atom = () => { const t = toks[i++]; if (!t) throw new Error("The expression ends too early");
+    if (t.t === "num") return () => t.v;
+    if (t.t === "name" && isOp("(")) { const f = EXPR_FUN[t.v]; if (!f) throw new Error(`Unknown function ${t.v}(); available: ${Object.keys(EXPR_FUN).join(", ")}`);
+      i++; const args = []; if (!isOp(")")) { args.push(expr()); while (isOp(",")) { i++; args.push(expr()); } } eat(")");
+      return g => { const v = args.map(a => a(g)); return v.some(x => x == null) ? null : f(...v); }; }
+    if (t.t === "name") { vars.add(t.v); return g => g(t.v); }
+    if (t.v === "(") { const a = expr(); eat(")"); return a; }
+    throw new Error(`Unexpected "${t.v}"`); };
+  const root = expr(); if (i < toks.length) throw new Error(`Unexpected "${toks[i].v}"`);
+  return { vars: [...vars], eval: g => { const v = root(g); return v == null || !isFinite(v) ? null : v; } };
+}
+
+// ---------------------------------------------------------------- derived observables ("Add observable")
+// A kind turns a definition {kind, name, ...} into new data. Core has "column" (an expression over numeric columns);
+// modules add their own through derivedKind(), e.g. timeseries adds curve channels and per-row numbers from curves.
+// Definitions come from spec.derived (fixed) and from the viewer (kept in this browser and in copied views).
+const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const DERIVED = { kinds: {}, items: [], ready: false, loadErrors: [] };
+function derivedKind(kind, k) { DERIVED.kinds[kind] = k; }
+function addNumberColumn(name, values, meta) {
+  COLS[name] = { kind: "number", ...meta, derived: true }; if (!NUM.includes(name)) NUM.push(name);
+  B.data[name] = values; ROWS.forEach((r, i) => r[name] = values[i]);
+}
+function dropColumn(name) {
+  delete COLS[name]; const k = NUM.indexOf(name); if (k >= 0) NUM.splice(k, 1); delete B.data[name]; ROWS.forEach(r => delete r[name]);
+  for (const a of ["x", "y"]) if (state[a] === name) { state[a] = NUM.find(n => n !== state[a === "x" ? "y" : "x"]) || NUM[0]; state.scale[a] = "linear"; state.lim[a] = [null, null]; }
+}
+const derivedNamed = n => DERIVED.items.find(it => it.def.name === n);
+const nameTaken = n => !!COLS[n] || !!derivedNamed(n) || Object.values(DERIVED.kinds).some(k => k.taken && k.taken(n));
+function defineDerived(def, fromSpec = false) {
+  const k = DERIVED.kinds[def.kind]; if (!k) throw new Error(`Unknown kind "${def.kind}"; available: ${Object.keys(DERIVED.kinds).join(", ")}`);
+  if (!NAME_RE.test(def.name || "")) throw new Error("Give a name: letters, digits and _, not starting with a digit");
+  if (nameTaken(def.name)) throw new Error(`The name ${def.name} is already used`);
+  k.apply(def); DERIVED.items.push({ def: { ...def }, fromSpec });
+}
+function removeDerived(name) { const it = derivedNamed(name); if (!it) return; DERIVED.kinds[it.def.kind].remove(it.def); DERIVED.items.splice(DERIVED.items.indexOf(it), 1); }
+const userDerived = () => DERIVED.items.filter(it => !it.fromSpec).map(it => it.def);
+const saveDerived = () => { try { localStorage.setItem(STORE + ":derived", JSON.stringify(userDerived())); } catch (e) {} };
+const describeDerived = d => (DERIVED.kinds[d.kind]?.describe || (x => `${x.name} = ${x.expr}`))(d);
+function loadDerived() {
+  DERIVED.ready = true;
+  for (const d of S.derived || []) try { defineDerived(d, true); } catch (e) { DERIVED.loadErrors.push(`${d.name}: ${e.message}`); }
+  let mine = []; try { mine = JSON.parse(localStorage.getItem(STORE + ":derived") || "[]"); } catch (e) {}
+  for (const d of mine) try { defineDerived(d); } catch (e) { DERIVED.loadErrors.push(`${d.name}: ${e.message}`); }
+}
+derivedKind("column", { label: "Column from an expression",
+  fields: [{ key: "expr", label: "Expression", type: "text", placeholder: "e.g. red / green" }],
+  names: () => NUM,
+  apply(def) { const c = compileExpr(def.expr);
+    for (const v of c.vars) { if (!COLS[v]) throw new Error(`Unknown column ${v}`); if (COLS[v].kind === "category") throw new Error(`${v} is a category, not a number`); }
+    addNumberColumn(def.name, ROWS.map(r => c.eval(n => ok(r[n]) ? r[n] : null)),
+      { label: def.label || `${def.name} = ${def.expr}`, short: def.name, description: `Defined in the viewer: ${def.expr}`, scale: def.scale,
+        missing: "an input is missing, or the result is not a finite number" }); },
+  remove(def) { dropColumn(def.name); },
+  after(def) { applyView({ y: def.name }); },
+  describe: d => `${d.name} = ${d.expr}` });
+
 // ---------------------------------------------------------------- state
 const first = (S.views || [])[0] || {};
 const state = { x: first.x || NUM[0], y: first.y || NUM[1] || NUM[0], scale: { x: "linear", y: "linear" }, lim: { x: [null, null], y: [null, null] },
@@ -194,6 +278,10 @@ try { JSON.parse(localStorage.getItem(STORE + ":excluded") || "[]").forEach(k =>
 const saveExcluded = () => { try { localStorage.setItem(STORE + ":excluded", JSON.stringify([...state.excluded])); } catch (e) {} };
 
 function applyView(v) {
+  if (DERIVED.ready && Array.isArray(v.derived)) {  // a copied or saved view carries the observables it uses
+    let added = false; for (const d of v.derived) if (!derivedNamed(d.name)) try { defineDerived(d); added = true; } catch (e) { console.warn("view observable", d.name, e); }
+    if (added) { saveDerived(); derivedControls(); }
+  }
   if (v.x && COLS[v.x]) { state.x = v.x; state.scale.x = v.x_scale || COLS[v.x].scale || "linear"; state.lim.x = v.x_limits ? [...v.x_limits] : [null, null]; }
   if (v.y && COLS[v.y]) { state.y = v.y; state.scale.y = v.y_scale || COLS[v.y].scale || "linear"; state.lim.y = v.y_limits ? [...v.y_limits] : [null, null]; }
   if (v.color_by && COLS[v.color_by]) state.colorBy = v.color_by;
@@ -207,7 +295,7 @@ function viewOf() {
   return { x: state.x, y: state.y, x_scale: state.scale.x, y_scale: state.scale.y,
     x_limits: state.lim.x.some(v => v != null) ? state.lim.x : undefined, y_limits: state.lim.y.some(v => v != null) ? state.lim.y : undefined,
     color_by: state.colorBy, split_by: state.splitBy || null, split_style: state.splitStyle, filters: Object.fromEntries(Object.entries(state.filters).map(([c, s]) => [c, [...s]])),
-    outliers: state.outliers, band: state.band, hist: state.hist };
+    outliers: state.outliers, band: state.band, hist: state.hist, ...(userDerived().length ? { derived: userDerived() } : {}) };
 }
 applyView(first);
 
@@ -510,16 +598,7 @@ function buildControls() {
   const sbs = document.getElementById("splitby"); sbs.innerHTML = `<option value="">(none)</option>` + CAT.map(c => `<option value="${c}">${L(c)}</option>`).join("");
   sbs.onchange = () => { state.splitBy = sbs.value === state.colorBy ? "" : sbs.value; draw(); };
   document.querySelectorAll("[data-split]").forEach(b => b.onclick = () => { state.splitStyle = b.dataset.split; draw(); });
-  for (const axis of ["x", "y"]) {
-    const el = document.getElementById(`axis-${axis}`);
-    el.innerHTML = `<label for="v-${axis}" style="font-weight:600">${axis.toUpperCase()} axis</label>
-      <select id="v-${axis}">${NUM.map(k => `<option value="${k}">${L(k)}</option>`).join("")}</select>
-      <div class="seg" role="group" aria-label="${axis} scale"><button type="button" data-scale="linear">Linear</button><button type="button" data-scale="log">Symmetric log</button></div>
-      <div class="row2"><input type="number" id="min-${axis}" placeholder="min (auto)" aria-label="${axis} minimum"><input type="number" id="max-${axis}" placeholder="max (auto)" aria-label="${axis} maximum"></div>`;
-    el.querySelector("select").onchange = e => { applyView({ [axis]: e.target.value }); draw(); };
-    el.querySelectorAll("[data-scale]").forEach(b => b.onclick = () => { state.scale[axis] = b.dataset.scale; draw(); });
-    ["min", "max"].forEach((m, k) => document.getElementById(`${m}-${axis}`).onchange = e => { state.lim[axis][k] = e.target.value === "" ? null : +e.target.value; draw(); });
-  }
+  buildAxes(); buildDerivedUI();
   document.getElementById("swap").onclick = () => { [state.x, state.y] = [state.y, state.x]; [state.scale.x, state.scale.y] = [state.scale.y, state.scale.x]; [state.lim.x, state.lim.y] = [state.lim.y, state.lim.x]; draw(); };
   const bind = (id, k, num) => { const el = document.getElementById(id); el.onchange = () => { state[k] = num ? +el.value : el.checked; draw(); }; };
   bind("outliers", "outliers"); bind("fence", "fence", true); bind("band", "band"); bind("limfilter", "limfilter"); bind("showexcl", "showexcl"); bind("trend", "trend"); bind("bins", "bins", true);
@@ -533,6 +612,67 @@ function buildControls() {
     setTimeout(() => e.target.textContent = "Copy as text", 1500); };
   renderMyViews();
 }
+function buildAxes() {
+  for (const axis of ["x", "y"]) {
+    const el = document.getElementById(`axis-${axis}`);
+    el.innerHTML = `<label for="v-${axis}" style="font-weight:600">${axis.toUpperCase()} axis</label>
+      <select id="v-${axis}">${NUM.map(k => `<option value="${k}">${L(k)}</option>`).join("")}</select>
+      <div class="seg" role="group" aria-label="${axis} scale"><button type="button" data-scale="linear">Linear</button><button type="button" data-scale="log">Symmetric log</button></div>
+      <div class="row2"><input type="number" id="min-${axis}" placeholder="min (auto)" aria-label="${axis} minimum"><input type="number" id="max-${axis}" placeholder="max (auto)" aria-label="${axis} maximum"></div>`;
+    el.querySelector("select").onchange = e => { applyView({ [axis]: e.target.value }); draw(); };
+    el.querySelectorAll("[data-scale]").forEach(b => b.onclick = () => { state.scale[axis] = b.dataset.scale; draw(); });
+    ["min", "max"].forEach((m, k) => document.getElementById(`${m}-${axis}`).onchange = e => { state.lim[axis][k] = e.target.value === "" ? null : +e.target.value; draw(); });
+  }
+}
+// "Add observable" box: a form per kind (name + the kind's fields), and the list of defined observables.
+let dvDraft = {};
+function buildDerivedUI() {
+  const sel = document.getElementById("dv-kind"), box = document.getElementById("dv-fields"), msg = document.getElementById("dv-msg");
+  sel.replaceChildren(...Object.entries(DERIVED.kinds).map(([k, d]) => new Option(d.label, k)));
+  const fieldsOf = kind => [{ key: "name", label: "Name", type: "text", placeholder: "new_name" }, ...DERIVED.kinds[kind].fields].filter(f => !f.show || f.show(dvDraft));
+  const render = () => {
+    const kind = sel.value; if (dvDraft.kind !== kind) dvDraft = { kind, name: dvDraft.name || "" }; box.replaceChildren();
+    for (const f of fieldsOf(kind)) {
+      const lab = document.createElement("span"); lab.className = "sub-l"; lab.textContent = f.label; let el;
+      if (f.type === "select") {
+        const opts = typeof f.options === "function" ? f.options(dvDraft) : f.options; el = document.createElement("select");
+        el.replaceChildren(...opts.map(([v, t]) => new Option(t, v)));
+        if (!opts.some(o => String(o[0]) === String(dvDraft[f.key]))) dvDraft[f.key] = opts.length ? String(opts[0][0]) : "";
+        el.value = dvDraft[f.key]; el.onchange = () => { dvDraft[f.key] = el.value; render(); };
+      } else {
+        el = document.createElement("input"); el.type = f.type === "number" ? "number" : "text"; if (f.type === "number") el.step = "any";
+        el.placeholder = f.placeholder || ""; el.value = dvDraft[f.key] ?? ""; el.oninput = () => { dvDraft[f.key] = el.value; };
+        el.onkeydown = e => { if (e.key === "Enter") document.getElementById("dv-add").click(); };
+      }
+      el.setAttribute("aria-label", f.label); box.append(lab, el);
+    }
+    const names = DERIVED.kinds[kind].names?.(dvDraft);
+    if (names) { const h = document.createElement("p"); h.className = "hint";
+      h.textContent = `Names: ${names.join(", ")}. Operators + − * / ^ and ( ); functions ${Object.keys(EXPR_FUN).join(", ")}. A name with other characters goes in \`backticks\`.`; box.append(h); }
+  };
+  sel.onchange = render; render();
+  document.getElementById("dv-add").onclick = () => {
+    const def = { kind: sel.value };
+    for (const f of fieldsOf(sel.value)) { const v = dvDraft[f.key]; def[f.key] = f.type === "number" ? (v === "" || v == null ? null : +v) : (typeof v === "string" ? v.trim() : v); }
+    try { defineDerived(def); } catch (e) { msg.textContent = e.message; return; }
+    msg.textContent = ""; saveDerived(); dvDraft = { kind: sel.value }; render(); derivedControls(); DERIVED.kinds[def.kind].after?.(def); draw();
+  };
+  msg.textContent = DERIVED.loadErrors.length ? "Not recreated: " + DERIVED.loadErrors.join("; ") : "";
+  renderDerivedList();
+}
+function renderDerivedList() {
+  const box = document.getElementById("dv-list"); box.replaceChildren();
+  for (const it of DERIVED.items) {
+    const c = document.createElement("span"); c.className = "chip"; c.title = describeDerived(it.def) + (it.fromSpec ? " (part of this page)" : "");
+    c.append(document.createTextNode(it.def.name));
+    if (it.fromSpec) { const s = document.createElement("span"); s.className = "count"; s.textContent = "page"; s.style.paddingRight = "6px"; c.append(s); }
+    else { const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.setAttribute("aria-label", "Remove " + it.def.name);
+      x.onclick = () => { removeDerived(it.def.name); saveDerived(); derivedControls(); draw(); }; c.append(x); }
+    box.append(c);
+  }
+}
+// After observables change: menus that list columns or channels are rebuilt, and modules hear it.
+function derivedControls() { if (!document.getElementById("v-x")) return; buildAxes(); renderDerivedList(); hook("derivedChanged"); }
 const myViews = () => { try { return JSON.parse(localStorage.getItem(STORE + ":views") || "[]"); } catch (e) { return []; } };
 function renderMyViews() {
   const box = document.getElementById("myviews"); box.innerHTML = ""; const mine = myViews();
@@ -645,6 +785,19 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } }, where: WHERE, restore: { type: "boolean" } } },
     execute: i => { const ids = new Set(i.ids || []); const rs = i.where && i.where.length ? rowsWhere(i.where) : ROWS.filter(r => ids.has(r.id)); let n = 0;
       rs.forEach(r => { if (i.restore ? state.excluded.delete(r.id) : !state.excluded.has(r.id) && state.excluded.add(r.id)) n++; }); saveExcluded(); draw(); return { changed: n, removed_total: state.excluded.size }; } },
+  { name: "add_observable", description: "Define a new observable, as the page's 'Add observable' box does; it is kept in this browser. "
+      + "kind 'column': {name, expr} where expr is an expression over numeric columns (e.g. 'red / green', 'log10(a) - b'); the result is a numeric column. "
+      + "With the timeseries feature also: kind 'channel': {name, expr, scale} over curve channels, computed point by point on every curve (other channels are interpolated onto the first one's times); "
+      + "kind 'metric': {name, panel (index of a curve panel), channel, stat ('at'|'max'|'min'|'mean'|'t_max'|'cross_up'|'cross_down'), t (for 'at'), threshold (for cross_*), t0, t1 (window, optional), x ('absolute' or an event of the panel)}: one number per row from its curve, as a numeric column. "
+      + "Expressions: + - * / ^, parentheses, numbers, names (or `any name` in backticks), functions log ln log10 log2 exp sqrt abs min max pow asinh.",
+    inputSchema: { type: "object", properties: { kind: { type: "string" }, name: { type: "string" }, expr: { type: "string" }, scale: { type: "string" }, panel: {}, channel: { type: "string" },
+      stat: { type: "string" }, t: { type: "number" }, threshold: { type: "number" }, t0: { type: "number" }, t1: { type: "number" }, x: { type: "string" } }, required: ["kind", "name"] },
+    execute: i => { defineDerived({ ...i }); saveDerived(); derivedControls(); draw(); const c = COLS[i.name];
+      return { added: i.name, kind: i.kind, ...(c ? { column: { label: c.label, n: B.data[i.name].filter(ok).length } } : {}) }; } },
+  { name: "remove_observable", description: "Remove an observable defined in the viewer (not one that is part of the page).",
+    inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+    execute: i => { const it = derivedNamed(i.name); if (!it) throw new Error(`No observable ${i.name}`); if (it.fromSpec) throw new Error(`${i.name} is part of the page`);
+      removeDerived(i.name); saveDerived(); derivedControls(); draw(); return { removed: i.name }; } },
 ];
 // Same tools for any agent driving the page in a browser: window.viewer.query_rows({...}) etc.
 window.viewer = Object.fromEntries(TOOLS.map(t => [t.name, (input = {}) => t.execute(input)]));
@@ -652,6 +805,7 @@ window.viewer.tools = TOOLS.map(({ name, description, inputSchema }) => ({ name,
 
 /*MODULE_JS*/
 
+loadDerived(); applyView(first);  // observables first (modules have registered their kinds by now), so preset views can use them
 buildControls(); draw(); bindPlot(); hook("init");
 const mq = window.matchMedia("(prefers-color-scheme: dark)"); mq.addEventListener && mq.addEventListener("change", draw);
 new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });

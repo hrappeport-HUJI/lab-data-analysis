@@ -9,11 +9,19 @@
 //   show: [0, 1, 2],   // panels shown at first (indices into panels), each a separate subplot
 //   max_panels: 6,
 // }
+// Observables (core "Add observable" box) from this module:
+//   kind "channel": {name, expr, scale}: a new curve channel, an expression over channels evaluated point by point on every
+//     series that has all of them (other channels interpolated onto the first one's times). Offered in every panel.
+//   kind "metric": {name, panel, channel, stat, t, threshold, t0, t1, x}: one number per row from its curve in that panel
+//     (value at T, max, min, mean, time of max, first rise to / fall to a threshold, optionally in a window [t0, t1]),
+//     added as a numeric column so it can go on the scatter axes and into the statistics.
 const TS = { cfg: null, choice: [], n: 0, fade: true };
-TS.def = k => TS.cfg.panels[k];
-TS.channelsOf = def => (def.channels && def.channels.length ? def.channels : Object.keys(TS.cfg.channels || {}));
+const TSC = () => (S.features || {}).timeseries || {};  // the same object as TS.cfg, usable before init
+TS.def = k => TSC().panels[k];
+TS.channelsOf = def => { const all = Object.keys(TSC().channels || {}), base = def.channels && def.channels.length ? def.channels : all;
+  return [...base, ...all.filter(k => TSC().channels[k].derived && !base.includes(k))]; };
 TS.defaultChoice = k => { const d = TS.def(k), ch = TS.channelsOf(d);
-  return { panel: k, channel: d.channel && ch.includes(d.channel) ? d.channel : ch[0], x: d.x || "absolute", scale: d.scale || (TS.cfg.channels[d.channel || ch[0]] || {}).scale || "linear" }; };
+  return { panel: k, channel: d.channel && ch.includes(d.channel) ? d.channel : ch[0], x: d.x || "absolute", scale: d.scale || ((TSC().channels || {})[d.channel || ch[0]] || {}).scale || "linear" }; };
 TS.store = () => STORE + ":timeseries";
 TS.save = () => { try { localStorage.setItem(TS.store(), JSON.stringify({ choice: TS.choice, n: TS.n, fade: TS.fade })); } catch (e) {} };
 
@@ -25,7 +33,7 @@ TS.init = cfg => {
   TS.choice = Array.from({ length: max }, (_, i) => TS.defaultChoice(show[i] ?? i % P.length));
   TS.n = show.length;
   try { const s = JSON.parse(localStorage.getItem(TS.store()) || "null");
-    if (s && Array.isArray(s.choice)) { s.choice.forEach((c, i) => { if (i < max && P[c.panel]) TS.choice[i] = { ...TS.defaultChoice(c.panel), ...c }; }); TS.n = Math.max(1, Math.min(max, s.n | 0 || TS.n)); TS.fade = s.fade !== false; } } catch (e) {}
+    if (s && Array.isArray(s.choice)) { s.choice.forEach((c, i) => { if (i < max && P[c.panel]) TS.choice[i] = TS.channelsOf(P[c.panel]).includes(c.channel) ? { ...TS.defaultChoice(c.panel), ...c } : TS.defaultChoice(c.panel); }); TS.n = Math.max(1, Math.min(max, s.n | 0 || TS.n)); TS.fade = s.fade !== false; } } catch (e) {}
   const nsel = document.getElementById("ts-n");
   nsel.innerHTML = Array.from({ length: max }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join("");
   nsel.onchange = () => { TS.n = +nsel.value; TS.save(); TS.controls(); TS.draw(); };
@@ -94,7 +102,99 @@ TS.draw = () => {
   Plotly.react("ts-plot", traces, layout, { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"], toImageButtonOptions: { format: "svg", filename: "curves" } });
 };
 
+// ---------------------------------------------------------------- observables
+// Values of series s on the times t: s.v itself when the times are the same, otherwise linear interpolation (null outside s).
+TS.alignTo = (s, t) => {
+  if (s.t === t || (s.t.length === t.length && s.t.every((x, j) => x === t[j]))) return s.v;
+  const st = s.t, last = st.length - 1;
+  return t.map(x => { if (!(x >= st[0] && x <= st[last])) return null; let lo = 0, hi = last;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (st[m] <= x) lo = m; else hi = m; }
+    const a = s.v[lo], b = s.v[hi]; if (a == null || b == null) return null; const dt = st[hi] - st[lo]; return dt ? a + (b - a) * (x - st[lo]) / dt : a; });
+};
+// One number from a curve (t already shifted to the chosen time axis). Reads with no value are skipped.
+TS.STATS = { at: "value at T", max: "maximum", min: "minimum", mean: "mean", t_max: "time of the maximum",
+  cross_up: "first time rising to the threshold", cross_down: "first time falling to the threshold" };
+TS.metric = (t, v, d) => {
+  const good = j => v[j] != null && isFinite(v[j]);
+  if (d.stat === "at") { for (let j = 1; j < t.length; j++) if (t[j - 1] <= d.t && d.t <= t[j]) {
+      if (!good(j - 1) || !good(j)) return good(j - 1) ? v[j - 1] : good(j) ? v[j] : null;
+      return t[j] === t[j - 1] ? v[j] : v[j - 1] + (v[j] - v[j - 1]) * (d.t - t[j - 1]) / (t[j] - t[j - 1]); }
+    return null; }
+  const lo = d.t0 != null && isFinite(d.t0) ? d.t0 : -Infinity, hi = d.t1 != null && isFinite(d.t1) ? d.t1 : Infinity, idx = [];
+  for (let j = 0; j < t.length; j++) if (t[j] >= lo && t[j] <= hi && good(j)) idx.push(j);
+  if (!idx.length) return null;
+  if (d.stat === "max" || d.stat === "t_max") { let b = idx[0]; for (const j of idx) if (v[j] > v[b]) b = j; return d.stat === "max" ? v[b] : t[b]; }
+  if (d.stat === "min") { let b = idx[0]; for (const j of idx) if (v[j] < v[b]) b = j; return v[b]; }
+  if (d.stat === "mean") return mean(idx.map(j => v[j]));
+  // cross_up / cross_down: the first read at or past the threshold, interpolated with the read before it.
+  // A curve already past the threshold at its first read in the window gets no value (the crossing happened before).
+  const up = d.stat === "cross_up", th = d.threshold;
+  for (let k = 0; k < idx.length; k++) { const j = idx[k]; if (up ? v[j] < th : v[j] > th) continue;
+    if (k === 0) return null; const i0 = idx[k - 1]; return v[j] === v[i0] ? t[j] : t[i0] + (th - v[i0]) * (t[j] - t[i0]) / (v[j] - v[i0]); }
+  return null;
+};
+const tsPanelOpts = () => (TSC().panels || []).map((p, k) => [String(k), p.name]);
+const tsPanelOf = d => (TSC().panels || [])[+(d.panel ?? 0)] || null;
+derivedKind("channel", { label: "Curve channel from an expression",
+  fields: [{ key: "expr", label: "Expression", type: "text", placeholder: "e.g. red / green" },
+           { key: "scale", label: "Y scale at first", type: "select", options: [["linear", "Linear"], ["log", "Log"]] }],
+  names: () => Object.keys(TSC().channels || {}),
+  taken: n => !!(TSC().channels || {})[n],
+  apply(def) {
+    const cfg = TSC(), chans = cfg.channels || {}, c = compileExpr(def.expr);
+    if (!c.vars.length) throw new Error("Use at least one channel");
+    for (const v of c.vars) if (!chans[v]) throw new Error(`Unknown channel ${v}; channels: ${Object.keys(chans).join(", ")}`);
+    let made = 0;
+    for (const s of Object.values(cfg.series || {})) {
+      if (!c.vars.every(v => s[v])) continue;
+      const t = s[c.vars[0]].t, cols = Object.fromEntries(c.vars.map(v => [v, TS.alignTo(s[v], t)]));
+      s[def.name] = { t, v: t.map((_, j) => c.eval(n => { const a = cols[n][j]; return a == null || !isFinite(a) ? null : a; })) }; made++;
+    }
+    if (!made) throw new Error("No curve has all of these channels");
+    chans[def.name] = { label: def.label || `${def.name} = ${def.expr}`, scale: def.scale === "log" ? "log" : "linear", derived: true }; cfg.channels = chans;
+  },
+  remove(def) {
+    const cfg = TSC(); for (const s of Object.values(cfg.series || {})) delete s[def.name]; delete (cfg.channels || {})[def.name];
+    TS.choice.forEach((c, i) => { if (c.channel === def.name) TS.choice[i] = TS.defaultChoice(c.panel); }); TS.save();
+  },
+  after(def) { if (!TS.cfg || !TS.n) return; const c = TS.choice[TS.n - 1]; c.channel = def.name; c.scale = def.scale === "log" ? "log" : "linear"; TS.save(); TS.controls(); },
+  describe: d => `${d.name} = ${d.expr} (curve channel)` });
+derivedKind("metric", { label: "Number from a curve (one per row)",
+  fields: [
+    { key: "panel", label: "Curves", type: "select", options: tsPanelOpts },
+    { key: "channel", label: "Measurement", type: "select", options: d => { const p = tsPanelOf(d); return p ? TS.channelsOf(p).map(k => [k, (TSC().channels[k] || {}).label || k]) : []; } },
+    { key: "stat", label: "Number", type: "select", options: Object.entries(TS.STATS).map(([k, v]) => [k, v[0].toUpperCase() + v.slice(1)]) },
+    { key: "t", label: "T (h)", type: "number", show: d => (d.stat || "at") === "at" },
+    { key: "threshold", label: "Threshold", type: "number", show: d => /^cross/.test(d.stat || "") },
+    { key: "t0", label: "From (h; blank: first read)", type: "number", placeholder: "first read", show: d => (d.stat || "at") !== "at" },
+    { key: "t1", label: "To (h; blank: last read)", type: "number", placeholder: "last read", show: d => (d.stat || "at") !== "at" },
+    { key: "x", label: "Time axis", type: "select", options: d => { const p = tsPanelOf(d) || {};
+      return [["absolute", TSC().time_label || "Time (h)"], ...Object.keys(p.events || {}).map(e => [e, `Hours since ${e}`])]; } } ],
+  apply(def) {
+    const cfg = TSC(), p = tsPanelOf(def); if (!p) throw new Error("No such curve panel");
+    if (!(cfg.channels || {})[def.channel]) throw new Error(`Unknown channel ${def.channel}`);
+    if (!TS.STATS[def.stat]) throw new Error(`stat must be one of ${Object.keys(TS.STATS).join(", ")}`);
+    if (def.stat === "at" && !ok(def.t)) throw new Error("Give the time T");
+    if (/^cross/.test(def.stat) && !ok(def.threshold)) throw new Error("Give the threshold");
+    const ev = def.x && def.x !== "absolute" ? (p.events || {})[def.x] : null;
+    if (def.x && def.x !== "absolute" && !ev) throw new Error(`Unknown event ${def.x}`);
+    const vals = ROWS.map(r => { const s = ((cfg.series || {})[r[p.series_col]] || {})[def.channel]; if (!s) return null;
+      const off = ev ? r[ev] : 0; if (!ok(off)) return null; const v = TS.metric(s.t.map(x => x - off), s.v, def); return ok(v) ? v : null; });
+    if (!vals.some(ok)) throw new Error("No row gets a value; check the time, threshold or window");
+    const timeLike = def.stat === "t_max" || /^cross/.test(def.stat);
+    addNumberColumn(def.name, vals, { label: def.label || `${def.name}: ${TS.describeMetric(def)}`, short: def.name, description: `Defined in the viewer: ${TS.describeMetric(def)}`,
+      missing: /^cross/.test(def.stat) ? "already past the threshold at the first read, or never reaches it (in the window)" : "no curve, or no reads at that time / in the window",
+      ...(timeLike ? {} : { scale: (cfg.channels[def.channel] || {}).scale }) });
+  },
+  remove(def) { dropColumn(def.name); },
+  after(def) { applyView({ y: def.name }); },
+  describe: d => `${d.name}: ${TS.describeMetric(d)}` });
+TS.describeMetric = d => { const ch = (TSC().channels[d.channel] || {}).label || d.channel, unit = d.x && d.x !== "absolute" ? ` h since ${d.x}` : " h";
+  const win = d.t0 != null || d.t1 != null ? ` between ${d.t0 ?? "start"} and ${d.t1 ?? "end"}${unit}` : "";
+  return d.stat === "at" ? `${ch} at ${d.t}${unit}` : /^cross/.test(d.stat) ? `${TS.STATS[d.stat]} ${d.threshold} of ${ch}${win} (${unit.trim()})` : `${TS.STATS[d.stat]} of ${ch}${win}`; };
+
 viewerModule("timeseries", {
   init(cfg) { TS.init(cfg); },
   drawn() { TS.draw(); },
+  derivedChanged() { if (TS.cfg && (TS.cfg.panels || []).length) { TS.choice.forEach((c, i) => { if (!TS.channelsOf(TS.def(c.panel)).includes(c.channel)) TS.choice[i] = TS.defaultChoice(c.panel); }); TS.controls(); } },
 });
