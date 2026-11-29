@@ -85,6 +85,77 @@ def label_image(project, run_id, node):
     return _labels(str(path), stat.st_mtime_ns, stat.st_size)
 
 
+FAILURE_TAGS = (
+    "over_seg",
+    "under_seg",
+    "drift_slip",
+    "premature_contact",
+    "false_division",
+    "missed_division",
+    "focus_blur",
+    "pi_artifact",
+    "wrong_founder_init",
+)
+_FAILURE_TAG_SET = frozenset(FAILURE_TAGS)
+PI_OVERRIDES = ("positive", "negative", "ambiguous", "missing")
+_PI_OVERRIDE_SET = frozenset(PI_OVERRIDES)
+
+
+def _normalize_event_metadata(op):
+    """Validate optional structured review fields on a set_event operation."""
+    clean = copy.deepcopy(op)
+    tags = clean.get("failure_tags")
+    if tags is not None:
+        if not isinstance(tags, list) or any(
+            not isinstance(t, str) or t not in _FAILURE_TAG_SET for t in tags
+        ):
+            raise ValueError(
+                f"failure_tags must be a list of known tags: {', '.join(FAILURE_TAGS)}"
+            )
+        clean["failure_tags"] = list(dict.fromkeys(tags))
+    primary = clean.get("primary_tag")
+    if primary is not None:
+        if not isinstance(primary, str) or primary not in _FAILURE_TAG_SET:
+            raise ValueError(
+                f"primary_tag must be one of: {', '.join(FAILURE_TAGS)}"
+            )
+        if clean.get("failure_tags") is None:
+            clean["failure_tags"] = [primary]
+        elif primary not in clean["failure_tags"]:
+            clean["failure_tags"] = [primary, *clean["failure_tags"]]
+    elif clean.get("failure_tags"):
+        clean["primary_tag"] = clean["failure_tags"][0]
+
+    doublet = clean.get("doublet_override")
+    if doublet is not None and type(doublet) is not bool:
+        raise ValueError("doublet_override must be true, false, or null")
+
+    pi_override = clean.get("pi_override")
+    if pi_override is not None and (
+        not isinstance(pi_override, str) or pi_override not in _PI_OVERRIDE_SET
+    ):
+        raise ValueError(
+            f"pi_override must be one of: {', '.join(PI_OVERRIDES)}"
+        )
+
+    for key, limit in (
+        ("exclude_reason", 200),
+        ("note", 2000),
+        ("confidence", 100),
+        ("actor", 120),
+        ("source_viewer", 60),
+    ):
+        val = clean.get(key)
+        if val is not None:
+            if not isinstance(val, str):
+                raise ValueError(f"{key} must be a string")
+            val = val.strip()
+            if len(val) > limit:
+                raise ValueError(f"{key} exceeds maximum length ({limit})")
+            clean[key] = val
+    return clean
+
+
 # Operations that change the run's observations, edges or founders in place. Only these need a private
 # deep copy of the run; event decisions, quality flags and measurement frames are kept in new containers.
 STRUCTURAL_OPERATIONS = {"set_mask", "split_founder", "add_observation", "set_links"}
@@ -156,7 +227,7 @@ def materialize(project, run_id, operations):
                 raise ValueError(
                     "Delayed-start founder cannot establish full-window absence of division"
                 )
-            data["event_overrides"][fid] = copy.deepcopy(op)
+            data["event_overrides"][fid] = _normalize_event_metadata(op)
         elif kind in {"set_mask", "add_observation"}:
             oid = op["observation_id"]
             if kind == "add_observation":

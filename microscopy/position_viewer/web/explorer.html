@@ -89,6 +89,14 @@ td.name { font-family: var(--sans); font-size: 12px; }
 .cdf-head select { width: auto; }
 #cdf-plot { width: 100%; height: 400px; }
 .cdf-ax { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.review-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 12px; margin-bottom: 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 7px; font-size: 12px; }
+.review-bar[hidden] { display: none; }
+.review-stat { color: var(--muted); font-variant-numeric: tabular-nums; }
+.review-stat b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+.review-pareto { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); }
+.review-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+  background: var(--chip); border: 1px solid var(--line); color: var(--ink); font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -107,6 +115,17 @@ td.name { font-family: var(--sans); font-size: 12px; }
     <button class="btn" id="scroll-top" type="button" title="Scroll back up to microscopy viewer">↑ Microscopy</button>
   </div>
 </header>
+
+<section class="review-bar" id="review-bar" aria-label="Review status and mode" hidden>
+  <div class="seg" id="review-mode-seg" role="group" aria-label="Review dataset mode">
+    <button type="button" data-review-mode="adjudicated" aria-pressed="true">Adjudicated</button>
+    <button type="button" data-review-mode="raw" aria-pressed="false">Raw automated</button>
+    <button type="button" data-review-mode="reviewed_only" aria-pressed="false">Reviewed only</button>
+  </div>
+  <span class="review-stat" id="review-coverage"></span>
+  <span class="review-stat" id="review-agreement"></span>
+  <div class="review-pareto" id="review-pareto"></div>
+</section>
 
 <div id="empty-state" class="card empty-state" hidden></div>
 
@@ -213,22 +232,71 @@ function reportHeight() {
 
 document.getElementById("scroll-top").onclick = () => postToParent({ type: "explorer:scroll-top" });
 
+let currentReviewMode = "adjudicated";
+let activeController = null;
+let explorerLoadSeq = 0;
+
+function renderReviewBar(summary) {
+  const bar = document.getElementById("review-bar");
+  if (!bar) return;
+  if (!summary || (!summary.review_enabled && !(summary.n_reviewed > 0))) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  currentReviewMode = summary.mode || currentReviewMode;
+  document.querySelectorAll("[data-review-mode]").forEach(btn => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.reviewMode === currentReviewMode));
+  });
+  const cov = document.getElementById("review-coverage");
+  cov.innerHTML = `Reviewed <b>${summary.n_reviewed} / ${summary.n_total}</b> (${summary.coverage_pct ?? 0}%)`;
+  const agr = document.getElementById("review-agreement");
+  if (summary.agreement_pct != null && summary.n_comparable > 0) {
+    agr.innerHTML = `Agreement <b>${summary.agreement_pct}%</b> (${summary.n_agreed}/${summary.n_comparable})`;
+    agr.hidden = false;
+  } else {
+    agr.textContent = "";
+    agr.hidden = true;
+  }
+  const paretoBox = document.getElementById("review-pareto");
+  paretoBox.replaceChildren();
+  const pareto = Array.isArray(summary.pareto) ? summary.pareto : [];
+  if (pareto.length) {
+    const lbl = document.createElement("span");
+    lbl.textContent = "Top failure tags:";
+    paretoBox.append(lbl);
+    for (const item of pareto) {
+      const chip = document.createElement("span");
+      chip.className = "review-tag";
+      chip.textContent = `${item.tag} · ${item.count}`;
+      chip.title = `${item.share_pct}% of disagreements`;
+      paretoBox.append(chip);
+    }
+  }
+}
+
 function showEmpty(message) {
   const el = document.getElementById("empty-state");
   el.textContent = message;
   el.hidden = false;
   document.getElementById("subtitle").textContent = message;
   document.getElementById("explorer-wrap").hidden = true;
+  activeController = null;
   reportHeight();
 }
 
-function bootViewer(B) {
+function bootViewer(B, opts = {}) {
+  renderReviewBar(B?.review_summary);
   if (!window.Plotly) {
     showEmpty("The plotting library (Plotly) did not load. Check network access or install plotly in the viewer's Python environment.");
     return;
   }
   if (!B || !B.n) {
-    showEmpty(B?.spec?.subtitle || "No founder records available in the loaded positions.");
+    showEmpty(
+      currentReviewMode === "reviewed_only"
+        ? "No founders have been reviewed yet. Review founders above or switch back to Adjudicated."
+        : (B?.spec?.subtitle || "No founder records available in the loaded positions.")
+    );
     return;
   }
   const S = B.spec, COLS = S.columns, N = B.n;
@@ -327,6 +395,7 @@ function bootViewer(B) {
     };
   }
   applyView(first);
+  if (opts.initialView) applyView(opts.initialView);
 
   // ---------------------------------------------------------------- maths
   function rank(a) {
@@ -704,6 +773,7 @@ function bootViewer(B) {
     document.getElementById("subtitle").textContent = S.subtitle || `${N} founders`;
     document.getElementById("notes").textContent = S.notes || "";
     const fbox = document.getElementById("filters");
+    fbox.innerHTML = "<legend>Show</legend>";
     (S.filters || []).forEach(c => {
       const wrap = document.createElement("div"); wrap.className = "fgroup";
       wrap.innerHTML = `<div class="fhead"><span>${L(c)}</span><span><button type="button" data-all>all</button> · <button type="button" data-none>none</button></span></div>`;
@@ -745,6 +815,7 @@ function bootViewer(B) {
     document.querySelectorAll("[data-hist]").forEach(b => b.onclick = () => { state.hist = b.dataset.hist; draw(); });
     document.getElementById("restore").onclick = () => { state.excluded.clear(); saveExcluded(); draw(); };
     const vbox = document.getElementById("views");
+    vbox.replaceChildren();
     (S.views || []).forEach(v => {
       const b = document.createElement("button"); b.className = "btn"; b.type = "button"; b.textContent = v.name;
       b.onclick = () => { applyView(v); draw(); }; vbox.appendChild(b);
@@ -815,6 +886,10 @@ function bootViewer(B) {
   }
   function bindPlot() {
     const el = document.getElementById("plot");
+    if (typeof el.removeAllListeners === "function") {
+      el.removeAllListeners("plotly_click");
+      el.removeAllListeners("plotly_relayout");
+    }
     el.on("plotly_click", ev => {
       const p = ev.points && ev.points[0];
       if (!p || p.customdata == null) return;
@@ -901,7 +976,9 @@ function bootViewer(B) {
   CDF.offered = () => (CDF.cfg.columns && CDF.cfg.columns.length ? CDF.cfg.columns : NUM).filter(c => COLS[c] && COLS[c].kind !== "category");
   CDF.init = cfg => {
     CDF.cfg = cfg; const offered = CDF.offered();
-    if (!offered.length) { document.getElementById("cdf-card").hidden = true; return; }
+    const card = document.getElementById("cdf-card");
+    if (!offered.length) { card.hidden = true; return; }
+    card.hidden = false;
     CDF.col = offered.includes(cfg.column) ? cfg.column : offered[0];
     CDF.scale = { x: cfg.x_scale === "log" ? "log" : "linear", y: cfg.scale === "linear" ? "linear" : "log" };
     try {
@@ -913,6 +990,7 @@ function bootViewer(B) {
     } catch (e) {}
     if (cfg.title) document.getElementById("cdf-title").textContent = cfg.title;
     const sel = document.getElementById("cdf-col");
+    sel.replaceChildren();
     offered.forEach(c => { const o = document.createElement("option"); o.value = c; o.textContent = L(c); sel.append(o); });
     sel.value = CDF.col; sel.onchange = () => { CDF.col = sel.value; CDF.save(); CDF.draw(); };
     document.querySelectorAll("[data-cdf-scale]").forEach(b => b.onclick = () => { CDF.scale[b.dataset.cdfAxis] = b.dataset.cdfScale; CDF.save(); CDF.draw(); });
@@ -980,19 +1058,6 @@ function bootViewer(B) {
     });
   }
   viewerModule("position_bridge", {
-    init() {
-      window.addEventListener("message", ev => {
-        if (ev.origin !== window.location.origin || ev.source !== window.parent) return;
-        const msg = ev.data;
-        if (!msg || typeof msg !== "object") return;
-        if (msg.type === "viewer:selected") {
-          const r = msg.rowId ? ROW_BY_ID.get(msg.rowId) || null : null;
-          if ((picked?.id || null) !== (r?.id || null)) {
-            showPick(r, true, true);
-          }
-        }
-      });
-    },
     pickActions(cfg, r, head) {
       if (r._pos == null) return;
       const btn = document.createElement("button");
@@ -1008,24 +1073,72 @@ function bootViewer(B) {
     },
   });
 
+  activeController = {
+    viewOf,
+    pickedId: () => picked?.id || null,
+    selectFromParent: rowId => {
+      const r = rowId ? ROW_BY_ID.get(rowId) || null : null;
+      if ((picked?.id || null) !== (r?.id || null)) {
+        showPick(r, true, true);
+      }
+    },
+  };
+
   buildControls();
   draw();
   bindPlot();
   hook("init");
-  if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(reportHeight).observe(document.body);
+  if (opts.initialPickId && ROW_BY_ID.has(opts.initialPickId)) {
+    showPick(ROW_BY_ID.get(opts.initialPickId), true, true);
+  } else {
+    showPick(null, false, true);
   }
-  window.addEventListener("resize", reportHeight);
   reportHeight();
 }
 
-fetch("/position-data/explorer")
-  .then(r => {
+async function loadExplorer(mode = currentReviewMode, { preserveState = false } = {}) {
+  const seq = ++explorerLoadSeq;
+  const savedView = preserveState ? activeController?.viewOf?.() : null;
+  const savedPickId = preserveState ? activeController?.pickedId?.() : null;
+  currentReviewMode = mode || "adjudicated";
+  const qs = new URLSearchParams({ mode: currentReviewMode });
+  try {
+    const r = await fetch("/position-data/explorer?" + qs.toString(), { cache: "no-store" });
     if (!r.ok) throw new Error("explorer returned " + r.status);
-    return r.json();
-  })
-  .then(bootViewer)
-  .catch(err => showEmpty("Could not load founder data: " + err.message));
+    const data = await r.json();
+    if (seq !== explorerLoadSeq) return;
+    bootViewer(data, { initialView: savedView, initialPickId: savedPickId });
+  } catch (err) {
+    if (seq !== explorerLoadSeq) return;
+    showEmpty("Could not load founder data: " + err.message);
+  }
+}
+
+document.querySelectorAll("[data-review-mode]").forEach(btn => {
+  btn.onclick = () => {
+    const next = btn.dataset.reviewMode;
+    if (next === currentReviewMode) return;
+    loadExplorer(next, { preserveState: true });
+  };
+});
+
+window.addEventListener("message", ev => {
+  if (ev.origin !== window.location.origin || ev.source !== window.parent) return;
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "viewer:selected") {
+    activeController?.selectFromParent(msg.rowId);
+  } else if (msg.type === "viewer:review-updated") {
+    loadExplorer(currentReviewMode, { preserveState: true });
+  }
+});
+
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(reportHeight).observe(document.body);
+}
+window.addEventListener("resize", reportHeight);
+
+loadExplorer("adjudicated");
 </script>
 </body>
 </html>

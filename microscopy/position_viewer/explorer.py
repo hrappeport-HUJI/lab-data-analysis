@@ -227,15 +227,102 @@ def _order_values(values, preferred=()):
     return ordered + rest
 
 
-def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title=None):
+def _raw_record_view(rec):
+    """Return a view of a founder record using its pre-review automated fields."""
+    if "raw_decision" not in rec:
+        return rec
+    raw = dict(rec)
+    raw["decision"] = rec["raw_decision"]
+    if "raw_division_frame" in rec:
+        raw["division_frame"] = rec["raw_division_frame"]
+    if "raw_last_single_frame" in rec:
+        raw["last_single_frame"] = rec["raw_last_single_frame"]
+    if "raw_last_valid_frame" in rec:
+        raw["last_valid_frame"] = rec["raw_last_valid_frame"]
+    if "raw_event_frame" in rec:
+        raw["event_frame"] = rec["raw_event_frame"]
+    if "raw_is_doublet" in rec:
+        raw["is_doublet"] = rec["raw_is_doublet"]
+    if "raw_pi_status" in rec:
+        raw["pi_status"] = rec["raw_pi_status"]
+    return raw
+
+
+def _compute_review_summary(all_records, *, review_enabled=False, review_revision=0, mode="adjudicated"):
+    n_total = len(all_records)
+    n_reviewed = 0
+    n_comparable = 0
+    n_agreed = 0
+    n_disagreed = 0
+    tag_counts = {}
+    for rec in all_records:
+        if not rec.get("reviewed"):
+            continue
+        n_reviewed += 1
+        eff = record_outcome(rec)
+        raw = record_outcome(_raw_record_view(rec))
+        if raw and raw != "not assessed":
+            n_comparable += 1
+            if eff == raw:
+                n_agreed += 1
+            else:
+                n_disagreed += 1
+                tag = rec.get("primary_tag") or (
+                    rec["failure_tags"][0] if rec.get("failure_tags") else "unclassified"
+                )
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+    pareto = [
+        {
+            "tag": tag,
+            "count": count,
+            "share_pct": round(100.0 * count / n_disagreed, 1) if n_disagreed else 0.0,
+        }
+        for tag, count in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    return {
+        "review_enabled": bool(review_enabled),
+        "review_revision": int(review_revision or 0),
+        "mode": mode,
+        "n_total": n_total,
+        "n_reviewed": n_reviewed,
+        "coverage_pct": round(100.0 * n_reviewed / n_total, 1) if n_total else 0.0,
+        "n_comparable": n_comparable,
+        "n_agreed": n_agreed,
+        "n_disagreed": n_disagreed,
+        "agreement_pct": round(100.0 * n_agreed / n_comparable, 1) if n_comparable else None,
+        "pareto": pareto[:5],
+    }
+
+
+def build_explorer_bundle(
+    positions,
+    tracking_by_pos,
+    *,
+    metrics_csv=None,
+    title=None,
+    review_mode="adjudicated",
+    review_meta=None,
+):
     """Aggregate all loaded positions into a Data Viewer bundle."""
+    if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
+        raise ValueError("review_mode must be 'adjudicated', 'raw', or 'reviewed_only'")
     by_id, by_pos_label, csv_fields = _load_metrics_csv(metrics_csv)
     extra_csv_cols = [
         col for col in csv_fields
         if col in CSV_METRIC_SPECS or (col not in CSV_SKIP_COLUMNS and not col.startswith("_"))
     ]
 
+    pos_meta_reserved = {"pos", "label", "strain", "condition"}
+    extra_pos_cols = []
+    for entry in positions:
+        for key, value in entry.items():
+            if key in pos_meta_reserved or key.startswith("_") or value is None:
+                continue
+            if isinstance(value, (str, int, float, bool)) and key not in extra_pos_cols:
+                extra_pos_cols.append(key)
+
     rows = []
+    all_records = []
     pos_order = []
     strain_order = []
     csv_matched = 0
@@ -261,15 +348,20 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
             strain_order.append(strain)
 
         for idx, rec in enumerate(records):
-            outcome = record_outcome(rec)
-            ev_frame = record_event_frame(rec, outcome)
+            all_records.append(rec)
+            if review_mode == "reviewed_only" and not rec.get("reviewed"):
+                continue
+            active = _raw_record_view(rec) if review_mode == "raw" else rec
+            outcome = record_outcome(active)
+            raw_outcome = record_outcome(_raw_record_view(rec))
+            ev_frame = record_event_frame(active, outcome)
             founder_id = str(rec.get("founder_id") if rec.get("founder_id") is not None else idx)
             row_id = f"{pos}:{idx}"
             label_text = f"{strain} · {pos_short} · #{founder_id}"
 
-            div_frame = _int_or_none(rec.get("division_frame"))
-            last_single = _int_or_none(rec.get("last_single_frame"))
-            last_valid = _int_or_none(rec.get("last_valid_frame"))
+            div_frame = _int_or_none(active.get("division_frame"))
+            last_single = _int_or_none(active.get("last_single_frame"))
+            last_valid = _int_or_none(active.get("last_valid_frame"))
 
             lag_h = None
             if outcome == "division" and div_frame is not None and t0 is not None:
@@ -308,10 +400,12 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
                 "strain": strain,
                 "position": pos_short,
                 "outcome": outcome,
-                "founder_type": _founder_type(rec, outcome),
-                "pi_status": str(rec.get("pi_status") or "").strip() or "none",
+                "raw_outcome": raw_outcome,
+                "founder_type": _founder_type(active, outcome),
+                "pi_status": str(active.get("pi_status") or "").strip() or "none",
                 "tracking_end_reason": str(rec.get("tracking_end_reason") or "").strip() or "none",
                 "reviewed": "yes" if rec.get("reviewed") else "no",
+                "primary_tag": str(rec.get("primary_tag") or "").strip() or "none",
                 "lag_h": _round_num(lag_h),
                 "event_h": _round_num(event_h),
                 "followed_h": _round_num(followed_h),
@@ -326,6 +420,11 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
                 "x_px": _round_num(_finite_float(rec.get("x"))),
                 "y_px": _round_num(_finite_float(rec.get("y"))),
             }
+
+            for col in extra_pos_cols:
+                raw_val = entry.get(col)
+                if raw_val is not None and str(raw_val).strip():
+                    row.setdefault("_pos_str", {})[col] = str(raw_val).strip()
 
             for metric_key in CSV_METRIC_SPECS:
                 val = _finite_float(rec.get(metric_key))
@@ -349,15 +448,29 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
                         row.setdefault("_csv_str", {})[col] = text
             rows.append(row)
 
+    rmeta = review_meta or {}
+    review_summary = _compute_review_summary(
+        all_records,
+        review_enabled=rmeta.get("review_enabled", False),
+        review_revision=rmeta.get("review_revision", 0),
+        mode=review_mode,
+    )
+
     n = len(rows)
     if n == 0:
+        empty_msg = (
+            "No reviewed founders yet in this experiment"
+            if review_mode == "reviewed_only" and all_records
+            else "No founder records in the loaded positions"
+        )
         return {
             "n": 0,
             "ids": [],
             "data": {},
+            "review_summary": review_summary,
             "spec": {
                 "title": title or "Founder Data Explorer",
-                "subtitle": "No founder records in the loaded positions",
+                "subtitle": empty_msg,
                 "columns": {},
                 "filters": [],
                 "views": [],
@@ -431,6 +544,38 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
             "colors": {"yes": "#69e9ae", "no": "#f0c68a"},
         }
 
+    tag_vals = _order_values([r["primary_tag"] for r in rows])
+    if any(v != "none" for v in tag_vals):
+        columns["primary_tag"] = {
+            "kind": "category",
+            "label": "Failure tag",
+            "short": "failure tag",
+            "order": tag_vals,
+            "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(tag_vals)},
+        }
+
+    extra_cat_filters = []
+    for col in extra_pos_cols:
+        if col in columns:
+            continue
+        vals = [r.get("_pos_str", {}).get(col) for r in rows]
+        non_empty = [v for v in vals if v is not None]
+        if not non_empty:
+            continue
+        for r in rows:
+            r[col] = r.get("_pos_str", {}).get(col) or "none"
+        cat_vals = _order_values([r[col] for r in rows])
+        if 1 < len(cat_vals) <= 40:
+            columns[col] = {
+                "kind": "category",
+                "label": col.replace("_", " "),
+                "short": col.replace("_", " "),
+                "order": cat_vals,
+                "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(cat_vals)},
+            }
+            if len(cat_vals) <= 12:
+                extra_cat_filters.append(col)
+
     # Build numeric column definitions (only include columns with >= 1 non-null value)
     base_num_defs = [
         ("lag_h", {"label": "Division lag (h)", "short": "lag (h)", "scale": "linear", "missing": "did not divide"}),
@@ -454,7 +599,6 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
             columns[key] = {"kind": "number", **meta}
             num_keys.append(key)
 
-    extra_cat_filters = []
     candidate_extra_cols = list(dict.fromkeys([*CSV_METRIC_SPECS.keys(), *extra_csv_cols]))
     for col in candidate_extra_cols:
         if col in columns:
@@ -497,6 +641,10 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
         filters.append("founder_type")
     if 1 < len(pos_vals) <= 16:
         filters.append("position")
+    if "reviewed" in columns:
+        filters.append("reviewed")
+    if "primary_tag" in columns:
+        filters.append("primary_tag")
     filters.extend(extra_cat_filters)
     if not filters:
         filters.append("outcome" if "outcome" in columns else "strain")
@@ -622,4 +770,4 @@ def build_explorer_bundle(positions, tracking_by_pos, *, metrics_csv=None, title
         "notes": "Click any point to jump the microscopy viewer above to that position and focus on that founder. Solid points = divided; hollow points = non-divided / PI-dead / lost / excluded.",
         "features": features,
     }
-    return {"n": n, "ids": ids, "data": data, "spec": spec}
+    return {"n": n, "ids": ids, "data": data, "spec": spec, "review_summary": review_summary}

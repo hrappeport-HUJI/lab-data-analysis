@@ -19,6 +19,19 @@ const configs = Object.create(null),
   positions = new Map(),
   cache = new Map();
 const overlayPrefs = { lineWidth: 2.0, labelSize: 12 };
+const DEFAULT_FAILURE_TAGS = [
+  "over_seg",
+  "under_seg",
+  "drift_slip",
+  "premature_contact",
+  "false_division",
+  "missed_division",
+  "focus_blur",
+  "pi_artifact",
+  "wrong_founder_init",
+];
+const DEFAULT_PI_CHOICES = ["positive", "negative", "ambiguous", "missing"];
+const FETCH_TIMEOUT_MS = 25000;
 let pos,
   meta,
   f = 0,
@@ -29,6 +42,8 @@ let pos,
   factor = 1,
   chosen = null,
   editing = false,
+  reviewConflict = null,
+  reviewSaving = false,
   bc = null;
 let epoch = 0,
   playing = false,
@@ -36,7 +51,10 @@ let epoch = 0,
   loopId = 0,
   scene = null,
   pointer = null,
-  drag = null;
+  drag = null,
+  renderAbort = null,
+  prefetchAbort = null,
+  prefetchTimer = 0;
 
 // Histogram interactive slider state
 const HIST_PAD_L = 42,
@@ -92,6 +110,7 @@ function svg(tag, attrs, parent) {
 }
 function button(label, fn, parent) {
   const b = document.createElement("button");
+  b.type = "button";
   b.textContent = label;
   b.onclick = fn;
   parent.append(b);
@@ -100,26 +119,93 @@ function button(label, fn, parent) {
 function options(select, values) {
   for (const v of values) select.add(new Option(v, v));
 }
-function failure(e) {
-  stop();
-  $("status").textContent = "Load failed · " + e.message;
+function isAbortError(e) {
+  return Boolean(e && (e.name === "AbortError" || e.code === 20));
 }
-function get(route, args = {}, binary = false) {
+function abortPendingFetches() {
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = 0;
+  }
+  if (prefetchAbort) {
+    prefetchAbort.abort();
+    prefetchAbort = null;
+  }
+  if (renderAbort) {
+    renderAbort.abort();
+    renderAbort = null;
+  }
+}
+function failure(e) {
+  if (isAbortError(e)) return;
+  stop();
+  const st = $("status");
+  st.replaceChildren(document.createTextNode("Load failed · " + (e?.message || String(e))));
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "retry-btn";
+  retry.textContent = "Retry";
+  retry.onclick = () => {
+    if (meta) redraw();
+    else selectPosition().catch(failure);
+  };
+  st.append(retry);
+}
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const external = options.signal;
+  const onExternalAbort = () => ctrl.abort();
+  if (external) {
+    if (external.aborted) ctrl.abort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("request timed out after " + Math.round(timeoutMs / 1000) + "s");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (external) external.removeEventListener("abort", onExternalAbort);
+  }
+}
+async function get(route, args = {}, binary = false, opts = {}) {
   const url =
     "/position-data/" + route + "?" + new URLSearchParams({ pos, ...args });
-  if (cache.has(url)) return cache.get(url);
-  const result = fetch(url)
-    .then((r) => {
-      if (!r.ok) throw Error(route + " returned " + r.status);
-      return binary ? r.arrayBuffer() : r.json();
-    })
-    .catch((err) => {
-      cache.delete(url);
-      throw err;
-    });
-  cache.set(url, result);
-  if (cache.size > 300) cache.delete(cache.keys().next().value);
-  return result;
+  if (!opts.bypassCache && cache.has(url)) {
+    const hit = cache.get(url);
+    cache.delete(url);
+    cache.set(url, hit);
+    return hit;
+  }
+  const r = await fetchWithTimeout(url, { signal: opts.signal }, opts.timeoutMs || FETCH_TIMEOUT_MS);
+  if (!r.ok) throw Error(route + " returned " + r.status);
+  const value = binary ? await r.arrayBuffer() : await r.json();
+  if (!opts.bypassCache) {
+    cache.set(url, value);
+    if (cache.size > 250) cache.delete(cache.keys().next().value);
+  }
+  return value;
+}
+async function postReview(payload) {
+  const r = await fetchWithTimeout(
+    "/position-data/review",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    FETCH_TIMEOUT_MS,
+  );
+  const body = await r.json().catch(() => ({}));
+  return { status: r.status, ok: r.ok, body };
 }
 function stillSize() {
   return 1024;
@@ -501,6 +587,9 @@ function hit(x, y, tolerance = 0) {
 }
 async function render() {
   if (!meta) return;
+  abortPendingFetches();
+  const ctrl = new AbortController();
+  renderAbort = ctrl;
   const token = ++epoch,
     box = geometry(),
     args = { f, mask: Number($("master").checked && $("mask").checked) },
@@ -509,20 +598,30 @@ async function render() {
   const acquired = channels.filter((ch) => meta.channels[ch].includes(f));
   const wanted = acquired.filter((ch) => configs[ch].on);
   const chArg = wanted.join(",");
-  const [ov, zm, assigned, other, hists] = await Promise.all([
-    get("overview", { ...args, s: ovN, ch: chArg }, true),
-    get("zoom", { ...args, ...box, ch: chArg }, true),
-    get("a", { f }),
-    $("master").checked && $("outlines").checked ? get("u", { f }) : [],
-    Promise.all(
-      channels.map((ch) =>
-        (bc === ch || configs[ch].auto || !configs[ch].initialized) &&
-        acquired.includes(ch)
-          ? get("hist", { f, ch })
-          : null,
+  let ov, zm, assigned, other, hists;
+  try {
+    [ov, zm, assigned, other, hists] = await Promise.all([
+      get("overview", { ...args, s: ovN, ch: chArg }, true, { signal: ctrl.signal }),
+      get("zoom", { ...args, ...box, ch: chArg }, true, { signal: ctrl.signal }),
+      get("a", { f }, false, { signal: ctrl.signal }),
+      $("master").checked && $("outlines").checked
+        ? get("u", { f }, false, { signal: ctrl.signal })
+        : [],
+      Promise.all(
+        channels.map((ch) =>
+          (bc === ch || configs[ch].auto || !configs[ch].initialized) &&
+          acquired.includes(ch)
+            ? get("hist", { f, ch }, false, { signal: ctrl.signal })
+            : null,
+        ),
       ),
-    ),
-  ]);
+    ]);
+  } catch (err) {
+    if (isAbortError(err) || token !== epoch) return;
+    throw err;
+  } finally {
+    if (renderAbort === ctrl) renderAbort = null;
+  }
   if (token !== epoch) return;
   overviewSlow =
     performance.now() - started >
@@ -567,21 +666,31 @@ async function render() {
 }
 function prefetchAround(curF, box, ovN, maskFlag, token) {
   if (!meta) return;
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = 0;
+  }
+  if (prefetchAbort) {
+    prefetchAbort.abort();
+    prefetchAbort = null;
+  }
   const mf = maxFrame(), curPos = pos;
-  const targets = playing ? [curF + 1, curF + 2] : [curF + 1];
-  setTimeout(() => {
+  const nf = curF + 1;
+  if (nf < 0 || nf > mf) return;
+  prefetchTimer = setTimeout(() => {
+    prefetchTimer = 0;
     if (token !== epoch || pos !== curPos || !meta) return;
+    const ctrl = new AbortController();
+    prefetchAbort = ctrl;
     const needU = $("master").checked && $("outlines").checked;
-    for (const nf of targets) {
-      if (nf < 0 || nf > mf) continue;
-      const acq = channels.filter((ch) => meta.channels[ch].includes(nf));
-      const chArg = acq.filter((ch) => configs[ch].on).join(",");
-      get("overview", { f: nf, mask: maskFlag, s: ovN, ch: chArg }, true).catch(() => {});
-      get("zoom", { f: nf, mask: maskFlag, ...box, ch: chArg }, true).catch(() => {});
-      get("a", { f: nf }).catch(() => {});
-      if (needU) get("u", { f: nf }).catch(() => {});
-    }
-  }, 15);
+    const acq = channels.filter((ch) => meta.channels[ch].includes(nf));
+    const chArg = acq.filter((ch) => configs[ch].on).join(",");
+    const opts = { signal: ctrl.signal };
+    get("overview", { f: nf, mask: maskFlag, s: ovN, ch: chArg }, true, opts).catch(() => {});
+    get("zoom", { f: nf, mask: maskFlag, ...box, ch: chArg }, true, opts).catch(() => {});
+    get("a", { f: nf }, false, opts).catch(() => {});
+    if (needU) get("u", { f: nf }, false, opts).catch(() => {});
+  }, playing ? 25 : 80);
 }
 function repaintOverlaysOnly() {
   if (!scene) return;
@@ -612,6 +721,7 @@ async function jump(e) {
   const m = meta;
   chosen = e.i;
   editing = false;
+  reviewConflict = null;
   f = e.t;
   const id = ++epoch,
     assigned = await get("a", { f });
@@ -756,6 +866,113 @@ function sidebar() {
   $("count").textContent = list.children.length + " / " + rows.length;
   card();
 }
+function updateReviewHint() {
+  const hint = $("review-mode-hint");
+  if (!hint) return;
+  if (meta?.review_enabled) {
+    hint.textContent = "Saved to SQLite · rev " + (meta.review_revision ?? 0);
+    hint.title = "Reviews save to reviews.sqlite in the bound microscopy project";
+  } else {
+    hint.textContent = "Review edits are temporary";
+    hint.title = "Start viewer with --project-dir to persist reviews to reviews.sqlite";
+  }
+}
+function notifyExplorerReviewUpdated(revision) {
+  const frame = $("explorer-frame");
+  if (!frame || !frame.contentWindow) return;
+  frame.contentWindow.postMessage(
+    { type: "viewer:review-updated", revision: revision ?? meta?.review_revision ?? 0 },
+    window.location.origin,
+  );
+}
+function nextUnreviewedEvent() {
+  const rows = eventRows();
+  if (!rows.length) return null;
+  const idx = rows.findIndex((e) => e.i === chosen);
+  for (let offset = 1; offset <= rows.length; offset++) {
+    const candidate = rows[(Math.max(0, idx) + offset) % rows.length];
+    if (!candidate.r.reviewed && candidate.i !== chosen) return candidate;
+  }
+  return null;
+}
+function applyServerFounderUpdate(updated, newRevision) {
+  if (meta && Number.isInteger(newRevision)) meta.review_revision = newRevision;
+  if (meta && updated && chosen != null && meta.records[chosen]) {
+    Object.assign(meta.records[chosen], updated);
+  }
+  if (positions.has(pos)) positions.set(pos, meta);
+  updateReviewHint();
+  notifyExplorerReviewUpdated(newRevision);
+}
+async function reloadPositionMeta() {
+  const fresh = await get("meta", {}, false, { bypassCache: true });
+  positions.set(pos, fresh);
+  meta = fresh;
+  reviewConflict = null;
+  updateReviewHint();
+  sidebar();
+  redraw();
+}
+function defaultIntervalFor(r, canonical) {
+  const mf = maxFrame();
+  const base = Number.isInteger(r.baseline_frame) ? r.baseline_frame : 0;
+  if (canonical === "division") {
+    const up = clamp(r.division_frame ?? f, Math.min(mf, base + 1), mf);
+    const lo = clamp(r.last_single_frame ?? up - 1, base, Math.max(base, up - 1));
+    return [lo, up];
+  }
+  const lv = r.last_valid_frame ?? f;
+  let lo = clamp(lv, base, Math.max(base, mf - 1));
+  let up = r.event_frame != null && r.event_frame > lo ? clamp(r.event_frame, lo + 1, mf) : Math.min(mf, lo + 1);
+  if (lo >= up && mf > base) {
+    up = mf;
+    lo = Math.max(base, mf - 1);
+  }
+  return [lo, up];
+}
+async function submitReviewPayload(payload, { advanceNext = false } = {}) {
+  if (!meta?.review_enabled || reviewSaving) return false;
+  reviewSaving = true;
+  reviewConflict = null;
+  card();
+  try {
+    const res = await postReview({
+      pos,
+      expected_revision: meta.review_revision ?? 0,
+      ...payload,
+    });
+    if (res.status === 409) {
+      reviewConflict = {
+        message: res.body?.error || "Another reviewer saved a newer revision.",
+        current_revision: res.body?.current_revision,
+        founder: res.body?.founder,
+      };
+      card();
+      return false;
+    }
+    if (!res.ok) {
+      reviewConflict = { message: res.body?.error || "Save failed (" + res.status + ")" };
+      card();
+      return false;
+    }
+    applyServerFounderUpdate(res.body.founder, res.body.revision);
+    editing = false;
+    sidebar();
+    redraw();
+    if (advanceNext) {
+      const nxt = nextUnreviewedEvent();
+      if (nxt) await jump(nxt);
+    }
+    return true;
+  } catch (err) {
+    reviewConflict = { message: "Save failed · " + (err?.message || String(err)) };
+    card();
+    return false;
+  } finally {
+    reviewSaving = false;
+    card();
+  }
+}
 function card() {
   const el = $("card");
   el.replaceChildren();
@@ -765,6 +982,7 @@ function card() {
   }
   const r = record(chosen),
     type = kind(r),
+    persisted = Boolean(meta?.review_enabled),
     reason =
       r.reason ??
       (type === "exclusion"
@@ -776,13 +994,20 @@ function card() {
     const p = document.createElement(tag);
     p.textContent = text;
     el.append(p);
+    return p;
   }
-  line("strong", "Founder " + r.founder_id + (r.is_doublet ? " (frame-0 doublet)" : ""));
+  const head = line("strong", "Founder " + r.founder_id + (r.is_doublet ? " (doublet)" : ""));
+  const pill = document.createElement("span");
+  pill.className = "review-pill" + (persisted ? " persisted" : "");
+  pill.textContent = persisted ? "SQLite" : "temp";
+  head.append(pill);
+
   line(
     "p",
     (type === "exclusion" ? "Excluded" : r.is_doublet ? "Included (doublet pair)" : "Included") +
       " · " +
-      (r.reviewed ? "reviewed" : "unreviewed"),
+      (r.reviewed ? "reviewed" : "unreviewed") +
+      (r.review_actor ? " by " + r.review_actor : ""),
   );
   line(
     "p",
@@ -793,75 +1018,283 @@ function card() {
           ? " · frame " + when(r)
           : ""),
   );
+  if (r.raw_decision && r.raw_decision !== r.decision) {
+    line("p", "Auto call: " + (outcomes[r.raw_decision] || r.raw_decision));
+  }
+  if (r.pi_override || (r.pi_status && r.pi_status !== "none")) {
+    line("p", "PI: " + (r.pi_override ? r.pi_override + " (human)" : r.pi_status));
+  }
+  if (Array.isArray(r.failure_tags) && r.failure_tags.length) {
+    line("p", "Tags: " + r.failure_tags.map((t) => (t === r.primary_tag ? "★ " + t : t)).join(", "));
+  }
   if (reason) line("p", (type === "exclusion" ? "Exclusion reason: " : "Reason: ") + reason);
-  if (r.note) line("p", r.note);
+  if (r.note) line("p", "Note: " + r.note);
   if (r.confidence) line("p", "Confidence · " + r.confidence);
+
+  if (reviewConflict) {
+    const box = document.createElement("div");
+    box.className = "review-banner";
+    box.textContent = reviewConflict.message;
+    if (reviewConflict.current_revision != null) {
+      box.textContent += " (server rev " + reviewConflict.current_revision + ")";
+      const reloadBtn = button("Reload latest", () => reloadPositionMeta().catch(failure), box);
+      reloadBtn.style.marginLeft = "6px";
+    }
+    el.append(box);
+  }
+
   if (!editing) {
-    button("Agree ✓", agree, el);
-    button(
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+    const okBtn = button(reviewSaving ? "Saving…" : "Agree ✓", agree, actions);
+    okBtn.className = "primary";
+    okBtn.disabled = reviewSaving;
+    const editBtn = button(
       "Edit",
       () => {
+        reviewConflict = null;
         editing = true;
         card();
       },
-      el,
+      actions,
     );
+    editBtn.disabled = reviewSaving;
+    if (persisted && r.reviewed) {
+      const revBtn = button("Revert", revertReview, actions);
+      revBtn.className = "danger";
+      revBtn.disabled = reviewSaving;
+    }
+    el.append(actions);
     return;
   }
+
+  const choices = persisted
+    ? ["division", "no division", "loss", "exclusion"]
+    : Object.values(outcomes);
   const select = document.createElement("select");
-  options(select, Object.values(outcomes));
-  select.value = type;
+  options(select, choices);
+  select.value = choices.includes(type) ? type : "no division";
   function field(label, input) {
     const l = document.createElement("label");
     l.append(label + " ", input);
     el.append(l);
+    return l;
   }
   field("Outcome", select);
-  const reasonBox = document.createElement("input"),
-    conf = document.createElement("input"),
-    at = document.createElement("input");
+
+  const [defLo, defUp] = defaultIntervalFor(r, select.value === "division" ? "division" : "lost");
+  const loWrap = document.createElement("div");
+  loWrap.className = "frame-row";
+  const loIn = document.createElement("input");
+  loIn.type = "number";
+  loIn.min = String(r.baseline_frame ?? 0);
+  loIn.max = String(maxFrame());
+  loIn.value = String(defLo);
+  const loHere = button("Here", () => {
+    loIn.value = String(f);
+  }, loWrap);
+  loHere.title = "Set last-certain frame to current viewer frame";
+  loWrap.prepend(loIn);
+  const loLabel = field("Last certain frame", loWrap);
+
+  const upWrap = document.createElement("div");
+  upWrap.className = "frame-row";
+  const upIn = document.createElement("input");
+  upIn.type = "number";
+  upIn.min = String(r.baseline_frame ?? 0);
+  upIn.max = String(maxFrame());
+  upIn.value = String(defUp);
+  const upHere = button("Here", () => {
+    upIn.value = String(f);
+  }, upWrap);
+  upHere.title = "Set event frame to current viewer frame";
+  upWrap.prepend(upIn);
+  const upLabel = field("Event frame", upWrap);
+
+  const fullWin = document.createElement("input");
+  fullWin.type = "checkbox";
+  fullWin.checked = true;
+  const fullWinLabel = field("Identity verified across full movie", fullWin);
+
+  const doubletSel = document.createElement("select");
+  doubletSel.add(new Option("Auto (" + (r.is_doublet ? "doublet" : "singlet") + ")", "auto"));
+  doubletSel.add(new Option("Singlet (override)", "singlet"));
+  doubletSel.add(new Option("Doublet (override)", "doublet"));
+  doubletSel.value =
+    r.doublet_override === true ? "doublet" : r.doublet_override === false ? "singlet" : "auto";
+  field("Founder type", doubletSel);
+
+  const piSel = document.createElement("select");
+  piSel.add(new Option("Auto (" + (r.raw_pi_status || r.pi_status || "none") + ")", "auto"));
+  for (const choice of meta?.pi_override_choices || DEFAULT_PI_CHOICES) {
+    piSel.add(new Option(choice, choice));
+  }
+  piSel.value = r.pi_override || "auto";
+  field("PI signal", piSel);
+
+  const selectedTags = [...(Array.isArray(r.failure_tags) ? r.failure_tags : [])];
+  let primaryTag = r.primary_tag || selectedTags[0] || null;
+  const tagTitle = document.createElement("label");
+  tagTitle.textContent = "Failure-mode tags (first = ★ primary)";
+  el.append(tagTitle);
+  const chipBox = document.createElement("div");
+  chipBox.className = "tag-chips";
+  const renderChips = () => {
+    chipBox.replaceChildren();
+    for (const tag of meta?.failure_tag_choices || DEFAULT_FAILURE_TAGS) {
+      const active = selectedTags.includes(tag);
+      const isPrimary = active && primaryTag === tag;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "tag-chip" + (isPrimary ? " primary" : active ? " active" : "");
+      chip.textContent = (isPrimary ? "★ " : "") + tag.replace(/_/g, " ");
+      chip.onclick = () => {
+        const i = selectedTags.indexOf(tag);
+        if (i >= 0) {
+          selectedTags.splice(i, 1);
+          if (primaryTag === tag) primaryTag = selectedTags[0] || null;
+        } else {
+          selectedTags.push(tag);
+          if (!primaryTag) primaryTag = tag;
+        }
+        renderChips();
+      };
+      chipBox.append(chip);
+    }
+  };
+  renderChips();
+  el.append(chipBox);
+
+  const reasonBox = document.createElement("input");
+  reasonBox.type = "text";
   reasonBox.value = reason || "";
-  conf.value = r.confidence || "";
-  at.type = "checkbox";
-  field("Reason", reasonBox);
-  field("Confidence", conf);
-  field("Event is at this frame", at);
-  button(
-    "Apply edit",
-    () => {
-      const v = select.value,
-        t = at.checked || type !== v ? f : when(r);
-      r.decision = Object.keys(outcomes).find((k) => outcomes[k] === v);
-      if (v === "division") {
-        r.division_frame = t;
-        r.last_single_frame =
-          t === 0 ? null : Math.min(r.last_single_frame ?? t - 1, t - 1);
+  field("Reason / exclusion", reasonBox);
+
+  const noteBox = document.createElement("textarea");
+  noteBox.value = r.note || "";
+  noteBox.placeholder = "Optional short note…";
+  field("Note", noteBox);
+
+  const syncOutcomeFields = () => {
+    const v = select.value;
+    const needInterval = v === "division" || v === "loss";
+    loLabel.hidden = !needInterval;
+    upLabel.hidden = !needInterval;
+    fullWinLabel.hidden = v !== "no division";
+  };
+  select.onchange = syncOutcomeFields;
+  syncOutcomeFields();
+
+  const applyEdit = async (advanceNext) => {
+    const v = select.value;
+    const doubletOverride =
+      doubletSel.value === "doublet" ? true : doubletSel.value === "singlet" ? false : null;
+    const piOverride = piSel.value === "auto" ? null : piSel.value;
+    if (persisted) {
+      const payload = {
+        action: "set_event",
+        founder_id: r.founder_id,
+        decision: v,
+        failure_tags: selectedTags,
+        primary_tag: primaryTag,
+        doublet_override: doubletOverride,
+        pi_override: piOverride,
+        exclude_reason: reasonBox.value.trim() || undefined,
+        note: noteBox.value.trim() || undefined,
+      };
+      if (v === "division" || v === "loss") {
+        payload.lower_frame_idx = Number(loIn.value);
+        payload.upper_frame_idx = Number(upIn.value);
+      } else if (v === "no division") {
+        payload.full_window_verified = fullWin.checked;
       }
-      if (v === "loss") r.last_valid_frame = t;
-      r.reason = reasonBox.value;
-      r.confidence = conf.value;
-      r.reviewed = true;
-      editing = false;
-      sidebar();
-      redraw();
-    },
-    el,
-  );
+      await submitReviewPayload(payload, { advanceNext });
+      return;
+    }
+    const lo = clamp(Number(loIn.value) || 0, 0, maxFrame());
+    const up = clamp(Number(upIn.value) || f, 0, maxFrame());
+    r.decision = Object.keys(outcomes).find((k) => outcomes[k] === v);
+    if (v === "division") {
+      r.division_frame = up;
+      r.last_single_frame = Math.min(lo, Math.max(0, up - 1));
+    }
+    if (v === "loss") r.last_valid_frame = lo;
+    if (doubletOverride !== null) r.is_doublet = doubletOverride;
+    if (piOverride !== null) r.pi_override = piOverride;
+    r.failure_tags = [...selectedTags];
+    r.primary_tag = primaryTag;
+    r.reason = reasonBox.value.trim();
+    r.note = noteBox.value.trim();
+    r.reviewed = true;
+    editing = false;
+    sidebar();
+    redraw();
+    if (advanceNext) {
+      const nxt = nextUnreviewedEvent();
+      if (nxt) jump(nxt).catch(failure);
+    }
+  };
+
+  const actions = document.createElement("div");
+  actions.className = "card-actions";
+  const saveBtn = button(reviewSaving ? "Saving…" : "Save", () => applyEdit(false), actions);
+  saveBtn.className = "primary";
+  saveBtn.disabled = reviewSaving;
+  const nextBtn = button("Save & next", () => applyEdit(true), actions);
+  nextBtn.disabled = reviewSaving;
   button(
     "Cancel",
     () => {
+      reviewConflict = null;
       editing = false;
       card();
     },
-    el,
+    actions,
   );
+  el.append(actions);
 }
-function agree() {
+async function agree() {
   if (!$("review").checked || chosen == null) return;
-  record(chosen).reviewed = true;
+  const r = record(chosen);
+  if (meta?.review_enabled) {
+    const rawKey = String(r.decision || "");
+    const canonical =
+      rawKey === "divided"
+        ? "division"
+        : rawKey === "unresolved"
+          ? "lost"
+          : rawKey === "excluded"
+            ? "exclude"
+            : "no_division";
+    const payload = {
+      action: "set_event",
+      founder_id: r.founder_id,
+      decision: canonical,
+    };
+    if (canonical === "division" || canonical === "lost") {
+      const [lo, up] = defaultIntervalFor(r, canonical);
+      payload.lower_frame_idx = lo;
+      payload.upper_frame_idx = up;
+    } else if (canonical === "no_division") {
+      payload.full_window_verified = true;
+    } else if (canonical === "exclude") {
+      payload.exclude_reason = r.excluded_reason || r.exclude_reason || "confirmed";
+    }
+    await submitReviewPayload(payload);
+    return;
+  }
+  r.reviewed = true;
   editing = false;
   sidebar();
   redraw();
+}
+async function revertReview() {
+  if (chosen == null || !meta?.review_enabled) return;
+  const r = record(chosen);
+  await submitReviewPayload({
+    action: "clear_event",
+    founder_id: r.founder_id,
+  });
 }
 
 function histX(val, min, max, width) {
@@ -1344,6 +1777,7 @@ function interactions(id) {
         if (i != null) {
           chosen = i;
           editing = false;
+          reviewConflict = null;
           card();
           highlightSelectedEvent();
           notifyExplorerSelection();
@@ -1405,6 +1839,7 @@ function notifyExplorerSelection() {
 }
 async function selectPosition(opts = {}) {
   stop();
+  abortPendingFetches();
   epoch++;
   pos = $("pos").value;
   const requested = pos;
@@ -1412,12 +1847,16 @@ async function selectPosition(opts = {}) {
   scene = null;
   chosen = null;
   editing = false;
+  reviewConflict = null;
   pointer = null;
   $("status").textContent = "Loading Pos" + pos + "…";
-  const m = positions.get(pos) || (await get("meta"));
+  const cached = positions.get(pos);
+  const needFresh = !cached || Boolean(cached.review_enabled) || Boolean(opts.freshMeta);
+  const m = needFresh ? await get("meta", {}, false, { bypassCache: true }) : cached;
   if (pos !== requested) return;
   positions.set(pos, m);
   meta = m;
+  updateReviewHint();
   width = meta.width ?? 2048;
   height = meta.height ?? 2048;
   $("dimensions").textContent = width + " × " + height;
@@ -1475,6 +1914,7 @@ async function focusFounder(req) {
   f = clamp(Math.round(rawFrame ?? 0), 0, maxFrame());
   chosen = idx;
   editing = false;
+  reviewConflict = null;
   factor = Math.max(factor, 4);
   const m = meta;
   const id = ++epoch;
@@ -1523,6 +1963,10 @@ async function init() {
   for (const p of list)
     $("pos").add(new Option(p.label || ("Pos" + p.pos + " · " + p.strain), p.pos));
   if (!list.length) throw Error("position cache unavailable");
+  const urlPos = new URLSearchParams(window.location.search).get("pos");
+  if (urlPos && Array.from($("pos").options).some((opt) => opt.value === urlPos)) {
+    $("pos").value = urlPos;
+  }
   $("pos").onchange = () => selectPosition().catch(failure);
   await selectPosition();
 }

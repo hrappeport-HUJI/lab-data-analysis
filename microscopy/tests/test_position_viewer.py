@@ -484,3 +484,315 @@ def test_explorer_empty_cache_and_auth_enforcement(tmp_path, monkeypatch):
         bundle = json.loads(body)
         assert bundle["n"] == 0 and bundle["ids"] == []
 
+
+def post_json(port, path, data, headers=None):
+    raw = json.dumps(data).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+    if headers:
+        req_headers.update(headers)
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", path, body=raw, headers=req_headers)
+        response = connection.getresponse()
+        assert response.version == 11
+        body = response.read()
+        assert len(body) == int(response.getheader("Content-Length"))
+        return response.status, response.headers, json.loads(body)
+    finally:
+        connection.close()
+
+
+def _make_synthetic_project_and_cache(tmp_path, mode="standard"):
+    config = template()
+    config.update(
+        structure_channel="phase",
+        conditions={"7": "Control"},
+        frame_interval_s=60,
+        expected_frame_step=2,
+        fluorescence_channels=["FarRed"],
+    )
+    config["tracking"]["confirmation_frames"] = 0
+    if mode == "founder_v2":
+        config["tracking"]["events"] = mode
+    write_json(tmp_path / "config.json", config)
+    raw = tmp_path / "raw"
+    shape = (12, 19)
+    for frame, channel in [(7, "phase"), (8, "FarRed"), (9, "phase"), (11, "phase")]:
+        path = raw / "Pos7" / channel / f"img_{frame:03}.tif"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(path, np.full(shape, frame, dtype="uint16"))
+    project = initialize(raw, tmp_path / "config.json", tmp_path / "project")
+    run_id = "synthetic"
+    run_dir = project.run_path(run_id)
+    (run_dir / "labels").mkdir(parents=True)
+    planes = {}
+    for frame in [7, 9, 11]:
+        labels = np.zeros(shape, dtype=np.uint32)
+        if frame != 11:
+            labels[2:4, 2:6] = 20
+        if frame == 9:
+            labels[2:4, 6:8] = 30
+        name = f"labels/0000_{frame:09}.npz"
+        np.savez(run_dir / name, labels=labels)
+        planes[f"7|{frame}"] = name
+    nodes = [
+        {
+            "id": oid,
+            "field": "7",
+            "frame": frame,
+            "label": label,
+            "x": x,
+            "y": 3,
+            "labels_file": planes[f"7|{frame}"],
+        }
+        for oid, frame, label, x in [
+            ("root", 7, 20, 4),
+            ("daughter-a", 9, 20, 4),
+            ("daughter-b", 9, 30, 7),
+        ]
+    ]
+    run = {
+        "run_id": run_id,
+        "manifest_digest": project.config["manifest_digest"],
+        "fields": ["7"],
+        "config": project.config,
+        "quality": [],
+        "observations": nodes,
+        "edges": [["root", "daughter-a"], ["root", "daughter-b"]],
+        "founders": [
+            {
+                "id": "root",
+                "field": "7",
+                "observation_id": "root",
+                "baseline_frame": 7,
+                "delayed_start": False,
+            }
+        ],
+    }
+    write_json(run_dir / "run.json", run)
+    write_json(project.root / "latest_run.json", {"run_id": run_id})
+    cache_dir = tmp_path / "cache"
+    build_project_viewer_cache(project.root, cache_dir, run_id=run_id, fields=["7"])
+    return project, run_id, cache_dir
+
+
+def test_stall_fixes_ram_preload_and_no_negative_caching(tmp_path):
+    root = tmp_path / "cache"
+    folder = tracking(root, "1", channels={"Phase": [0, 1]})
+    stack = np.arange(2 * 8 * 8, dtype="uint16").reshape(2, 8, 8)
+    np.save(folder / "Phase-2048.npy", stack)
+    with (
+        listening(root, no_auth=True, preload_ram=True) as ram_srv,
+        listening(root, no_auth=True, preload_ram=False) as mmap_srv,
+    ):
+        assert ram_srv.request_queue_size >= 128
+        assert viewer.Handler.timeout >= 10
+        assert payload(ram_srv, "zoom?pos=1&f=1&x=0&y=0&n=4") == payload(
+            mmap_srv, "zoom?pos=1&f=1&x=0&y=0&n=4"
+        )
+        # Missing overlay must not be negatively cached when the file appears later.
+        assert read(ram_srv, "u?pos=1&f=1") == []
+        poly = [[[1, 1], [3, 1], [2, 3]]]
+        write_json(folder / "u-1.json", poly)
+        assert read(ram_srv, "u?pos=1&f=1") == poly
+
+
+def test_custom_positions_json_categories_flow_to_explorer(tmp_path):
+    root = tmp_path / "cache"
+    tracking(
+        root,
+        "1",
+        times=[0.0, 3600.0],
+        records=[{"founder_id": "f1", "x": 10, "y": 10, "decision": "divided", "last_single_frame": 0, "division_frame": 1}],
+    )
+    tracking(
+        root,
+        "2",
+        times=[0.0, 3600.0],
+        records=[{"founder_id": "f2", "x": 20, "y": 20, "decision": "not_grown", "last_valid_frame": 1}],
+    )
+    write_json(
+        root / "positions.json",
+        [
+            {"pos": "1", "label": "Well A1", "antibiotic": "Amp", "dose_uM": "10", "replicate": "R1"},
+            {"pos": "2", "label": "Well B1", "antibiotic": "None", "dose_uM": "0", "replicate": "R2"},
+        ],
+    )
+    with listening(root, no_auth=True) as server:
+        listed = read(server, "list")
+        assert listed[0]["antibiotic"] == "Amp"
+        assert listed[1]["replicate"] == "R2"
+        bundle = read(server, "explorer")
+        assert bundle["data"]["antibiotic"] == ["Amp", "None"]
+        assert bundle["data"]["dose_uM"] == ["10", "0"]
+        assert bundle["data"]["replicate"] == ["R1", "R2"]
+        for col in ("antibiotic", "dose_uM", "replicate"):
+            assert bundle["spec"]["columns"][col]["kind"] == "category"
+            assert col in bundle["spec"]["filters"]
+
+
+def test_project_backed_review_persistence_conflicts_explorer_and_analysis(tmp_path):
+    import csv
+    from microscopy.analysis import analyze
+
+    project, run_id, cache_dir = _make_synthetic_project_and_cache(tmp_path)
+    with listening(cache_dir, no_auth=True, project_dir=project.root, run_id=run_id) as server:
+        meta = read(server, "meta?pos=7")
+        assert meta["review_enabled"] is True
+        assert meta["review_revision"] == 0
+        assert "over_seg" in meta["failure_tag_choices"]
+        assert "positive" in meta["pi_override_choices"]
+        assert meta["records"][0]["decision"] == "divided"
+        assert meta["records"][0]["reviewed"] is False
+
+        # Save an adjudicated change with failure tags, doublet override, and PI override.
+        status, _, resp = post_json(
+            server.server_port,
+            DATA + "review",
+            {
+                "action": "set_event",
+                "pos": "7",
+                "founder_id": "root",
+                "expected_revision": 0,
+                "decision": "no_division",
+                "full_window_verified": True,
+                "failure_tags": ["over_seg", "false_division"],
+                "primary_tag": "over_seg",
+                "doublet_override": True,
+                "pi_override": "positive",
+                "note": "spurious split on bright edge",
+                "actor": "alice",
+            },
+        )
+        assert status == 200, resp
+        assert resp["revision"] == 1
+        f_rec = resp["founder"]
+        assert f_rec["reviewed"] is True
+        assert f_rec["decision"] == "not_grown"
+        assert f_rec["raw_decision"] == "divided"
+        assert f_rec["is_doublet"] is True
+        assert f_rec["pi_override"] == "positive"
+        assert f_rec["pi_status"] == "probably_dead"
+        assert f_rec["failure_tags"] == ["over_seg", "false_division"]
+        assert f_rec["primary_tag"] == "over_seg"
+        assert f_rec["review_actor"] == "alice"
+
+        # Stale expected_revision must return 409 Conflict with latest state.
+        c_status, _, c_body = post_json(
+            server.server_port,
+            DATA + "review",
+            {
+                "action": "set_event",
+                "pos": "7",
+                "founder_id": "root",
+                "expected_revision": 0,
+                "decision": "division",
+                "lower_frame_idx": 0,
+                "upper_frame_idx": 2,
+            },
+        )
+        assert c_status == 409
+        assert c_body["current_revision"] == 1
+        assert c_body["founder"]["reviewed"] is True
+
+        # Invalid failure tag must return 400.
+        bad_status, _, _ = post_json(
+            server.server_port,
+            DATA + "review",
+            {
+                "action": "set_event",
+                "pos": "7",
+                "founder_id": "root",
+                "expected_revision": 1,
+                "decision": "no_division",
+                "failure_tags": ["not_a_real_tag"],
+            },
+        )
+        assert bad_status == 400
+
+        # Explorer reflects Adjudicated vs Raw vs Reviewed-only + review_summary Pareto.
+        adj = read(server, "explorer?mode=adjudicated")
+        assert adj["n"] == 1
+        assert adj["data"]["outcome"] == ["probably dead (PI)"]
+        assert adj["data"]["founder_type"] == ["doublet"]
+        assert adj["data"]["primary_tag"] == ["over_seg"]
+        rs = adj["review_summary"]
+        assert rs["review_enabled"] is True
+        assert rs["n_total"] == 1 and rs["n_reviewed"] == 1 and rs["coverage_pct"] == 100.0
+        assert rs["agreement_pct"] == 0.0
+        assert rs["pareto"] == [{"tag": "over_seg", "count": 1, "share_pct": 100.0}]
+
+        raw_b = read(server, "explorer?mode=raw")
+        assert raw_b["n"] == 1
+        assert raw_b["data"]["outcome"] == ["division"]
+        assert raw_b["data"]["founder_type"] == ["singlet"]
+
+        rev_b = read(server, "explorer?mode=reviewed_only")
+        assert rev_b["n"] == 1
+        assert rev_b["data"]["outcome"] == ["probably dead (PI)"]
+
+    # Analyze with reviewed_only=True writes the reviewed founder to founders.csv.
+    summary_rev = analyze(project, run_id=run_id, reviewed_only=True)
+    with (project.root / "results" / summary_rev["result_id"] / "founders.csv").open(
+        "r", encoding="utf-8", newline=""
+    ) as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    assert rows[0]["id"] == "root"
+    assert rows[0]["decision"] == "no_division"
+    assert rows[0]["raw_decision"] == "division"
+    assert rows[0]["primary_tag"] == "over_seg"
+
+    # Restart server: reviews persist from SQLite, and clear_event reverts cleanly.
+    with listening(cache_dir, no_auth=True, project_dir=project.root, run_id=run_id) as restarted:
+        meta2 = read(restarted, "meta?pos=7")
+        assert meta2["review_revision"] == 1
+        assert meta2["records"][0]["reviewed"] is True
+        assert meta2["records"][0]["primary_tag"] == "over_seg"
+
+        clr_status, _, clr_resp = post_json(
+            restarted.server_port,
+            DATA + "review",
+            {
+                "action": "clear_event",
+                "pos": "7",
+                "founder_id": "root",
+                "expected_revision": 1,
+            },
+        )
+        assert clr_status == 200, clr_resp
+        assert clr_resp["revision"] == 2
+        assert clr_resp["founder"]["reviewed"] is False
+        assert clr_resp["founder"]["decision"] == "divided"
+
+        rev_empty = read(restarted, "explorer?mode=reviewed_only")
+        assert rev_empty["n"] == 0
+        assert rev_empty["review_summary"]["review_enabled"] is True
+        assert rev_empty["review_summary"]["n_reviewed"] == 0
+
+    # After clear_event, analyze(reviewed_only=True) writes 0 rows to founders.csv.
+    summary_empty = analyze(project, run_id=run_id, reviewed_only=True)
+    with (project.root / "results" / summary_empty["result_id"] / "founders.csv").open(
+        "r", encoding="utf-8", newline=""
+    ) as fh:
+        rows_after = list(csv.DictReader(fh))
+    assert rows_after == []
+
+
+def test_project_binding_rejects_mismatched_manifest_or_run(tmp_path):
+    project, run_id, cache_dir = _make_synthetic_project_and_cache(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        viewer.FastThreadingHTTPServer(
+            [cache_dir], port=0, no_auth=True, project_dir=project.root, run_id="missing_run"
+        )
+    # Tamper with manifest_digest in cached tracking.json
+    tracking_path = cache_dir / "7" / "tracking.json"
+    data = json.loads(tracking_path.read_bytes())
+    data["manifest_digest"] = "deadbeef"
+    write_json(tracking_path, data)
+    with pytest.raises(ValueError, match="manifest"):
+        viewer.FastThreadingHTTPServer(
+            [cache_dir], port=0, no_auth=True, project_dir=project.root, run_id=run_id
+        )
+
+

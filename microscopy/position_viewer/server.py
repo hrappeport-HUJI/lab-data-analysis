@@ -1,17 +1,25 @@
 """Serve Position Viewer caches over HTTP/1.1."""
 
-import ipaddress
-import json
-import secrets
-import socket
+from collections import OrderedDict
 from functools import lru_cache
+import getpass
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
 from pathlib import Path
+import secrets
+import socket
+import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import numpy as np
 
+from ..events import summarize
+from ..review import FAILURE_TAGS, PI_OVERRIDES, materialize
+from ..storage import Conflict, Project
+from ..system import physical_ram_bytes
 from ..workbench.server import access_key, local_addresses
 from ._format import (
     LEVELS, NATIVE, PIXEL_DTYPE, box_resize, channel_name, component,
@@ -31,6 +39,78 @@ STATIC = {
 }
 DATA_PREFIX = "/position-data/"
 DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer"}
+MAX_REVIEW_BODY_BYTES = 64 * 1024
+RAM_PRELOAD_MIN_BYTES = 32 * 2**30
+RAM_PRELOAD_MAX_FILE_BYTES = 2 * 2**30
+
+_CANONICAL_TO_VIEWER_DECISION = {
+    "division": "divided",
+    "lost": "unresolved",
+    "exclude": "excluded",
+    "no_division": "not_grown",
+    "not_assessed": "not_assessed",
+}
+_VIEWER_TO_CANONICAL_DECISION = {
+    "division": "division",
+    "divided": "division",
+    "lost": "lost",
+    "loss": "lost",
+    "unresolved": "lost",
+    "no_division": "no_division",
+    "no division": "no_division",
+    "not_grown": "no_division",
+    "exclude": "exclude",
+    "exclusion": "exclude",
+    "excluded": "exclude",
+}
+
+
+class _BoundedCache:
+    """Thread-safe LRU cache with per-key single-flight loading and optional miss skipping."""
+
+    def __init__(self, maxsize):
+        self.maxsize = max(1, int(maxsize))
+        self._data = OrderedDict()
+        self._guard = threading.Lock()
+        self._inflight = {}
+
+    def get_or_load(self, key, loader, *, cache_if=None):
+        with self._guard:
+            if key in self._data:
+                self._data.move_to_end(key)
+                return self._data[key]
+            lock = self._inflight.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._inflight[key] = lock
+        with lock:
+            with self._guard:
+                if key in self._data:
+                    self._data.move_to_end(key)
+                    return self._data[key]
+            try:
+                value = loader()
+            finally:
+                with self._guard:
+                    if self._inflight.get(key) is lock:
+                        del self._inflight[key]
+            if cache_if is None or cache_if(value):
+                with self._guard:
+                    self._data[key] = value
+                    self._data.move_to_end(key)
+                    while len(self._data) > self.maxsize:
+                        self._data.popitem(last=False)
+            return value
+
+    def invalidate(self, key=None):
+        with self._guard:
+            if key is None:
+                self._data.clear()
+            else:
+                self._data.pop(key, None)
+
+    def cache_clear(self):
+        self.invalidate()
 
 
 @lru_cache(maxsize=1)
@@ -67,13 +147,16 @@ def _overview_mask(bits, height, width, shape):
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
-    """Serve an ordered set of read-only cache roots."""
+    """Serve an ordered set of read-only cache roots, with optional SQLite review persistence."""
 
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously.
+    allow_reuse_address = os.name != "nt"
+    request_queue_size = 128
     daemon_threads = True
 
-    def __init__(self, cache_dirs, *, positions_file=None, metrics_csv=None, host="127.0.0.1",
-                 port=0, allow_clients=(), no_auth=False):
+    def __init__(self, cache_dirs, *, positions_file=None, metrics_csv=None,
+                 project_dir=None, run_id=None, preload_ram=None,
+                 host="127.0.0.1", port=0, allow_clients=(), no_auth=False):
         network = host not in LOOPBACK
         if network and no_auth:
             raise ValueError("--no-auth is available only on loopback")
@@ -84,14 +167,30 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         if not any(root.is_dir() for root in self.cache_roots):
             raise ValueError("Provide at least one existing cache directory")
         self.metrics_csv = self._resolve_metrics_csv(metrics_csv)
-        # Bind bounded caches to this server's lifetime, including its open memory maps.
-        self.pixel_path = lru_cache(maxsize=2048)(self._pixel_path)
-        self.stack = lru_cache(maxsize=128)(lambda path: np.load(path, mmap_mode="r"))
-        self.position_data = lru_cache(maxsize=16)(self._position_data)
-        self.overlay = lru_cache(maxsize=1024)(self._overlay)
-        self.explorer_bundle = lru_cache(maxsize=1)(self._explorer_bundle)
+        if preload_ram is None:
+            self.preload_ram = physical_ram_bytes() >= RAM_PRELOAD_MIN_BYTES
+        else:
+            self.preload_ram = bool(preload_ram)
+
+        # Thread-safe bounded caches with single-flight loading and no negative caching.
+        self._pixel_path_cache = _BoundedCache(2048)
+        self._stack_cache = _BoundedCache(12 if self.preload_ram else 128)
+        self._position_base_cache = _BoundedCache(16)
+        self._position_data_cache = _BoundedCache(16)
+        self._overlay_cache = _BoundedCache(1024)
+        self._explorer_cache = _BoundedCache(4)
+
         self.positions = self._load_positions(positions_file)
         self.position_ids = {p["pos"] for p in self.positions}
+
+        self.project = None
+        self.run_id = None
+        self._review_lock = threading.Lock()
+        self._review_state_cache = None  # (revision, rows_by_id, valid_frames_by_field)
+        self._actor = self._default_actor()
+        if project_dir is not None:
+            self._bind_project(project_dir, run_id)
+
         self.key = None if no_auth else access_key()
         self.token = secrets.token_urlsafe(32)
         self.host = host
@@ -100,6 +199,80 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             names.update(local_addresses() if host == "0.0.0.0" else {host.lower()})
         super().__init__((host, port), Handler)
         self.hosts = {f"{name}:{self.server_port}" for name in names}
+
+    @staticmethod
+    def _default_actor():
+        try:
+            return getpass.getuser() or "reviewer"
+        except Exception:
+            return "reviewer"
+
+    def _bind_project(self, project_dir, run_id):
+        project = Project(project_dir)
+        resolved_run_id = run_id or project.latest_run()
+        run = project.load_run(resolved_run_id)
+        expected_digest = project.config["manifest_digest"]
+        run_fields = set(run["fields"])
+        run_founders_by_field = {}
+        for founder in run["founders"]:
+            run_founders_by_field.setdefault(str(founder["field"]), set()).add(founder["id"])
+        for entry in self.positions:
+            pos = entry["pos"]
+            tracking_path = self.pixel_path(pos, "tracking.json")
+            if tracking_path is None:
+                continue
+            tracking = json.loads(tracking_path.read_bytes())
+            cache_run = tracking.get("run_id")
+            if cache_run is not None and cache_run != resolved_run_id:
+                raise ValueError(
+                    f"Position {pos!r} cache belongs to run {cache_run!r}, expected {resolved_run_id!r}"
+                )
+            cache_digest = tracking.get("manifest_digest")
+            if cache_digest is not None and cache_digest != expected_digest:
+                raise ValueError(
+                    f"Position {pos!r} cache manifest digest does not match project {project.root}"
+                )
+            if pos not in run_fields:
+                raise ValueError(f"Position {pos!r} is not present in run {resolved_run_id!r}")
+            known_ids = run_founders_by_field.get(pos, set())
+            for rec in tracking.get("records") or ():
+                fid = rec.get("founder_id")
+                if fid is not None and known_ids and fid not in known_ids:
+                    raise ValueError(
+                        f"Position {pos!r} cache founder {fid!r} does not exist in run {resolved_run_id!r}"
+                    )
+        self.project = project
+        self.run_id = resolved_run_id
+
+    @property
+    def review_enabled(self):
+        return self.project is not None and self.run_id is not None
+
+    def _current_review_revision(self):
+        if not self.review_enabled:
+            return 0
+        with self.project.connect() as db:
+            row = db.execute(
+                "SELECT revision FROM revisions WHERE run_id=? ORDER BY revision DESC LIMIT 1",
+                (self.run_id,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _review_snapshot(self):
+        """Return (revision, summary_rows_by_id) synchronized with reviews.sqlite."""
+        if not self.review_enabled:
+            return 0, {}
+        revision = self._current_review_revision()
+        with self._review_lock:
+            if self._review_state_cache is not None and self._review_state_cache[0] == revision:
+                return self._review_state_cache
+            review = self.project.review(self.run_id)
+            data = materialize(self.project, self.run_id, review["operations"])
+            rows = summarize(self.project, data)
+            by_id = {row["id"]: row for row in rows}
+            state = (int(review["revision"]), by_id)
+            self._review_state_cache = state
+            return state
 
     @property
     def links(self):
@@ -113,7 +286,14 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def server_close(self):
         super().server_close()
-        for cached in (self.pixel_path, self.stack, self.position_data, self.overlay, self.explorer_bundle):
+        for cached in (
+            self._pixel_path_cache,
+            self._stack_cache,
+            self._position_base_cache,
+            self._position_data_cache,
+            self._overlay_cache,
+            self._explorer_cache,
+        ):
             cached.cache_clear()
 
     def _resolve_metrics_csv(self, metrics_csv):
@@ -128,17 +308,11 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 return candidate.resolve()
         return None
 
-    def _explorer_bundle(self):
-        tracking_by_pos = {}
-        for entry in self.positions:
-            pos = entry["pos"]
-            path = self.pixel_path(pos, "tracking.json")
-            if path is not None:
-                tracking_by_pos[pos] = json.loads(path.read_bytes())
-        return build_explorer_bundle(
-            self.positions,
-            tracking_by_pos,
-            metrics_csv=self.metrics_csv,
+    def pixel_path(self, pos, filename):
+        return self._pixel_path_cache.get_or_load(
+            (pos, filename),
+            lambda: self._pixel_path(pos, filename),
+            cache_if=lambda value: value is not None,
         )
 
     def _pixel_path(self, pos, filename):
@@ -150,6 +324,28 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 if resolved.is_relative_to(root) and path.resolve().is_relative_to(resolved):
                     return path
         return None
+
+    def stack(self, path):
+        path = Path(path)
+        return self._stack_cache.get_or_load(path, lambda: self._load_stack(path))
+
+    def _load_stack(self, path):
+        if self.preload_ram:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = RAM_PRELOAD_MAX_FILE_BYTES + 1
+            if size <= RAM_PRELOAD_MAX_FILE_BYTES:
+                arr = np.load(path, mmap_mode=None, allow_pickle=False)
+                arr.setflags(write=False)
+                return arr
+        return np.load(path, mmap_mode="r", allow_pickle=False)
+
+    def overlay(self, pos, kind, frame):
+        path = self.pixel_path(pos, f"{kind}-{frame}.json")
+        if path is None:
+            return b"{}" if kind == "a" else b"[]"
+        return self._overlay_cache.get_or_load(path, path.read_bytes)
 
     def _load_positions(self, positions_file):
         default = self.cache_roots[0] / "positions.json"
@@ -171,18 +367,19 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 continue
             seen.add(pos)
             info = json.loads(tracking.read_bytes()) if not entry else {}
-            ready.append({
+            item = {
+                **{k: v for k, v in entry.items() if k not in {"pos", "strain", "label"}},
                 "pos": pos,
                 "strain": entry.get("strain", info.get("condition") or info.get("strain") or ""),
                 "label": entry.get("label", info.get("label") or f"Pos {pos}"),
-            })
+            }
+            ready.append(item)
         return ready
 
-    def _overlay(self, pos, kind, frame):
-        path = self.pixel_path(pos, f"{kind}-{frame}.json")
-        return path.read_bytes() if path else (b"{}" if kind == "a" else b"[]")
+    def _position_base(self, pos):
+        return self._position_base_cache.get_or_load(pos, lambda: self._load_position_base(pos))
 
-    def _position_data(self, pos):
+    def _load_position_base(self, pos):
         data = json.loads(self.pixel_path(pos, "tracking.json").read_bytes())
         channels = json.loads(self.pixel_path(pos, "channels.json").read_bytes())
         acquired = {
@@ -210,6 +407,251 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                     previous[int(i)] = np.mean(polys[0], axis=0).round(1).tolist()
             anchors.append(previous.copy())
         return dict(data, anchors=anchors, channels=channels, height=height, width=width), acquired
+
+    def _apply_review_overlay(self, base_meta, revision, rows_by_id):
+        frames = base_meta.get("frames")
+        frame_to_idx = (
+            {int(frame): idx for idx, frame in enumerate(frames)}
+            if isinstance(frames, list)
+            else None
+        )
+
+        def to_idx(frame_val):
+            if frame_val is None:
+                return None
+            if frame_to_idx is None:
+                return int(frame_val)
+            return frame_to_idx.get(int(frame_val))
+
+        records = []
+        for rec in base_meta["records"]:
+            merged = dict(rec)
+            fid = rec.get("founder_id")
+            row = rows_by_id.get(fid)
+            if row is not None:
+                raw_dec = _CANONICAL_TO_VIEWER_DECISION.get(row["raw_decision"], row["raw_decision"])
+                eff_dec = _CANONICAL_TO_VIEWER_DECISION.get(row["decision"], row["decision"])
+                merged["raw_decision"] = raw_dec
+                merged["raw_division_frame"] = (
+                    to_idx(row["raw_upper_frame"]) if raw_dec == "divided" else None
+                )
+                merged["raw_last_single_frame"] = (
+                    to_idx(row["raw_lower_frame"]) if raw_dec == "divided" else None
+                )
+                merged["raw_last_valid_frame"] = rec.get("last_valid_frame")
+                merged["raw_event_frame"] = rec.get("event_frame")
+                merged["raw_is_doublet"] = bool(rec.get("is_doublet"))
+                merged["raw_pi_status"] = rec.get("pi_status")
+
+                merged["decision"] = eff_dec
+                merged["reviewed"] = bool(row["reviewed"])
+                if row["reviewed"]:
+                    if eff_dec == "divided":
+                        merged["last_single_frame"] = to_idx(row["lower_frame"])
+                        merged["division_frame"] = to_idx(row["upper_frame"])
+                        merged["event_frame"] = to_idx(row["upper_frame"])
+                    elif eff_dec == "unresolved":
+                        merged["last_single_frame"] = None
+                        merged["division_frame"] = None
+                        merged["last_valid_frame"] = to_idx(row["lower_frame"])
+                        merged["event_frame"] = to_idx(row["upper_frame"])
+                    elif eff_dec == "not_grown":
+                        merged["last_single_frame"] = None
+                        merged["division_frame"] = None
+                        merged["last_valid_frame"] = to_idx(row["upper_frame"])
+                        merged["event_frame"] = to_idx(row["upper_frame"])
+                    elif eff_dec == "excluded":
+                        merged["last_single_frame"] = None
+                        merged["division_frame"] = None
+                        merged["event_frame"] = merged.get("baseline_frame", 0)
+                    if row.get("review_exclude_reason"):
+                        merged["exclude_reason"] = row["review_exclude_reason"]
+                        merged["reason"] = row["review_exclude_reason"]
+                    if row.get("note"):
+                        merged["note"] = row["note"]
+                    if row.get("review_confidence"):
+                        merged["confidence"] = row["review_confidence"]
+                    if row.get("doublet_override") is not None:
+                        merged["is_doublet"] = bool(row["doublet_override"])
+                    merged["doublet_override"] = row.get("doublet_override")
+                    if row.get("pi_override") is not None:
+                        merged["pi_override"] = row["pi_override"]
+                        merged["pi_status"] = (
+                            "probably_dead"
+                            if row["pi_override"] == "positive"
+                            else row["pi_override"]
+                        )
+                    merged["failure_tags"] = list(row.get("failure_tags") or [])
+                    merged["primary_tag"] = row.get("primary_tag")
+                    merged["review_actor"] = row.get("review_actor", "")
+                    merged["review_source"] = row.get("review_source", "")
+            records.append(merged)
+
+        return dict(
+            base_meta,
+            records=records,
+            review_enabled=True,
+            review_revision=revision,
+            run_id=self.run_id,
+            failure_tag_choices=list(FAILURE_TAGS),
+            pi_override_choices=list(PI_OVERRIDES),
+        )
+
+    def position_data(self, pos):
+        revision = self._current_review_revision() if self.review_enabled else 0
+        key = (pos, revision)
+        return self._position_data_cache.get_or_load(
+            key,
+            lambda: self._build_position_data(pos, revision),
+        )
+
+    def _build_position_data(self, pos, expected_rev):
+        base_meta, acquired = self._position_base(pos)
+        if not self.review_enabled:
+            return base_meta, acquired
+        revision, rows_by_id = self._review_snapshot()
+        return self._apply_review_overlay(base_meta, revision, rows_by_id), acquired
+
+    def explorer_bundle(self, review_mode="adjudicated"):
+        if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
+            raise ValueError("Invalid explorer mode")
+        revision = self._current_review_revision() if self.review_enabled else 0
+        return self._explorer_cache.get_or_load(
+            (review_mode, revision),
+            lambda: self._build_explorer_bundle(review_mode, revision),
+        )
+
+    def _build_explorer_bundle(self, review_mode, revision):
+        tracking_by_pos = {}
+        for entry in self.positions:
+            pos = entry["pos"]
+            if self.review_enabled:
+                meta, _ = self.position_data(pos)
+                tracking_by_pos[pos] = meta
+            else:
+                path = self.pixel_path(pos, "tracking.json")
+                if path is not None:
+                    tracking_by_pos[pos] = json.loads(path.read_bytes())
+        return build_explorer_bundle(
+            self.positions,
+            tracking_by_pos,
+            metrics_csv=self.metrics_csv,
+            review_mode=review_mode,
+            review_meta={
+                "review_enabled": self.review_enabled,
+                "review_revision": revision,
+            },
+        )
+
+    def save_review(self, payload):
+        if not self.review_enabled:
+            raise PermissionError("This viewer is read-only; start with --project-dir to persist reviews")
+        if not isinstance(payload, dict):
+            raise ValueError("Review payload must be a JSON object")
+        pos = str(payload.get("pos") or "")
+        if pos not in self.position_ids:
+            raise ValueError("Unknown position")
+        action = payload.get("action") or "set_event"
+        if action not in {"set_event", "clear_event"}:
+            raise ValueError("Review action must be 'set_event' or 'clear_event'")
+        founder_id = payload.get("founder_id")
+        if not isinstance(founder_id, str) or not founder_id:
+            raise ValueError("Missing founder_id")
+        expected_revision = payload.get("expected_revision")
+        if type(expected_revision) is not int:
+            raise ValueError("expected_revision must be an integer")
+
+        base_meta, _ = self._position_base(pos)
+        frames = base_meta.get("frames")
+
+        def to_manifest_frame(idx_key, raw_key):
+            if raw_key in payload and payload[raw_key] is not None:
+                return int(payload[raw_key])
+            if idx_key in payload and payload[idx_key] is not None:
+                idx = int(payload[idx_key])
+                if isinstance(frames, list):
+                    if not 0 <= idx < len(frames):
+                        raise ValueError(f"Frame index out of range: {idx}")
+                    return int(frames[idx])
+                return idx
+            return None
+
+        actor = str(payload.get("actor") or "").strip()[:64] or self._actor
+
+        if action == "clear_event":
+            op = {
+                "type": "clear_event",
+                "founder_id": founder_id,
+                "actor": actor,
+                "source_viewer": "position_viewer",
+            }
+        else:
+            raw_dec = str(payload.get("decision") or "").strip().lower()
+            decision = _VIEWER_TO_CANONICAL_DECISION.get(raw_dec)
+            if decision is None:
+                raise ValueError(f"Unsupported review decision: {payload.get('decision')!r}")
+            op = {
+                "type": "set_event",
+                "founder_id": founder_id,
+                "decision": decision,
+                "actor": actor,
+                "source_viewer": "position_viewer",
+            }
+            if decision in {"division", "lost"}:
+                op["lower_frame"] = to_manifest_frame("lower_frame_idx", "lower_frame")
+                op["upper_frame"] = to_manifest_frame("upper_frame_idx", "upper_frame")
+            elif decision == "no_division":
+                op["full_window_verified"] = bool(payload.get("full_window_verified"))
+            for opt_key in (
+                "failure_tags",
+                "primary_tag",
+                "doublet_override",
+                "pi_override",
+                "exclude_reason",
+                "note",
+                "confidence",
+            ):
+                if opt_key in payload and payload[opt_key] is not None:
+                    op[opt_key] = payload[opt_key]
+
+        try:
+            saved = self.project.save_review(
+                self.run_id,
+                op,
+                expected_revision,
+                lambda ops: materialize(self.project, self.run_id, ops),
+            )
+        except Conflict as exc:
+            current_rev = self._current_review_revision()
+            meta, _ = self.position_data(pos)
+            current_rec = next(
+                (r for r in meta["records"] if r.get("founder_id") == founder_id),
+                None,
+            )
+            return 409, {
+                "error": str(exc),
+                "current_revision": current_rev,
+                "pos": pos,
+                "founder": current_rec,
+            }
+
+        with self._review_lock:
+            self._review_state_cache = None
+        self._position_data_cache.invalidate()
+        self._explorer_cache.invalidate()
+
+        meta, _ = self.position_data(pos)
+        updated_rec = next(
+            (r for r in meta["records"] if r.get("founder_id") == founder_id),
+            None,
+        )
+        bundle = self.explorer_bundle("adjudicated")
+        return 200, {
+            "revision": int(saved["revision"]),
+            "pos": pos,
+            "founder": updated_rec,
+            "review_summary": bundle.get("review_summary"),
+        }
 
     def _array(self, pos, filename):
         path = self.pixel_path(pos, filename)
@@ -243,9 +685,11 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def setup(self):
         super().setup()
+        self._headers_sent = False
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -258,6 +702,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply_chunks(status, mime, (data,), headers=headers, cache_control=cache_control)
 
     def reply_chunks(self, status, mime, chunks, *, headers=None, cache_control="no-store"):
+        self._headers_sent = True
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(sum(map(len, chunks))))
@@ -272,21 +717,44 @@ class Handler(BaseHTTPRequestHandler):
                 if chunk:
                     self.wfile.write(chunk)
 
-    def json_reply(self, value):
+    def json_reply(self, value, status=200):
         data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
-        self.reply(200, "application/json", data)
+        self.reply(status, "application/json", data)
+
+    def _safe_error(self, status, message, *, as_json=False):
+        if self._headers_sent:
+            self.close_connection = True
+            return
+        if as_json:
+            self.json_reply({"error": message}, status=status)
+        else:
+            self.reply(status, data=message.encode("utf-8"))
 
     def do_GET(self):
+        self._headers_sent = False
         try:
             self.dispatch()
         except (ValueError, KeyError, IndexError) as exc:
-            self.reply(400, data=f"Invalid request or cache: {exc}".encode())
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self._safe_error(400, f"Invalid request or cache: {exc}")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             self.close_connection = True
         except OSError:
-            self.reply(500, data=b"Could not read position cache")
+            self._safe_error(500, "Could not read position cache")
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        self._headers_sent = False
+        try:
+            self.dispatch_post()
+        except PermissionError as exc:
+            self._safe_error(403, str(exc), as_json=True)
+        except (ValueError, KeyError, IndexError, json.JSONDecodeError) as exc:
+            self._safe_error(400, str(exc), as_json=True)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        except OSError:
+            self._safe_error(500, "Could not save review", as_json=True)
 
     def _authorized(self):
         try:
@@ -297,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
             token.value.encode(), self.server.token.encode()
         )
 
-    def dispatch(self):
+    def _check_origin_and_client(self, *, require_origin=False):
         s = self.server
         ip = ipaddress.ip_address(self.client_address[0])
         hosts = self.headers.get_all("Host", [])
@@ -306,7 +774,31 @@ class Handler(BaseHTTPRequestHandler):
             not (ip.is_loopback or any(ip in net for net in s.networks))
             or len(hosts) != 1 or hosts[0].lower() not in s.hosts
             or (origins and [origin.lower() for origin in origins] != ["http://" + hosts[0].lower()])
+            or (require_origin and not origins)
         ):
+            return False
+        return True
+
+    def dispatch_post(self):
+        s = self.server
+        if not self._check_origin_and_client(require_origin=False):
+            return self.reply(403)
+        if s.key is not None and not self._authorized():
+            return self._safe_error(403, "Open the viewer using the access link printed at startup.", as_json=True)
+        url = urlsplit(self.path)
+        if url.path != DATA_PREFIX + "review":
+            return self.reply(404)
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_REVIEW_BODY_BYTES:
+            raise ValueError("Invalid review payload size")
+        raw = self.rfile.read(length)
+        payload = json.loads(raw.decode("utf-8"))
+        status, body = s.save_review(payload)
+        self.json_reply(body, status=status)
+
+    def dispatch(self):
+        s = self.server
+        if not self._check_origin_and_client():
             return self.reply(403)
         url = urlsplit(self.path)
         query = {k: v[-1] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
@@ -349,7 +841,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "list":
             return self.json_reply(s.positions)
         if route == "explorer":
-            return self.json_reply(s.explorer_bundle())
+            mode = query.get("mode", "adjudicated")
+            return self.json_reply(s.explorer_bundle(review_mode=mode))
         pos = query["pos"]
         if pos not in s.position_ids:
             raise ValueError("Unknown position")

@@ -148,6 +148,8 @@ def summarize(project, data):
             decision = "not_assessed"
             reason = "baseline_only"
             lower = upper = founder["baseline_frame"]
+        raw_decision = "exclude" if founder.get("excluded_reason") else decision
+        raw_lower, raw_upper = lower, upper
         override = data["event_overrides"].get(founder["id"])
         if override:
             decision = override["decision"]
@@ -155,7 +157,7 @@ def summarize(project, data):
                 lower, upper = override["lower_frame"], override["upper_frame"]
             elif decision == "no_division":
                 lower = upper = last
-        if founder.get("excluded_reason") and not override:
+        elif founder.get("excluded_reason"):
             decision = "exclude"
 
         def seconds(frame):
@@ -184,6 +186,9 @@ def summarize(project, data):
             "biological_replicate": project.config.get("biological_replicates", {}).get(
                 field
             ),
+            "raw_decision": raw_decision,
+            "raw_lower_frame": raw_lower,
+            "raw_upper_frame": raw_upper,
             "decision": decision,
             "reviewed": bool(override),
             "lower_frame": lower,
@@ -200,6 +205,14 @@ def summarize(project, data):
             "flags": flags,
             "observation_ids": sorted(reachable, key=lambda n: (byid[n]["frame"], n)),
             "note": override.get("note", "") if override else "",
+            "review_confidence": override.get("confidence", "") if override else "",
+            "review_exclude_reason": override.get("exclude_reason", "") if override else "",
+            "failure_tags": list(override.get("failure_tags") or []) if override else [],
+            "primary_tag": override.get("primary_tag") if override else None,
+            "doublet_override": override.get("doublet_override") if override else None,
+            "pi_override": override.get("pi_override") if override else None,
+            "review_actor": override.get("actor", "") if override else "",
+            "review_source": override.get("source_viewer", "") if override else "",
             "review_required": not bool(override),
         }
         output.append(row)

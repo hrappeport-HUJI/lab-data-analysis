@@ -329,7 +329,10 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
 
     entry = _entry(field, project.config.get("conditions", {}).get(field, ""))
     _write_position(root, entry, times, records, channels, overlays, tracking={
-        "run_id": run_id, "frames": frames, "structure_channel": structure,
+        "run_id": run_id,
+        "manifest_digest": project.config["manifest_digest"],
+        "frames": frames,
+        "structure_channel": structure,
     })
     return entry
 

@@ -122,10 +122,13 @@ def analyze(project, run_id=None, reviewed_only=False):
     out = p.root / "results" / result_id
     out.mkdir(parents=True)
     # Both configuration and review state are captured; subsequent edits cannot change this result.
-    write_json(out / "review_snapshot.json", {"run_id": run_id, **review})
+    write_json(
+        out / "review_snapshot.json",
+        {"run_id": run_id, "reviewed_only": bool(reviewed_only), **review},
+    )
     write_json(out / "config_snapshot.json", p.config)
     pd.DataFrame(
-        [{k: v for k, v in r.items() if k != "observation_ids"} for r in founders]
+        [{k: v for k, v in r.items() if k != "observation_ids"} for r in selected]
     ).to_csv(out / "founders.csv", index=False)
     pd.DataFrame(data["observations"]).to_csv(out / "observations.csv", index=False)
     pd.DataFrame(measurements).to_csv(out / "measurements.csv", index=False)
