@@ -44,13 +44,91 @@ from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _wr
 from .position_viewer.review_store import StandaloneReviewStore
 
 _DEFAULT_PATTERNS = (
-    # Pos0/Phase/img_000000000_Phase_000.tif  OR  Pos0/Phase/img_000.tif
-    re.compile(r"(?:Pos|pos|Field|field|P)?(?P<field>[A-Za-z0-9_-]+)/(?P<channel>[^/]+)/[^/]*?(?P<frame>\d+)[^/]*\.tiff?$", re.IGNORECASE),
     # Pos0/img_000000000_Phase_000.tif (Micro-Manager flat per-position layout)
     re.compile(r"(?:Pos|pos|Field|field|P)?(?P<field>[A-Za-z0-9_-]+)/img_(?P<frame>\d+)_(?P<channel>[A-Za-z0-9_-]+?)(?:_\d+)?\.tiff?$", re.IGNORECASE),
+    # Pos0/Phase/img_000000000_Phase_000.tif  OR  Pos0/Phase/img_000.tif (forbid Pos* as channel)
+    re.compile(r"(?:Pos|pos|Field|field|P)?(?P<field>[A-Za-z0-9_-]+)/(?!Pos\d+/)(?P<channel>[^/]+)/[^/]*?(?P<frame>\d+)[^/]*\.tiff?$", re.IGNORECASE),
 )
 _POS_KEY_CANDIDATES = ("pos", "position", "field", "well", "site")
 _COND_KEY_CANDIDATES = ("condition", "strain", "treatment", "group", "sample")
+_POS_DIR_RE = re.compile(r"^Pos\d+$", re.IGNORECASE)
+
+
+def _dir_has_tiffs(folder: Path) -> bool:
+    try:
+        for child in folder.iterdir():
+            if child.is_file() and child.suffix.lower() in {".tif", ".tiff"}:
+                return True
+            if child.is_dir() and not child.name.startswith("."):
+                for sub in child.iterdir():
+                    if sub.is_file() and sub.suffix.lower() in {".tif", ".tiff"}:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_direct_positions(folder: Path) -> bool:
+    """Return True if ``folder`` directly contains Micro-Manager ``Pos*`` directories."""
+    try:
+        for child in folder.iterdir():
+            if child.is_dir() and _POS_DIR_RE.fullmatch(child.name):
+                if (child / "metadata.txt").is_file() or _dir_has_tiffs(child):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_acquisition_root(root: Path) -> Path:
+    """If ``root`` is an outer experiment folder wrapping a single acquisition folder
+    (e.g. ``ExpFolder/Acq_1/Pos0/...``), unwrap automatically to ``Acq_1``.
+    """
+    if _has_direct_positions(root):
+        return root
+
+    # Check 1 level deep first, then 2 levels deep
+    for depth in (1, 2):
+        candidates: list[Path] = []
+        if depth == 1:
+            try:
+                subdirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
+            except OSError:
+                subdirs = []
+        else:
+            subdirs = []
+            try:
+                for d1 in root.iterdir():
+                    if d1.is_dir() and not d1.name.startswith("."):
+                        for d2 in d1.iterdir():
+                            if d2.is_dir() and not d2.name.startswith("."):
+                                subdirs.append(d2)
+            except OSError:
+                pass
+        for sub in sorted(subdirs, key=lambda p: (natural_key(p.name), p.name.lower())):
+            if _has_direct_positions(sub):
+                candidates.append(sub)
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            names = ", ".join(str(c.relative_to(root)) for c in candidates[:8])
+            raise ValueError(
+                f"Found multiple acquisition folders inside {root}: {names}. "
+                "Please select the specific acquisition subfolder containing Pos0, Pos1, …"
+            )
+    return root
+
+
+def _pick_structure_channel(all_channels: list[str]) -> str:
+    exact = {"phase", "bf", "brightfield", "trans", "dic", "ph"}
+    for ch in all_channels:
+        if ch.lower() in exact:
+            return ch
+    for ch in all_channels:
+        low = ch.lower()
+        if "phase" in low or "bright" in low or "dic" in low or low.startswith("bf") or low.startswith("trans"):
+            return ch
+    return all_channels[0]
 
 
 def _normalize_pos_id(raw: Any) -> str:
@@ -152,13 +230,16 @@ def discover_raw_experiment(
     """Discover positions, channels, frames, and timestamps under ``raw_root``.
 
     Supports Micro-Manager ``Pos*/metadata.txt`` (using exact ``ElapsedTime-ms``),
-    standard ``Pos<N>/<Channel>/img_<T>.tif`` trees, flat
-    ``Pos<N>/img_<T>_<Channel>_*.tif``, or an explicit regex ``file_pattern``
+    outer folders wrapping a single Micro-Manager acquisition subfolder
+    (``Outer/Acq_1/Pos0/...``), standard ``Pos<N>/<Channel>/img_<T>.tif`` trees,
+    flat ``Pos<N>/img_<T>_<Channel>_*.tif``, or an explicit regex ``file_pattern``
     with named ``field``, ``frame``, and ``channel`` groups.
     """
-    root = Path(raw_root).resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"Raw folder not found: {root}")
+    requested_root = Path(raw_root).resolve()
+    if not requested_root.is_dir():
+        raise FileNotFoundError(f"Raw folder not found: {requested_root}")
+
+    root = requested_root if file_pattern else _resolve_acquisition_root(requested_root)
 
     patterns = [re.compile(file_pattern)] if file_pattern else list(_DEFAULT_PATTERNS)
     if file_pattern:
@@ -208,10 +289,7 @@ def discover_raw_experiment(
 
     all_channels = sorted({ch for ch_map in by_field.values() for ch in ch_map})
     if structure_channel is None:
-        structure = next(
-            (ch for ch in all_channels if ch.lower() in {"phase", "bf", "brightfield", "trans", "dic", "ph"}),
-            all_channels[0],
-        )
+        structure = _pick_structure_channel(all_channels)
     else:
         if structure_channel not in all_channels:
             raise ValueError(f"Structure channel {structure_channel!r} not found (discovered: {all_channels})")

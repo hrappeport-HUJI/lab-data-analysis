@@ -91,110 +91,143 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .topbar .spacer { flex: 1; }
 .topbar .actions { display: flex; gap: 8px; align-items: center; }
 
-.hub-layout {
-  max-width: 1380px;
+.hub-wrap {
+  max-width: 1280px;
   margin: 0 auto;
-  padding: 18px 22px 48px;
-  display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
-}
-@media (max-width: 840px) {
-  .hub-layout { grid-template-columns: minmax(0, 1fr); }
-}
-
-/* User Folders Sidebar */
-.folders-panel {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 12px;
+  padding: 20px 22px 52px;
   display: flex;
   flex-direction: column;
+  gap: 16px;
+}
+
+/* View Header & Breadcrumb */
+.view-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+.view-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
-.folders-head {
+.crumb-sep { color: var(--muted); font-weight: 400; }
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.folder-count-pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #1f2a32;
+  color: var(--muted);
+  font-weight: 500;
+}
+.search-box { margin-left: auto; min-width: 240px; flex: 0 1 320px; }
+
+/* Front Page: User Folder Cards Grid */
+.folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 16px;
+}
+.folder-card {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 18px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+  text-align: left;
+}
+.folder-card:hover {
+  border-color: var(--accent);
+  background: #182128;
+  transform: translateY(-1px);
+}
+.folder-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.folder-card-icon {
+  font-size: 32px;
+  line-height: 1;
+}
+.folder-card-info { min-width: 0; flex: 1; }
+.folder-card-name {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 650;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folder-card-count {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.folder-card-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 2px 4px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.folders-head h2 {
-  margin: 0;
   font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
   color: var(--muted);
-  font-weight: 650;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 8px;
 }
-.folder-list { display: flex; flex-direction: column; gap: 4px; }
-.folder-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.folder-btn {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-  padding: 7px 10px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink);
-  min-width: 0;
-}
-.folder-btn:hover { background: #1a232b; border-color: #2f3c46; color: var(--ink); }
-.folder-btn.active {
-  background: var(--accent-dim);
-  border-color: var(--accent);
+.folder-card-open {
   color: var(--accent);
   font-weight: 600;
 }
-.folder-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.folder-count {
-  font-family: var(--mono);
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: #1f2a32;
-  color: var(--muted);
-}
-.folder-btn.active .folder-count { background: rgba(137, 222, 203, 0.2); color: var(--accent); }
-.folder-del {
-  padding: 4px 6px;
-  font-size: 12px;
+.folder-card-del {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 2px 7px;
+  font-size: 13px;
   background: transparent;
   border: 1px solid transparent;
   color: var(--muted);
+  border-radius: 5px;
 }
-.folder-del:hover { color: var(--err); border-color: rgba(255, 107, 139, 0.4); }
-.add-folder-btn {
-  margin-top: 4px;
-  width: 100%;
-  text-align: center;
+.folder-card-del:hover {
+  color: var(--err);
+  border-color: rgba(255, 107, 139, 0.45);
+  background: rgba(255, 107, 139, 0.08);
+}
+.folder-card.add-card {
   border-style: dashed;
-  background: #131a20;
-  color: var(--accent);
   border-color: #3a4c57;
-}
-.add-folder-btn:hover { border-color: var(--accent); background: var(--accent-dim); }
-
-/* Main Content */
-.main-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.main-head {
-  display: flex;
-  flex-wrap: wrap;
+  background: #12181d;
   align-items: center;
-  gap: 10px 14px;
+  justify-content: center;
+  text-align: center;
+  min-height: 122px;
+  color: var(--accent);
 }
-.main-head h2 { margin: 0; font-size: 17px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
-.search-box { margin-left: auto; min-width: 240px; flex: 0 1 300px; }
+.folder-card.add-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+.folder-card.add-card .add-plus { font-size: 26px; line-height: 1; font-weight: 500; }
+.folder-card.add-card .add-label { font-size: 14px; font-weight: 600; }
 
 .grid {
   display: grid;
@@ -593,40 +626,47 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 
 <header class="topbar">
   <div>
-    <h1>Lab Microscopy Hub</h1>
-    <div class="sub" id="hub-subtitle">Loading experiments…</div>
+    <h1><a href="#home" id="hub-home-link" style="color:inherit;text-decoration:none;">Lab Microscopy Hub</a></h1>
+    <div class="sub" id="hub-subtitle">Loading folders…</div>
   </div>
   <div class="spacer"></div>
   <div class="actions">
     <button type="button" id="btn-refresh">Refresh</button>
+    <button type="button" id="btn-add-user">+ Add User Folder</button>
     <button type="button" class="primary" id="btn-new">+ New Experiment</button>
   </div>
 </header>
 
-<div class="hub-layout">
-  <!-- User Folders Sidebar -->
-  <aside class="folders-panel" aria-label="User folders">
-    <div class="folders-head">
+<main class="hub-wrap">
+  <div id="hub-error" class="warn-banner" hidden></div>
+
+  <!-- Front Page: User Folders Grid -->
+  <section id="folders-view">
+    <div class="view-head" style="margin-bottom: 14px;">
       <h2>User Folders</h2>
     </div>
-    <div class="folder-list" id="folder-list"></div>
-    <button type="button" class="add-folder-btn" id="btn-add-user">+ Add User Folder</button>
-  </aside>
+    <div id="folder-grid" class="folder-grid"></div>
+  </section>
 
-  <!-- Experiments Panel -->
-  <main class="main-panel">
-    <div class="main-head">
-      <h2 id="active-folder-heading">All Experiments</h2>
-      <input type="search" id="search-input" class="search-box" placeholder="Search experiments, status, preset…" />
+  <!-- Inside a User Folder: Only that folder's experiments -->
+  <section id="folder-detail-view" hidden>
+    <div class="view-head" style="margin-bottom: 14px;">
+      <button type="button" class="back-btn" id="btn-back-folders">← All Folders</button>
+      <span class="crumb-sep">/</span>
+      <h2 id="active-folder-heading">📁 Folder</h2>
+      <span class="folder-count-pill" id="active-folder-count">0</span>
+      <input type="search" id="search-input" class="search-box" placeholder="Search experiments in this folder…" />
     </div>
-    <div id="hub-error" class="warn-banner" hidden></div>
     <div id="exp-grid" class="grid"></div>
     <div id="exp-empty" class="empty" hidden>
       <h3 id="empty-title">No experiments in this folder yet</h3>
       <p>Click <b>+ New Experiment</b> to browse a folder of microscopy TIFFs and start an analysis.</p>
+      <div style="margin-top: 12px;">
+        <button type="button" class="primary" id="btn-empty-new">+ New Experiment</button>
+      </div>
     </div>
-  </main>
-</div>
+  </section>
+</main>
 
 <!-- New Experiment 3-Step Wizard Modal -->
 <div class="modal-backdrop" id="wizard-backdrop" hidden>
@@ -869,8 +909,37 @@ const $ = (id) => document.getElementById(id);
 let experiments = [];
 let userFolders = [];
 let presetsCatalog = [];
-let activeFolder = "__ALL__";
+let activeFolder = null; // null = Front Page (User Folders grid); string = open folder name
 let pollTimer = 0;
+
+function readFolderFromHash() {
+  const h = (window.location.hash || "").trim();
+  const m = h.match(/^#folder=(.+)$/);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function setActiveFolder(folderName, { updateHash = true } = {}) {
+  activeFolder = folderName || null;
+  if ($("search-input")) $("search-input").value = "";
+  if (updateHash) {
+    const targetHash = activeFolder ? `#folder=${encodeURIComponent(activeFolder)}` : "";
+    if (window.location.hash !== targetHash) {
+      if (targetHash) {
+        window.location.hash = targetHash;
+      } else {
+        history.pushState(null, "", window.location.pathname + window.location.search);
+      }
+    }
+  }
+  renderHub();
+}
+
+activeFolder = readFolderFromHash();
 
 // Wizard state
 let wizStep = 1;
@@ -932,67 +1001,6 @@ function showHubError(msg) {
   el.textContent = msg || "";
 }
 
-// ---------------- User Folders Sidebar ----------------
-function renderFolderSidebar() {
-  const list = $("folder-list");
-  list.replaceChildren();
-
-  const knownNames = new Set(userFolders.map((u) => u.name.toLowerCase()));
-  if (activeFolder !== "__ALL__" && !knownNames.has(activeFolder.toLowerCase())) {
-    activeFolder = "__ALL__";
-  }
-
-  // All Experiments item
-  const allBtn = document.createElement("button");
-  allBtn.type = "button";
-  allBtn.className = "folder-btn" + (activeFolder === "__ALL__" ? " active" : "");
-  allBtn.innerHTML = `<span>📂</span><span class="folder-name">All Experiments</span><span class="folder-count">${experiments.length}</span>`;
-  allBtn.onclick = () => {
-    activeFolder = "__ALL__";
-    renderHub();
-  };
-  list.append(allBtn);
-
-  // Per-user folders
-  for (const u of userFolders) {
-    const row = document.createElement("div");
-    row.className = "folder-row";
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    const isAct = activeFolder.toLowerCase() === u.name.toLowerCase();
-    btn.className = "folder-btn" + (isAct ? " active" : "");
-    btn.innerHTML = `<span>📁</span><span class="folder-name">${escapeHtml(u.name)}</span><span class="folder-count">${u.experiment_count || 0}</span>`;
-    btn.onclick = () => {
-      activeFolder = u.name;
-      renderHub();
-    };
-    row.append(btn);
-
-    if ((u.experiment_count || 0) === 0 && userFolders.length > 1) {
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "folder-del";
-      del.title = `Delete empty folder "${u.name}"`;
-      del.textContent = "×";
-      del.onclick = async (ev) => {
-        ev.stopPropagation();
-        if (!confirm(`Delete empty user folder "${u.name}"?`)) return;
-        try {
-          await apiJson(`/hub-api/users/${encodeURIComponent(u.name)}`, { method: "DELETE" });
-          if (activeFolder.toLowerCase() === u.name.toLowerCase()) activeFolder = "__ALL__";
-          await loadHubData();
-        } catch (err) {
-          showHubError(err.message);
-        }
-      };
-      row.append(del);
-    }
-
-    list.append(row);
-  }
-}
-
 function populateUserSelect(selectEl, selectedName = "") {
   selectEl.replaceChildren();
   for (const u of userFolders) {
@@ -1004,36 +1012,123 @@ function populateUserSelect(selectEl, selectedName = "") {
   }
 }
 
-function renderHub() {
-  renderFolderSidebar();
+// ---------------- Front Page: User Folders Grid ----------------
+function renderFolderGrid() {
+  const grid = $("folder-grid");
+  grid.replaceChildren();
 
-  const heading = $("active-folder-heading");
-  heading.textContent = activeFolder === "__ALL__" ? "📂 All Experiments" : `📁 ${activeFolder}`;
+  for (const u of userFolders) {
+    const folderExps = experiments.filter((e) => (e.owner || "").toLowerCase() === u.name.toLowerCase());
+    const count = folderExps.length;
+    const running = folderExps.filter((e) => e.status === "running" || e.status === "queued").length;
+    const latest = folderExps
+      .map((e) => e.updated_at || "")
+      .filter(Boolean)
+      .sort()
+      .pop();
 
-  const q = ($("search-input").value || "").trim().toLowerCase();
-  const filtered = experiments.filter((e) => {
-    if (activeFolder !== "__ALL__" && (e.owner || "").toLowerCase() !== activeFolder.toLowerCase()) {
-      return false;
+    const card = document.createElement("div");
+    card.className = "folder-card";
+    card.role = "button";
+    card.tabIndex = 0;
+    card.innerHTML = `
+      <div class="folder-card-top">
+        <div class="folder-card-icon">📁</div>
+        <div class="folder-card-info">
+          <h3 class="folder-card-name">${escapeHtml(u.name)}</h3>
+          <div class="folder-card-count">${count} experiment${count === 1 ? "" : "s"}${running ? ` · <span style="color:var(--warn);">${running} processing…</span>` : ""}</div>
+        </div>
+      </div>
+      <div class="folder-card-foot">
+        <span>${latest ? `Updated ${escapeHtml(fmtDate(latest))}` : "Empty folder"}</span>
+        <span class="folder-card-open">Open →</span>
+      </div>
+    `;
+    card.onclick = () => setActiveFolder(u.name);
+    card.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        setActiveFolder(u.name);
+      }
+    };
+
+    if (count === 0 && userFolders.length > 1) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "folder-card-del";
+      del.title = `Delete empty folder "${u.name}"`;
+      del.textContent = "×";
+      del.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (!confirm(`Delete empty user folder "${u.name}"?`)) return;
+        try {
+          await apiJson(`/hub-api/users/${encodeURIComponent(u.name)}`, { method: "DELETE" });
+          await loadHubData();
+        } catch (err) {
+          showHubError(err.message);
+        }
+      };
+      card.append(del);
     }
-    if (!q) return true;
-    const hay = `${e.name} ${e.owner} ${e.status} ${e.id} ${(e.presets || []).join(" ")}`.toLowerCase();
-    return hay.includes(q);
-  });
+
+    grid.append(card);
+  }
+
+  // "+ Add User Folder" card
+  const addCard = document.createElement("button");
+  addCard.type = "button";
+  addCard.className = "folder-card add-card";
+  addCard.innerHTML = `<div class="add-plus">+</div><div class="add-label">Add User Folder</div>`;
+  addCard.onclick = () => openAddUserModal();
+  grid.append(addCard);
+}
+
+function renderHub() {
+  // Normalize activeFolder casing against loaded userFolders
+  if (activeFolder !== null) {
+    const match = userFolders.find((u) => u.name.toLowerCase() === activeFolder.toLowerCase());
+    if (match) {
+      activeFolder = match.name;
+    } else if (userFolders.length > 0) {
+      activeFolder = null;
+    }
+  }
 
   const runningCount = experiments.filter((e) => e.status === "running" || e.status === "queued").length;
   $("hub-subtitle").textContent =
-    `${experiments.length} experiment${experiments.length === 1 ? "" : "s"} · ` +
-    `${userFolders.length} user folder${userFolders.length === 1 ? "" : "s"}` +
+    `${userFolders.length} user folder${userFolders.length === 1 ? "" : "s"} · ` +
+    `${experiments.length} experiment${experiments.length === 1 ? "" : "s"}` +
     (runningCount ? ` · ${runningCount} processing…` : "");
+
+  // Front Page: ONLY user folders (no experiment dump on front page)
+  if (activeFolder === null) {
+    $("folders-view").hidden = false;
+    $("folder-detail-view").hidden = true;
+    renderFolderGrid();
+    return;
+  }
+
+  // Inside a user folder: ONLY that folder's experiments
+  $("folders-view").hidden = true;
+  $("folder-detail-view").hidden = false;
+  $("active-folder-heading").textContent = `📁 ${activeFolder}`;
+
+  const inFolder = experiments.filter((e) => (e.owner || "").toLowerCase() === activeFolder.toLowerCase());
+  $("active-folder-count").textContent = `${inFolder.length} experiment${inFolder.length === 1 ? "" : "s"}`;
+
+  const q = ($("search-input").value || "").trim().toLowerCase();
+  const filtered = inFolder.filter((e) => {
+    if (!q) return true;
+    const hay = `${e.name} ${e.status} ${e.id} ${(e.presets || []).join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
 
   const grid = $("exp-grid");
   grid.replaceChildren();
   $("exp-empty").hidden = filtered.length > 0;
   $("empty-title").textContent = q
-    ? "No experiments match your search"
-    : activeFolder === "__ALL__"
-      ? "No experiments yet"
-      : `No experiments in ${activeFolder}'s folder yet`;
+    ? `No experiments matching "${q}" in ${activeFolder}'s folder`
+    : `No experiments in ${activeFolder}'s folder yet`;
 
   for (const exp of filtered) {
     const card = document.createElement("article");
@@ -1053,7 +1148,6 @@ function renderHub() {
         <span class="badge ${escapeHtml(exp.status)}">${escapeHtml(exp.status)}</span>
       </div>
       <div class="meta-line">
-        <span>Folder: <b>📁 ${escapeHtml(exp.owner || "Hagai")}</b></span>
         <span>Updated: ${escapeHtml(fmtDate(exp.updated_at))}</span>
       </div>
       <div class="stats-row">
@@ -1193,9 +1287,6 @@ async function saveNewUser() {
     await loadHubData();
     if (cb) {
       cb(created.name);
-    } else {
-      activeFolder = created.name;
-      renderHub();
     }
   } catch (err) {
     $("user-error").hidden = false;
@@ -1490,9 +1581,7 @@ function openWizard() {
   mapColumns = ["pos", "condition", "strain", "notes"];
   mapRows = [];
   $("wiz-name").value = "";
-  const defaultOwner = activeFolder !== "__ALL__"
-    ? activeFolder
-    : (userFolders[0] ? userFolders[0].name : "Hagai");
+  const defaultOwner = activeFolder || (userFolders[0] ? userFolders[0].name : "Hagai");
   populateUserSelect($("wiz-owner"), defaultOwner);
   $("wiz-raw-dir").value = "";
   $("wiz-struct-ch").value = "";
@@ -1678,11 +1767,13 @@ async function handleWizardNext() {
         notes: "",
         _n_frames: p.n_frames,
       }));
+      const unwrapped = scanResult.raw_root && scanResult.raw_root.toLowerCase() !== rawDir.replace(/[\\/]+$/, "").toLowerCase();
       $("scan-summary").innerHTML =
         `Found <b>${scanResult.n_positions}</b> position${scanResult.n_positions === 1 ? "" : "s"} · ` +
         `Channels: <b>${escapeHtml((scanResult.channels || []).join(", "))}</b> · ` +
         `Structure channel: <b>${escapeHtml(scanResult.structure_channel)}</b>` +
-        (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "");
+        (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "") +
+        (unwrapped ? `<br><span style="color:var(--muted);">Auto-opened acquisition folder: <code>${escapeHtml(scanResult.raw_root)}</code></span>` : "");
       renderMapTable();
       setWizStep(2);
     } catch (err) {
@@ -1714,7 +1805,7 @@ async function handleWizardSubmit() {
   const payload = {
     name: $("wiz-name").value.trim(),
     owner: $("wiz-owner").value.trim() || "Hagai",
-    raw_dir: $("wiz-raw-dir").value.trim(),
+    raw_dir: (scanResult && scanResult.raw_root) || $("wiz-raw-dir").value.trim(),
     presets: selectedPresets,
     position_rows: cleanRows,
     file_pattern: $("wiz-pattern").value.trim() || null,
@@ -1734,6 +1825,7 @@ async function handleWizardSubmit() {
       body: JSON.stringify(payload),
     });
     closeWizard();
+    setActiveFolder(payload.owner);
     await loadHubData();
   } catch (err) {
     setWizError(err.message);
@@ -1794,9 +1886,17 @@ async function openReportModal(exp) {
 
 // ---------------- Bindings ----------------
 $("btn-new").onclick = openWizard;
+$("btn-empty-new").onclick = openWizard;
 $("btn-refresh").onclick = () => loadHubData();
 $("btn-add-user").onclick = () => openAddUserModal();
+$("btn-back-folders").onclick = () => setActiveFolder(null);
+$("hub-home-link").onclick = (ev) => {
+  ev.preventDefault();
+  setActiveFolder(null);
+};
 $("search-input").oninput = renderHub;
+window.addEventListener("hashchange", () => setActiveFolder(readFolderFromHash(), { updateHash: false }));
+window.addEventListener("popstate", () => setActiveFolder(readFolderFromHash(), { updateHash: false }));
 
 // Wizard controls
 $("wiz-close").onclick = closeWizard;

@@ -113,6 +113,34 @@ def test_browse_directories(tmp_path):
         browse_directories(str(tmp_path / "does_not_exist"))
 
 
+def test_discover_nested_micromanager_acquisition_root(tmp_path):
+    from microscopy.onboarding import discover_raw_experiment
+
+    outer = tmp_path / "KLYEPEC_TBLS_PI_12_11_26"
+    acq = outer / "KLYEPECTBLsPI_1"
+    for pos_name in ("Pos0", "Pos1"):
+        pdir = acq / pos_name
+        pdir.mkdir(parents=True, exist_ok=True)
+        for t in range(2):
+            img = np.full((16, 16), 500 + t * 50, dtype=np.uint16)
+            tifffile.imwrite(pdir / f"img_00000000{t}_GFP_000.tif", img)
+            tifffile.imwrite(pdir / f"img_00000000{t}_PhaseDAPI_000.tif", img)
+
+    # Selecting the outer wrapper folder auto-unwraps to KLYEPECTBLsPI_1
+    res = discover_raw_experiment(outer)
+    assert res["raw_root"] == str(acq.resolve())
+    assert res["fields"] == ["0", "1"]
+    assert res["channels"] == ["GFP", "PhaseDAPI"]
+    assert res["structure_channel"] == "PhaseDAPI"
+
+    # Adding a second acquisition folder inside outer yields a clear error
+    acq2 = outer / "KLYEPECTBLsPI_2" / "Pos0"
+    acq2.mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(acq2 / "img_000000000_PhaseDAPI_000.tif", np.zeros((16, 16), dtype=np.uint16))
+    with pytest.raises(ValueError, match="Found multiple acquisition folders"):
+        discover_raw_experiment(outer)
+
+
 def test_hub_default_dataset_and_path_preserving_auth(tmp_path, monkeypatch):
     cache = tmp_path / "klyepec_cache"
     _make_cache(cache, pos="0", condition="KLYEPEC")
