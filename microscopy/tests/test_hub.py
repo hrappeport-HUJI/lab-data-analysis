@@ -17,7 +17,8 @@ from microscopy.storage import write_json
 
 @contextmanager
 def listening(*roots, **options):
-    with viewer.FastThreadingHTTPServer(roots, port=0, **options) as srv:
+    options.setdefault("port", 0)
+    with viewer.FastThreadingHTTPServer(roots, **options) as srv:
         thread = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
@@ -999,6 +1000,36 @@ def test_founders_csv_export_feedback_inbox_and_review_status(tmp_path):
         st, _, body = http_req(port, f"/hub-api/feedback/{fb_id}", method="DELETE")
         assert st == 200 and json.loads(body)["deleted"] is True
         assert json.loads(http_req(port, "/hub-api/feedback")[2])["total_count"] == 0
+
+
+def test_cookie_persists_across_restart_and_unlock_page(tmp_path, monkeypatch):
+    hub_dir = tmp_path / "hub"
+    monkeypatch.setattr(viewer, "access_key", lambda: "k" * 32)
+
+    with listening(hub_dir=hub_dir, no_auth=False, preload_ram=False) as srv1:
+        port = srv1.server_port
+        # Browser HTML request without cookie gets friendly unlock page with status 403
+        st, hdrs, body = http_req(port, "/hub", headers={"Accept": "text/html"})
+        assert st == 403
+        assert "text/html" in hdrs.get("Content-Type", "")
+        assert b"Unlock Hub" in body
+
+        # Login with access key sets persistent 1-year cookie
+        st, hdrs, _ = http_req(port, "/hub?key=" + "k" * 32)
+        assert st == 303 and hdrs["Location"] == "/hub"
+        set_cookie = hdrs["Set-Cookie"]
+        assert "Max-Age=31536000" in set_cookie
+        cookie_pair = set_cookie.split(";")[0]
+
+        st, _, _ = http_req(port, "/hub", headers={"Cookie": cookie_pair})
+        assert st == 200
+
+    # Restart server on the exact same port: saved cookie STILL works!
+    with listening(hub_dir=hub_dir, port=port, no_auth=False, preload_ram=False) as srv2:
+        assert srv2.server_port == port
+        st, _, body = http_req(port, "/hub", headers={"Cookie": cookie_pair})
+        assert st == 200 and b"NQB Lab Experiment Hub" in body
+
 
 
 

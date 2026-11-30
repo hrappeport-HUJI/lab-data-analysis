@@ -4,6 +4,8 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import getpass
+import hashlib
+import hmac
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -14,6 +16,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import numpy as np
@@ -915,7 +918,11 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         self.hub = None
 
         self.key = None if no_auth else access_key()
-        self.token = secrets.token_urlsafe(32)
+        self.token = (
+            hmac.new(self.key.encode("utf-8"), b"nqb-hub-session-v1", hashlib.sha256).hexdigest()
+            if self.key is not None
+            else secrets.token_urlsafe(32)
+        )
         self.host = host
         names = set(LOOPBACK)
         if network:
@@ -926,6 +933,8 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 names.add(cleaned)
         super().__init__((host, port), Handler)
         self.hosts = {f"{name}:{self.server_port}" for name in names}
+        self._hosts_lock = threading.Lock()
+        self._hosts_refreshed_at = time.monotonic()
         self._extra_host_literals = {
             h.lower() for h in (allow_hosts or ()) if ":" in str(h)
         }
@@ -1265,6 +1274,15 @@ class Handler(BaseHTTPRequestHandler):
         h = host_hdr.lower()
         if h in s.hosts or h in s._extra_host_literals:
             return True
+        if s.host == "0.0.0.0":
+            now = time.monotonic()
+            with s._hosts_lock:
+                if now - s._hosts_refreshed_at >= 30.0:
+                    for name in local_addresses():
+                        s.hosts.add(f"{name}:{s.server_port}")
+                    s._hosts_refreshed_at = now
+                if h in s.hosts:
+                    return True
         if s._allow_tailscale_magicdns and ip.version == 4 and ip in _TAILSCALE_NET:
             # Accept Tailscale MagicDNS <hostname>.<tailnet>.ts.net:<port>
             suffix = f".ts.net:{s.server_port}"
@@ -1501,6 +1519,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply({"deleted": True, "id": fid})
         return self.reply(404)
 
+    def _reply_unlock_page(self, url, *, bad_key=False):
+        import html as _html
+        target_path = _html.escape(url.path or "/hub", quote=True)
+        err_html = (
+            '<div style="color:#ff6b8b;font-size:12.5px;margin-bottom:10px;">Invalid access key. Please check the link or paste the Hub key below.</div>'
+            if bad_key
+            else ""
+        )
+        page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NQB Lab Experiment Hub — Unlock</title>
+<style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#10151a;color:#e1e9ed;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:20px}}
+.box{{width:min(420px,100%);background:#141a1e;border:1px solid #344049;border-radius:10px;padding:24px;box-shadow:0 18px 48px rgba(0,0,0,.45)}}
+h1{{margin:0 0 6px;font-size:18px}}
+p{{margin:0 0 14px;color:#9eb0bc;font-size:13px}}
+input{{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:6px;border:1px solid #45535e;background:#202a31;color:#e1e9ed;font:13px ui-monospace,Consolas,monospace;margin-bottom:12px}}
+button{{width:100%;padding:9px 12px;border-radius:6px;border:1px solid #89decb;background:rgba(137,222,203,.16);color:#89decb;font:600 13.5px inherit;cursor:pointer}}
+button:hover{{background:rgba(137,222,203,.26)}}
+</style></head><body><form class="box" method="GET" action="{target_path}">
+<h1>NQB Lab Experiment Hub</h1>
+<p>Enter the lab access key once — this browser will stay unlocked automatically, even across server restarts.</p>
+{err_html}<input name="key" type="password" placeholder="Paste access key…" autofocus required>
+<button type="submit">Unlock Hub →</button></form></body></html>"""
+        return self.reply(403, "text/html; charset=utf-8", page.encode("utf-8"))
+
     def dispatch(self):
         s = self.server
         if not self._check_origin_and_client():
@@ -1511,9 +1555,16 @@ class Handler(BaseHTTPRequestHandler):
             if "key" in query and secrets.compare_digest(query["key"].encode(), s.key.encode()):
                 return self.reply(303, headers={
                     "Location": self._redirect_target(url),
-                    "Set-Cookie": f"{s.cookie_name}={s.token}; HttpOnly; SameSite=Strict; Path=/",
+                    "Set-Cookie": f"{s.cookie_name}={s.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
                 })
             if not self._authorized():
+                accept = self.headers.get("Accept", "")
+                if (
+                    "text/html" in accept
+                    and not url.path.startswith("/hub-api/")
+                    and DATA_PREFIX not in url.path
+                ):
+                    return self._reply_unlock_page(url, bad_key=("key" in query))
                 return self.reply(403, data=b"Open the viewer using the access link printed at startup.")
 
         # Lab Hub routes
