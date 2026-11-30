@@ -919,10 +919,13 @@ button.review-done-btn.is-done {
       <section id="wiz-step-2" hidden>
         <div class="scan-banner" id="scan-summary"></div>
         <div class="map-tools" style="margin-top: 10px;">
-          <input type="text" id="bulk-range" placeholder="Pos range (e.g. 0-9 or all)" style="width: 195px;" />
-          <select id="bulk-col" style="width: 130px;"></select>
-          <input type="text" id="bulk-val" placeholder="Value (e.g. Amp 5ug/mL)" style="width: 185px;" />
-          <button type="button" id="bulk-apply">Fill</button>
+          <strong id="bulk-title">Bulk Fill Positions</strong>
+          <input type="text" aria-label="Range (blank uses checked rows)" id="bulk-range" placeholder="0-7, 12-15 or all" />
+          <button type="button" id="bulk-all">Select all</button>
+          <button type="button" id="bulk-none">Select none</button>
+          <div class="map-tools" id="bulk-fields"></div>
+          <button type="button" id="bulk-apply">Apply to range</button>
+          <output role="status" id="bulk-status"></output>
           <button type="button" id="btn-add-col">+ Column</button>
           <button type="button" id="btn-paste-toggle">Paste Excel / CSV</button>
         </div>
@@ -946,6 +949,12 @@ button.review-done-btn.is-done {
 
         <!-- Microscopy-specific options -->
         <div id="wiz-opts-microscopy">
+          <div class="field"><label for="wiz-pretrained-model">Custom Omnipose model weights (optional)</label>
+          <div class="map-tools"><input id="wiz-pretrained-model" type="text" placeholder="Blank = default bact_phase_omni">
+          <button id="browse-model" type="button">Browse…</button></div></div>
+          <div class="field"><label for="wiz-min-cell-area">Min cell area (px²)</label>
+          <input id="wiz-min-cell-area" type="number" min="1" step="1" placeholder="Auto (default)">
+          <small>Merges smaller fragments into a neighboring cell to prevent split outlines.</small></div>
           <label style="display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12.5px;">
             <input type="checkbox" id="wiz-omnipose" checked />
             Use Omnipose bacterial segmentation on NVIDIA GPU (recommended; uncheck for fast CPU threshold only)
@@ -1237,6 +1246,7 @@ let lastScanSignature = "";
 let savedPresetSelection = null; // { type: string, presets: Set<string> } | null
 let mapColumns = ["pos", "condition", "strain", "notes"];
 let mapRows = [];
+let selectedRows = new WeakSet();
 
 // File browser modal state
 let fbTargetInputId = "wiz-raw-dir";
@@ -1878,6 +1888,11 @@ function setFbError(msg) {
 }
 
 function updateFbSelectionDisplay() {
+  if (fbTargetInputId === "wiz-pretrained-model") {
+    $("fb-selected-display").textContent = "Open a folder and click a weights file";
+    $("fb-confirm").disabled = true;
+    return;
+  }
   const chosen = fbSelectedPath || (fbCurrentData ? fbCurrentData.path : "");
   if (chosen) {
     $("fb-selected-display").textContent = chosen;
@@ -2016,6 +2031,17 @@ function renderFbTable() {
       <td class="size-cell">${escapeHtml(fmtSize(f.size))}</td>
       <td class="act-cell"></td>
     `;
+    if (fbTargetInputId === "wiz-pretrained-model") {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.textContent = "Choose";
+      tr.lastElementChild.append(pick);
+      tr.onclick = () => {
+        const separator = data.path.includes("\\") ? "\\" : "/";
+        $(fbTargetInputId).value = data.path.replace(/[\\/]$/, "") + separator + f.name;
+        closeFileBrowser();
+      };
+    }
     tbody.append(tr);
   }
 
@@ -2064,7 +2090,10 @@ async function fbNavigate(pathStr, { pushHistory = true, refresh = false, rethro
     if (data.pos_dirs > 0) badges.push(`✓ ${data.pos_dirs} Pos* folder${data.pos_dirs === 1 ? "" : "s"}`);
     if (data.tiff_count > 0 && !data.scanlag_scans) badges.push(`✓ ${data.tiff_count} TIFF image${data.tiff_count === 1 ? "" : "s"}`);
     if (data.has_metadata) badges.push("✓ Micro-Manager metadata.txt");
-    if (badges.length) {
+    if (fbTargetInputId === "wiz-pretrained-model") {
+      statusEl.className = "fb-status-bar";
+      statusEl.textContent = "Double-click folders to open them. Choose a weights file to use it.";
+    } else if (badges.length) {
       statusEl.className = "fb-status-bar detected";
       statusEl.textContent = badges.join("  ·  ") + " — click 'Select This Folder' below to use it.";
     } else if (!data.path) {
@@ -2085,6 +2114,7 @@ async function fbNavigate(pathStr, { pushHistory = true, refresh = false, rethro
 
 function openFileBrowser(targetInputId, title = "Select Folder") {
   fbTargetInputId = targetInputId;
+  $("fb-confirm").hidden = targetInputId === "wiz-pretrained-model";
   $("fb-title").textContent = title;
   fbHistory = [];
   fbHistIdx = -1;
@@ -2092,7 +2122,10 @@ function openFileBrowser(targetInputId, title = "Select Folder") {
   fbCurrentData = null;
   setFbError("");
   $("fb-backdrop").hidden = false;
-  const startPath = ($(targetInputId).value || "").trim();
+  const inputPath = $(targetInputId).value.trim();
+  const startPath = targetInputId === "wiz-pretrained-model"
+    ? inputPath.slice(0, Math.max(inputPath.lastIndexOf("/"), inputPath.lastIndexOf("\\")) + 1)
+    : inputPath;
   if (startPath) {
     fbNavigate(startPath, { rethrow: true }).catch(() => fbNavigate(""));
   } else {
@@ -2168,6 +2201,11 @@ function openWizard() {
   wizType = "microscopy";
   mapColumns = ["pos", "condition", "strain", "notes"];
   mapRows = [];
+  $("bulk-fields").replaceChildren();
+  $("bulk-range").value = "";
+  $("bulk-status").textContent = "";
+  $("wiz-pretrained-model").value = "";
+  $("wiz-min-cell-area").value = "";
   $("wiz-name").value = "";
   const defaultOwner = activeFolder || (userFolders[0] ? userFolders[0].name : "Hagai");
   populateUserSelect($("wiz-owner"), defaultOwner);
@@ -2220,19 +2258,23 @@ function renderMapTable() {
   const isScanlag = wizType === "scanlag";
   const readonlyCols = isScanlag ? new Set(["scanner", "plate"]) : new Set(["pos"]);
 
-  const bulkCol = $("bulk-col");
-  const prevBulk = bulkCol.value;
-  bulkCol.replaceChildren();
-  for (const col of mapColumns) {
-    if (readonlyCols.has(col)) continue;
-    bulkCol.add(new Option(col, col));
+  $("bulk-title").textContent = isScanlag ? "Bulk Fill Plates" : "Bulk Fill Positions";
+  const fields = $("bulk-fields");
+  const previous = new Map([...fields.children].map(input => [input.dataset.col, input.value]));
+  fields.replaceChildren();
+  for (const col of mapColumns.filter(col => !readonlyCols.has(col))) {
+    const input = document.createElement("input");
+    input.dataset.col = col;
+    input.placeholder = col === "exclude" ? "Exclude (true/false)" : col;
+    input.setAttribute("aria-label", "Bulk " + col);
+    input.value = previous.get(col) || "";
+    fields.append(input);
   }
-  if (prevBulk && mapColumns.includes(prevBulk) && !readonlyCols.has(prevBulk)) {
-    bulkCol.value = prevBulk;
-  }
-
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
+  const selectHeader = document.createElement("th");
+  selectHeader.textContent = "Select";
+  hr.append(selectHeader);
   for (const col of mapColumns) {
     const th = document.createElement("th");
     if (col === "pos") th.textContent = "Position";
@@ -2254,6 +2296,16 @@ function renderMapTable() {
   for (let i = 0; i < mapRows.length; i++) {
     const row = mapRows[i];
     const tr = document.createElement("tr");
+    const selectCell = tr.insertCell();
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = selectedRows.has(row);
+    check.setAttribute("aria-label", "Select " + (row.pos ?? (row.scanner + " plate " + row.plate)));
+    check.onchange = () => {
+      $("bulk-range").value = "";
+      if (check.checked) selectedRows.add(row); else selectedRows.delete(row);
+    };
+    selectCell.append(check);
     if (isScanlag && row.exclude) tr.style.opacity = "0.52";
     for (const col of mapColumns) {
       const td = document.createElement("td");
@@ -2404,16 +2456,13 @@ function parseDelimited(text) {
 function applyBulkFill() {
   setWizError("");
   const spec = ($("bulk-range").value || "").trim().toLowerCase();
-  const col = $("bulk-col").value;
-  const val = $("bulk-val").value;
-  if (!col) return;
-
-  if (wizType === "scanlag") {
-    const setVal = col === "exclude" ? parseBoolish(val) : val;
-    let matcher = () => false;
-    if (!spec || spec === "all" || spec === "*") {
-      matcher = () => true;
-    } else if (spec.includes(":")) {
+  const fields = [...$("bulk-fields").children].filter(input => input.value.trim());
+  if (!fields.length) return setWizError("Enter at least one value to fill.");
+  let matcher;
+  if (!spec) matcher = row => selectedRows.has(row);
+  else if (spec === "all" || spec === "*") matcher = () => true;
+  else if (wizType === "scanlag") {
+    if (spec.includes(":")) {
       const rules = [];
       for (const chunk of spec.split(/\s+/)) {
         if (!chunk) continue;
@@ -2448,33 +2497,23 @@ function applyBulkFill() {
         matcher = (row) => names.has(String(row.scanner).toLowerCase());
       }
     }
-    for (const row of mapRows) {
-      if (matcher(row)) row[col] = setVal;
-    }
-    renderMapTable();
-    return;
-  }
-
-  let matcher = () => false;
-  if (!spec || spec === "all" || spec === "*") {
-    matcher = () => true;
   } else {
-    const allowed = new Set();
-    for (const part of spec.split(",")) {
-      const m = part.trim().match(/^(\d+)\s*-\s*(\d+)$/);
-      if (m) {
-        const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
-        for (let k = Math.min(a, b); k <= Math.max(a, b); k++) allowed.add(String(k));
-      } else {
-        const cleaned = part.trim().replace(/^pos/i, "");
-        if (cleaned) allowed.add(cleaned);
-      }
-    }
-    matcher = (p) => allowed.has(String(p).replace(/^pos/i, ""));
+    const parts = spec.split(",").map(part => part.trim().replace(/pos\s*(?=\d)/gi, ""));
+    const spans = parts.map(part => part.match(/^(\d+)(?:\s*-\s*(\d+))?$/));
+    if (spans.some(span => !span)) return setWizError("Use a range like 0-7, 12-15 or all.");
+    matcher = row => {
+      const id = Number(String(row.pos).replace(/^pos/i, ""));
+      return spans.some(([, start, end = start]) => id >= Math.min(+start, +end) && id <= Math.max(+start, +end));
+    };
   }
-  for (const row of mapRows) {
-    if (matcher(row.pos)) row[col] = val;
+  const selected = mapRows.filter(matcher);
+  if (!selected.length) return setWizError("Enter a matching range or check rows.");
+  for (const row of selected) for (const input of fields) {
+    const col = input.dataset.col;
+    row[col] = col === "exclude" ? parseBoolish(input.value) : input.value.trim();
   }
+  $("bulk-status").textContent = 'Applied to ' + selected.length +
+    (wizType === "scanlag" ? " plates" : " positions") + (spec ? " (" + spec + ")" : " (checked)");
   renderMapTable();
 }
 
@@ -2593,7 +2632,6 @@ async function handleWizardNext() {
           `<b>${scanResult.n_plates}</b> plate slots (${scanResult.n_plates_per_scanner}/scanner)` +
           (scDetails ? `<br><span style="color:var(--muted);">${scDetails}</span>` : "");
         $("bulk-range").placeholder = "Plates (e.g. 1-3, S1:4-6, all)";
-        $("bulk-val").placeholder = "Value (or true/false for exclude)";
         $("paste-text").placeholder = "Paste from Excel/CSV with header row (e.g. scanner, plate, condition, strain — or condition, scanner, plates)";
       } else {
         const intervalVal = $("wiz-interval").value.trim();
@@ -2624,7 +2662,6 @@ async function handleWizardNext() {
           (scanResult.used_micromanager_metadata ? " · Micro-Manager metadata detected" : "") +
           (unwrapped ? `<br><span style="color:var(--muted);">Auto-opened acquisition folder: <code>${escapeHtml(scanResult.raw_root)}</code></span>` : "");
         $("bulk-range").placeholder = "Pos range (e.g. 0-9 or all)";
-        $("bulk-val").placeholder = "Value (e.g. Amp 5ug/mL)";
         $("paste-text").placeholder = "Paste directly from Excel (tab-separated) or CSV with header row (must include 'pos' column)";
       }
       lastScanSignature = scanSig;
@@ -2678,6 +2715,10 @@ async function handleWizardSubmit() {
     payload.structure_channel = $("wiz-struct-ch").value.trim() || null;
     payload.frame_interval_s = intervalVal ? Number(intervalVal) : null;
     payload.masks_dir = $("wiz-masks-dir").value.trim() || null;
+    const area = $("wiz-min-cell-area");
+    if (!area.reportValidity()) return;
+    payload.min_cell_area_px = area.value ? area.valueAsNumber : null;
+    payload.pretrained_model = $("wiz-pretrained-model").value.trim() || null;
     payload.use_omnipose = $("wiz-omnipose").checked;
     payload.allow_threshold_fallback = !payload.use_omnipose;
   }
@@ -2777,8 +2818,14 @@ $("wiz-browse-raw").onclick = () => {
   const spec = getTypeSpec(wizType);
   openFileBrowser("wiz-raw-dir", `Select ${spec.input_label || "Raw Data Folder"}`);
 };
+$("browse-model").onclick = () => openFileBrowser("wiz-pretrained-model", "Choose Omnipose weights file");
 $("wiz-browse-masks").onclick = () => openFileBrowser("wiz-masks-dir", "Select Pre-computed Masks Folder");
 
+for (const id of ["bulk-all", "bulk-none"]) $(id).onclick = () => {
+  selectedRows = new WeakSet(id === "bulk-all" ? mapRows : []);
+  $("bulk-range").value = "";
+  renderMapTable();
+};
 $("bulk-apply").onclick = applyBulkFill;
 $("btn-add-col").onclick = () => {
   const col = (prompt("New column name (e.g. concentration, antibiotic, media):") || "").trim();

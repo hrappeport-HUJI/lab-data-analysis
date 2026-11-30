@@ -8,6 +8,7 @@ from scipy import ndimage as ndi
 
 from microscopy.fast_omnipose import (
     AsyncNpzWriter,
+    FastOmniposeRunner,
     normalize_frame_quantiles,
     pack_active_rois,
     save_npz_zlib1,
@@ -22,6 +23,7 @@ from microscopy.founder_tracker import (
     filter_phase_dark_labels,
     group_frame0_founders,
     measure_footprint_channels,
+    merge_small_labels,
     score_frame0_founder,
     track_field,
     track_founder,
@@ -740,3 +742,101 @@ def test_paired_doublet_tracking_dividing_and_static_self_contact_immunity():
 
 
 
+
+
+def test_merge_small_labels_rejoins_tip_and_drops_disconnected_speck():
+    labels = np.zeros((20, 20), dtype=np.int32)
+    labels[4:9, 3:12] = 8
+    labels[4:9, 12:14] = 5
+    labels[16, 16] = 8  # disconnected speck even though the raw ID is reused
+    clean = merge_small_labels(labels, 25)
+    assert np.all(clean[4:9, 3:14] == 8)
+    assert np.count_nonzero(clean) == 55
+    assert labels[16, 16] == 8
+
+
+@pytest.mark.parametrize(("minimum", "decision"), [(1, "division"), (25, "no_division")])
+def test_raw_small_fragment_cannot_confirm_division(minimum, decision):
+    first = np.zeros((64, 64), dtype=np.int32)
+    first[28:33, 22:32] = 1
+    split = first.copy()
+    split[28:33, 19:31] = 1
+    split[28:33, 31:35] = 2
+    result = track_founder([first, split, split], 30, 27, cfg=TrackerConfig(min_cell_area_px=minimum))
+    assert result.decision == decision
+
+
+def test_focus_metadata_across_preflight_and_direct_step():
+    sharp = _make_bg()
+    labels = np.zeros(sharp.shape, dtype=np.int32)
+    _draw_rod(labels, sharp, 1, 60, 40, 60)
+    tracker = FieldTracker(labels, {"F": (60, 50)}, phase0=sharp)
+    blurred = ndi.gaussian_filter(sharp, 3)
+    ratio = compute_focus_score(blurred) / compute_focus_score(sharp)
+    assert not tracker.check_focus_and_shift(1, blurred)[0]
+    tracker.pause_defocused(1)
+    tracker.step(2, labels, phase_image=sharp)
+    tracker.step(3, labels, phase_image=blurred)
+    assert tracker.defocused_frames == [1, 3]
+    assert tracker.focus_scores == pytest.approx({0: 1, 1: ratio, 2: 1, 3: ratio})
+    result = tracker.finish(3)["F"]
+    assert result.contains_defocus_pause
+    assert result.tracking_end_reason == "defocus_truncated"
+
+
+def test_runner_loads_pretrained_model(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import Mock
+
+    weights = tmp_path / "fine_tuned"
+    with pytest.raises(ValueError, match="model file"):
+        FastOmniposeRunner(pretrained_model=weights)
+    weights.touch()
+    constructor = Mock()
+    omni = ModuleType("omnipose")
+    omni.core = ModuleType("omnipose.core")
+    monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
+    monkeypatch.setitem(sys.modules, "omnipose", omni)
+    monkeypatch.setitem(sys.modules, "omnipose.core", omni.core)
+    monkeypatch.setitem(sys.modules, "cellpose_omni", SimpleNamespace(
+        models=SimpleNamespace(CellposeModel=constructor), transforms=object()))
+    FastOmniposeRunner(gpu=False, pretrained_model=weights).load_model()
+    constructor.assert_called_once_with(gpu=False, pretrained_model=str(weights))
+
+
+def test_onboarding_focus_timeline_after_tracking_finishes(tmp_path):
+    import json
+    import tifffile
+    from microscopy.onboarding import run_onboarding
+
+    raw = tmp_path / "raw"
+    pos = raw / "Pos0"
+    pos.mkdir(parents=True)
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    sharp = _make_bg((48, 48)).astype(np.uint16)
+    planes = [sharp, np.full_like(sharp, 2000), sharp]
+    for idx, plane in enumerate(planes):
+        tifffile.imwrite(pos / f"img_{idx:09d}_Phase_000.tif", plane)
+    np.save(masks / "Pos0.npy", np.zeros((3, 48, 48), np.int32))
+    out = tmp_path / "out"
+    manifest = run_onboarding(raw, out, presets=["founder_v2", "raw_viewer"],
+                              masks_dir=masks, min_cell_area_px=29)
+    assert manifest["min_cell_area_px"] == 29
+    for preset in manifest["presets"]:
+        data = json.loads((out / f"cache_{preset}" / "0" / "tracking.json").read_bytes())
+        assert data["records"] == []
+        assert data["defocused_frames"] == [1]
+        assert data["focus_scores"] == [1.0, 0.0, 1.0]
+        assert data["min_cell_area_px"] == 29
+
+@pytest.mark.parametrize(("threshold", "remaining_area"), [(25, 27), (28, 0)])
+def test_small_neighbors_accumulate_before_final_cutoff(threshold, remaining_area):
+    labels = np.zeros((9, 12), dtype=np.int32)
+    labels[3:6, 1:4] = 1
+    labels[3:6, 4:7] = 2
+    labels[3:6, 7:10] = 3
+    cleaned = merge_small_labels(labels, threshold)
+    assert np.count_nonzero(cleaned) == remaining_area
+    assert len(np.unique(cleaned[cleaned > 0])) <= 1

@@ -30,7 +30,7 @@ from ._format import (
     LEVELS, NATIVE, PIXEL_DTYPE, box_resize, channel_name, component,
     natural_key, overview_pixels, overview_shape,
 )
-from .explorer import build_explorer_bundle, export_founders_csv
+from .explorer import _position_focus, build_explorer_bundle, export_founders_csv
 from .hub import HubManager, _slugify, browse_directories
 from .review_store import StandaloneReviewStore, apply_standalone_review
 
@@ -496,7 +496,13 @@ class PositionDataset:
                     if polys and polys[0]:
                         previous[int(i)] = np.mean(polys[0], axis=0).round(1).tolist()
                 anchors.append(previous.copy())
-        return dict(data, anchors=anchors, channels=channels, height=height, width=width), acquired
+        extra_focus = {}
+        if "defocused_frames" not in data:
+            qc = _position_focus(pos, data, self.cache_roots)
+            extra_focus["defocused_frames"] = qc["frames"]
+            if "focus_scores" not in data and qc.get("focus_scores") is not None:
+                extra_focus["focus_scores"] = qc["focus_scores"]
+        return dict(data, anchors=anchors, channels=channels, height=height, width=width, **extra_focus), acquired
 
     def _apply_review_overlay(self, base_meta, revision, rows_by_id):
         frames = base_meta.get("frames")
@@ -662,6 +668,7 @@ class PositionDataset:
             self.positions,
             tracking_by_pos,
             metrics_csv=self.metrics_csv,
+            cache_dirs=self.cache_roots,
             title=f"{self.experiment_name} — Founder Data Explorer" if self.experiment_name else None,
             review_mode=review_mode,
             review_meta={

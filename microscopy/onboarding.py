@@ -27,7 +27,7 @@ import argparse
 from collections import defaultdict
 from contextlib import ExitStack
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -40,7 +40,7 @@ from scipy import ndimage
 import tifffile
 
 from . import micromanager
-from .founder_tracker import FieldTracker, TrackerConfig, group_frame0_founders
+from .founder_tracker import FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels
 from .position_viewer._format import component, natural_key
 from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _write_position
 from .position_viewer.review_store import StandaloneReviewStore
@@ -443,6 +443,37 @@ def _check_cancelled(ctx: dict[str, Any]) -> None:
         raise RuntimeError("Job cancelled")
 
 
+def _cache_focus_metadata(sources, structure, n_frames, monitor):
+    """Score remaining frames in acquisition order as the cache reads each plane."""
+    indices, read = sources[structure]
+    scores = [None] * n_frames
+    for idx, ratio in monitor.focus_scores.items():
+        scores[idx] = round(ratio, 3)
+
+    def read_with_focus(idx):
+        plane = read(idx)
+        if idx > monitor.last_frame:
+            monitor.check_focus(idx, plane)
+            if idx in monitor.focus_scores:
+                scores[idx] = round(monitor.focus_scores[idx], 3)
+        return plane
+
+    sources[structure] = (indices, read_with_focus)
+    return {"focus_scores": scores, "defocused_frames": monitor.defocused_frames}
+
+
+def validate_model_options(
+    pretrained_model: str | Path | None, min_cell_area_px: int | None,
+) -> tuple[str | None, int | None]:
+    model = Path(pretrained_model).resolve() if pretrained_model else None
+    if model is not None and not model.is_file():
+        raise ValueError(f"Pretrained model file does not exist: {model}")
+    if min_cell_area_px is not None:
+        if type(min_cell_area_px) is not int or min_cell_area_px <= 0:
+            raise ValueError("min_cell_area_px must be a positive integer")
+    return str(model) if model else None, min_cell_area_px
+
+
 def _run_raw_viewer(ctx: dict[str, Any]) -> dict[str, Any]:
     """Preset: build a raw Position Viewer cache with zero segmentation."""
     out_dir = Path(ctx["cache_dir"])
@@ -468,6 +499,9 @@ def _run_raw_viewer(ctx: dict[str, Any]) -> dict[str, Any]:
                     "frames": finfo["frames"],
                     "structure_channel": structure,
                     "preset": "raw_viewer",
+                    "pretrained_model": ctx.get("pretrained_model"),
+                    "min_cell_area_px": ctx.get("min_cell_area_px"),
+                    **_cache_focus_metadata(sources, structure, len(finfo["frames"]), FocusMonitor(TrackerConfig())),
                 },
             )
             entries_out.append(entry)
@@ -579,7 +613,8 @@ _F0_SCORE_COLUMNS = (
 )
 
 
-def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
+def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None = None,
+                    min_cell_area_px: int | None = None) -> dict[str, Any]:
     """Preset: FieldTracker founder tracking, lag times, overlays, and Explorer metrics CSV.
 
     When ``masks_dir`` is omitted and ``use_omnipose=True``, loads ``bact_phase_omni``
@@ -592,6 +627,12 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
     structure = ctx["discovery"]["structure_channel"]
     masks_dir = ctx.get("masks_dir")
     tcfg = ctx.get("tracker_config") or TrackerConfig()
+    pretrained_model, min_cell_area_px = validate_model_options(
+        pretrained_model if pretrained_model is not None else ctx.get("pretrained_model"),
+        min_cell_area_px if min_cell_area_px is not None else ctx.get("min_cell_area_px"),
+    )
+    if min_cell_area_px is not None:
+        tcfg = replace(tcfg, min_cell_area_px=min_cell_area_px)
     use_omnipose = bool(ctx.get("use_omnipose", True))
     allow_fallback = bool(ctx.get("allow_threshold_fallback", False))
 
@@ -623,8 +664,10 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
             try:
                 from . import fast_omnipose as _fo
 
-                runner = _fo.FastOmniposeRunner(model_type="bact_phase_omni", gpu=True, cfg=tcfg)
-                _emit_progress(ctx, "Acquiring GPU lock and loading Omnipose (bact_phase_omni)…")
+                runner = _fo.FastOmniposeRunner(
+                    model_type="bact_phase_omni", gpu=True, cfg=tcfg, pretrained_model=pretrained_model
+                )
+                _emit_progress(ctx, f"Acquiring GPU lock and loading Omnipose ({pretrained_model or 'bact_phase_omni'})…")
                 stack.enter_context(runner.gpu_session("founder_v2"))
                 t_load = runner.load_model()
                 _emit_progress(ctx, f"Omnipose ready ({t_load:.1f}s) — starting {n_pos} position(s)…")
@@ -663,6 +706,10 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                             "frames": frames,
                             "structure_channel": structure,
                             "preset": "founder_v2",
+                            "pretrained_model": pretrained_model,
+                            "min_cell_area_px": tcfg.min_cell_area_px,
+                            "focus_scores": [],
+                            "defocused_frames": [],
                             "segmentation_method": "none",
                         },
                     )
@@ -734,6 +781,8 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                 else:
                     l0 = ndimage.label(_threshold_colony_mask(ph0))[0].astype(np.int32)
 
+                if not use_fast_omni:
+                    l0 = merge_small_labels(l0, tcfg.min_cell_area_px)
                 frame_polys[0] = list(_label_polygons(l0))
                 frame_fg_masks[0] = l0 > 0
 
@@ -805,6 +854,7 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                             phase_image=ph_f,
                             bg_median=bg_f,
                             dark_ratio_max=tcfg.dark_ratio_max,
+                            min_cell_area_px=tcfg.min_cell_area_px,
                         )
                         tracker.step(
                             f_idx,
@@ -821,6 +871,7 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                             lbl_f = np.asarray(pre_masks[f_idx], dtype=np.int32)
                         else:
                             lbl_f = ndimage.label(_threshold_colony_mask(ph_f))[0].astype(np.int32)
+                        lbl_f = merge_small_labels(lbl_f, tcfg.min_cell_area_px)
                         tracker.step(
                             f_idx,
                             lbl_f,
@@ -975,6 +1026,9 @@ def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
                         "frames": frames,
                         "structure_channel": structure,
                         "preset": "founder_v2",
+                        "pretrained_model": pretrained_model,
+                        "min_cell_area_px": tcfg.min_cell_area_px,
+                        **_cache_focus_metadata(sources, structure, n_frames, tracker.focus),
                         "segmentation_method": seg_method,
                     },
                 )
@@ -1081,6 +1135,8 @@ def run_onboarding(
     structure_channel: str | None = None,
     frame_interval_s: float | None = None,
     masks_dir: str | Path | None = None,
+    pretrained_model: str | Path | None = None,
+    min_cell_area_px: int | None = None,
     use_omnipose: bool = True,
     allow_threshold_fallback: bool = False,
     progress_cb: Callable[[str], None] | None = None,
@@ -1089,6 +1145,9 @@ def run_onboarding(
 ) -> dict[str, Any]:
     """Validate inputs, run chosen analysis preset(s), and initialize reviews.sqlite."""
     raw_root = Path(raw_dir).resolve()
+    pretrained_model, min_cell_area_px = validate_model_options(pretrained_model, min_cell_area_px)
+    if min_cell_area_px is None:
+        min_cell_area_px = TrackerConfig.min_cell_area_px
     dest = Path(out_dir).resolve()
     if dest == raw_root or dest.is_relative_to(raw_root):
         raise ValueError("Output directory must be outside the raw acquisition folder")
@@ -1130,6 +1189,8 @@ def run_onboarding(
             "entries": check["selected_entries"],
             "discovery": check["discovery"],
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
+            "pretrained_model": pretrained_model,
+            "min_cell_area_px": min_cell_area_px,
             "use_omnipose": use_omnipose,
             "allow_threshold_fallback": allow_threshold_fallback,
             "progress_cb": progress_cb,
@@ -1151,6 +1212,8 @@ def run_onboarding(
         serve_cmd.extend(["--metrics-csv", str(primary_metrics_csv)])
 
     manifest = {
+        "pretrained_model": pretrained_model,
+        "min_cell_area_px": min_cell_area_px,
         "raw_root": str(raw_root),
         "out_dir": str(dest),
         "position_map": str(Path(position_map).resolve()) if position_map else None,
@@ -1195,6 +1258,8 @@ def main(argv=None):
                      help="Disable Omnipose GPU segmentation and use CPU phase thresholding")
     run.add_argument("--allow-threshold-fallback", action="store_true",
                      help="Allow simple phase thresholding if Omnipose is unavailable for founder_v2")
+    run.add_argument("--pretrained-model", type=Path)
+    run.add_argument("--min-cell-area-px", type=int)
     run.add_argument("--quiet-manifest", action="store_true",
                      help="Write onboarding_manifest.json without echoing the full JSON to stdout")
 
@@ -1225,6 +1290,8 @@ def main(argv=None):
         structure_channel=args.structure_channel,
         frame_interval_s=args.frame_interval_s,
         masks_dir=args.masks_dir,
+        pretrained_model=args.pretrained_model,
+        min_cell_area_px=args.min_cell_area_px,
         use_omnipose=args.use_omnipose,
         allow_threshold_fallback=args.allow_threshold_fallback,
         log_progress=True,

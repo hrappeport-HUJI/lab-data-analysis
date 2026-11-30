@@ -108,6 +108,7 @@ td.name { font-family: var(--sans); font-size: 12px; }
   </div>
   <div class="head-right">
     <div class="views" id="views" role="group" aria-label="Preset views"></div>
+    <label id="focus-control" hidden><input type="checkbox" id="show-focus" checked> Show defocused frames (<span id="focus-count">0</span>)</label>
     <label class="jump-toggle" title="Clicking a point jumps the microscopy viewer above to that position and zooms in on that founder">
       <input type="checkbox" id="autojump" checked>
       Jump to viewer on click
@@ -380,6 +381,12 @@ function bootViewer(B, opts = {}) {
   function applyView(v) {
     if (v.x && COLS[v.x]) { state.x = v.x; state.scale.x = v.x_scale || COLS[v.x].scale || "linear"; state.lim.x = v.x_limits ? [...v.x_limits] : [null, null]; }
     if (v.y && COLS[v.y]) { state.y = v.y; state.scale.y = v.y_scale || COLS[v.y].scale || "linear"; state.lim.y = v.y_limits ? [...v.y_limits] : [null, null]; }
+    if (!COLS.strain && COLS.condition && (v.color_by === "strain" || v.split_by === "strain" || v.filters?.strain)) {
+      // Older saved views called the shared condition/strain dimension "strain".
+      v = { ...v, color_by: v.color_by === "strain" ? "condition" : v.color_by,
+        split_by: v.split_by === "strain" ? "condition" : v.split_by,
+        filters: v.filters?.strain ? { ...v.filters, condition: v.filters.strain } : v.filters };
+    }
     if (v.color_by && COLS[v.color_by]) state.colorBy = v.color_by;
     if (v.split_by !== undefined) state.splitBy = v.split_by && COLS[v.split_by] && COLS[v.split_by].kind === "category" ? v.split_by : "";
     if (["shade", "style", "color"].includes(v.split_style)) state.splitStyle = v.split_style;
@@ -612,12 +619,70 @@ function bootViewer(B, opts = {}) {
   }
   let lastSel = null;
   let picked = null;
+  const focusEvents = B.focus?.all_events || [];
+  const focusControl = document.getElementById("show-focus");
+  focusControl.checked = true;
+  focusControl.onchange = () => draw();
+  document.getElementById("focus-control").hidden = !focusEvents.length;
+
+  function visibleFocus() {
+    const events = focusEvents.filter(e => ["condition", "strain", "position"].every(key =>
+      !state.filters[key] || state.filters[key].has(key === "position" ? "Pos " + e.pos : e[key])));
+    document.getElementById("focus-count").textContent = events.length;
+    return focusControl.checked ? events : [];
+  }
+
+  function focusField(metric) {
+    if (/_frame$/.test(metric)) return "frame";
+    if (/_(min|minutes)$/.test(metric)) return "time_min";
+    if (/_(h|hr|hours)$/.test(metric)) return "time_hr";
+    return null;
+  }
+
+  function markFocus(layout, events, axis, metric, transform, nativeLog = false) {
+    const field = focusField(metric);
+    if (!field || !events.length) return;
+    const cross = axis === "x" ? "y" : "x";
+    const refs = { [axis + "ref"]: axis, [cross + "ref"]: "paper" };
+    const extent = { [cross + "0"]: 0, [cross + "1"]: 1 };
+    const shapes = layout.shapes ||= [], annotations = layout.annotations ||= [];
+    const byTime = new Map(), previous = new Map();
+    for (const e of events) {
+      const value = e[field];
+      if (value == null || (nativeLog && value <= 0)) continue;
+      const t = transform(value), last = previous.get(e.pos);
+      if (last && e.frame === last.frame + 1) {
+        shapes.push({ type: "rect", ...refs, ...extent, [axis + "0"]: last.t, [axis + "1"]: t,
+          layer: "below", line: {width: 0}, fillcolor: "rgba(245,153,66,.12)" });
+      }
+      previous.set(e.pos, { frame: e.frame, t });
+      if (!byTime.has(t)) byTime.set(t, []);
+      byTime.get(t).push(e);
+    }
+    for (const [t, group] of byTime) {
+      const range = layout[axis + "axis"].range;
+      if (range && (t < range[0] || t > range[1])) continue;
+      shapes.push({ type: "line", ...refs, ...extent, [axis + "0"]: t, [axis + "1"]: t,
+        line: {color: "#e58b43", dash: "dash", width: 1.5} });
+      annotations.push({ ...refs, [axis]: nativeLog ? Math.log10(t) : t, [cross]: 1,
+        text: "⚠", showarrow: false, xanchor: axis === "y" ? "right" : "center", yanchor: "top",
+        bgcolor: "#ffe3bc", font: {color: "#692c06"}, captureevents: true,
+        hovertext: group.map(e => "Out of focus · Pos " + e.pos + " · frame " + e.frame +
+          (e.time_min == null ? "" : " · " + fmt(e.time_min) + " min")).join("<br>") });
+    }
+  }
+
   function draw() {
     const sel = select(), groups = Object.keys(sel), Tx = tf("x"), Ty = tf("y");
     lastSel = sel;
     const ink = css("--ink"), muted = css("--muted"), line = css("--line"), panel = css("--panel");
     const all = groups.flatMap(g => [...sel[g].used, ...sel[g].outl, ...sel[g].removed]);
     const xs = [...all, ...groups.flatMap(g => sel[g].band)].map(r => r[state.x]).filter(ok), ys = all.map(r => r[state.y]).filter(ok);
+    const focus = visibleFocus();
+    for (const [metric, values] of [[state.x, xs], [state.y, ys]]) {
+      const field = focusField(metric);
+      if (field) for (const event of focus) if (ok(event[field])) values.push(event[field]);
+    }
     const [x0, x1] = limitsOf("x", xs, Tx); let [y0, y1] = limitsOf("y", ys, Ty); const yData1 = y1;
     const anyBand = groups.some(g => sel[g].band.length); let bandY = null;
     if (anyBand) { const h = y1 - y0; bandY = y1 + .08 * h; y1 = y1 + .16 * h; }
@@ -721,6 +786,8 @@ function bootViewer(B, opts = {}) {
         annotations.push({ xref: tx, x: top * .5, yref: "paper", y: mainY[1] + .005, text: laneLabel(h.g), hovertext: h.g, showarrow: false, yanchor: "bottom", font: { size: 10.5, color: col } });
       }
     });
+    markFocus(layout, focus, "x", state.x, Tx.f);
+    markFocus(layout, focus, "y", state.y, Ty.f);
     Plotly.react("plot", traces, layout, {
       responsive: true, displaylogo: false,
       modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
@@ -1085,6 +1152,7 @@ function bootViewer(B, opts = {}) {
       xaxis: { ...axis, title: { text: L(col), font: { size: 12.5 } }, type: logX ? "log" : "linear" },
       yaxis: { ...axis, title: { text: yLabel, font: { size: 12.5 } }, type: logY ? "log" : "linear", range: logY ? [Math.log10(minPos) - .1, 0.05] : [0, 1.03] },
     };
+    markFocus(layout, visibleFocus(), "x", col, value => value, logX);
     Plotly.react("cdf-plot", traces, layout, {
       responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
       toImageButtonOptions: { format: "svg", filename: `one_minus_cdf_${col}` },

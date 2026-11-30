@@ -3,6 +3,7 @@
 import csv
 import io
 import math
+from functools import lru_cache
 from pathlib import Path
 
 from ._format import natural_key
@@ -295,11 +296,57 @@ def _compute_review_summary(all_records, *, review_enabled=False, review_revisio
     }
 
 
+def _position_labels(entry, tracking):
+    def value(key):
+        return str(entry.get(key) or tracking.get(key) or "").strip()
+
+    return value("condition"), value("strain")
+
+
+@lru_cache(maxsize=128)
+def _stack_focus(path, mtime_ns):
+    import numpy as np
+    from microscopy.founder_tracker import FocusMonitor, TrackerConfig
+
+    stack = np.load(path, mmap_mode="r", allow_pickle=False)
+    if stack.ndim != 3:
+        raise ValueError("Expected a frame-by-height-by-width Phase stack")
+    monitor = FocusMonitor(TrackerConfig(focus_drop_ratio=0.60, focus_baseline_frames=3))
+    for frame, image in enumerate(stack):
+        monitor.check_focus(frame, image)
+    scores = [monitor.focus_scores.get(i) for i in range(len(stack))]
+    return monitor.defocused_frames, scores
+
+
+def _position_focus(pos, tracking, roots):
+    frames = tracking.get("defocused_frames") or []
+    scores = tracking.get("focus_scores")
+    if "defocused_frames" not in tracking and Path(pos).name == pos and pos not in {".", ".."}:
+        for root in roots:
+            path = root / pos / "Phase-512.npy"
+            try:
+                frames, measured = _stack_focus(path, path.stat().st_mtime_ns)
+                if scores is None:
+                    scores = measured
+                break
+            except (OSError, ValueError, IndexError, EOFError, ImportError):
+                continue
+    times = tracking.get("times")
+    origin = _time_at(times, 0)
+    minutes = []
+    for frame in frames:
+        stamp = _time_at(times, frame)
+        minutes.append((stamp - origin) / 60 if stamp is not None and origin is not None else None)
+    return dict(frames=frames, times_min=minutes,
+                times_hr=[v / 60 if v is not None else None for v in minutes], focus_scores=scores)
+
+
 def build_explorer_bundle(
     positions,
     tracking_by_pos,
     *,
     metrics_csv=None,
+    cache_dirs=(),
     title=None,
     review_mode="adjudicated",
     review_meta=None,
@@ -322,10 +369,14 @@ def build_explorer_bundle(
             if isinstance(value, (str, int, float, bool)) and key not in extra_pos_cols:
                 extra_pos_cols.append(key)
 
+    roots = [Path(root) for root in cache_dirs]
+    if not roots and metrics_csv:
+        parent = Path(metrics_csv).resolve().parent
+        roots = [parent / "cache", parent]
+    focus = {"by_pos": {}, "all_events": []}
     rows = []
     all_records = []
     pos_order = []
-    strain_order = []
     csv_matched = 0
 
     for entry in positions:
@@ -336,18 +387,15 @@ def build_explorer_bundle(
         records = tracking.get("records") or []
         times = tracking.get("times") or []
         t0 = _time_at(times, 0)
-        strain = str(
-            entry.get("condition")
-            or tracking.get("condition")
-            or entry.get("strain")
-            or tracking.get("strain")
-            or f"Pos {pos}"
-        ).strip()
+        condition, strain = _position_labels(entry, tracking)
+        qc = _position_focus(pos, tracking, roots)
+        focus["by_pos"][pos] = qc
+        for frame, minutes, hours in zip(qc["frames"], qc["times_min"], qc["times_hr"]):
+            focus["all_events"].append(dict(pos=pos, condition=condition, strain=strain,
+                                            frame=frame, time_min=minutes, time_hr=hours))
         pos_short = f"Pos {pos}"
         if pos_short not in pos_order:
             pos_order.append(pos_short)
-        if strain not in strain_order:
-            strain_order.append(strain)
 
         for idx, rec in enumerate(records):
             all_records.append(rec)
@@ -359,7 +407,7 @@ def build_explorer_bundle(
             ev_frame = record_event_frame(active, outcome)
             founder_id = str(rec.get("founder_id") if rec.get("founder_id") is not None else idx)
             row_id = f"{pos}:{idx}"
-            label_text = f"{strain} · {pos_short} · #{founder_id}"
+            label_text = f"{strain or condition} · {pos_short} · #{founder_id}"
 
             div_frame = _int_or_none(active.get("division_frame"))
             last_single = _int_or_none(active.get("last_single_frame"))
@@ -399,6 +447,7 @@ def build_explorer_bundle(
                 "_record_index": idx,
                 "_founder_id": founder_id,
                 "_event_frame": ev_frame if ev_frame is not None else 0,
+                "condition": condition,
                 "strain": strain,
                 "position": pos_short,
                 "outcome": outcome,
@@ -466,6 +515,7 @@ def build_explorer_bundle(
             else "No founder records in the loaded positions"
         )
         return {
+            "focus": focus,
             "n": 0,
             "ids": [],
             "data": {},
@@ -482,14 +532,18 @@ def build_explorer_bundle(
 
     # Build category column definitions
     columns = {}
-    strain_vals = _order_values([r["strain"] for r in rows], strain_order)
-    columns["strain"] = {
-        "kind": "category",
-        "label": "Strain / condition",
-        "short": "strain",
-        "order": strain_vals,
-        "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(strain_vals)},
-    }
+    strain_vals = {r["strain"] for r in rows if r["strain"]}
+    distinct_strain = any(r["strain"] and r["strain"] != r["condition"] for r in rows)
+    for key in ("condition", "strain"):
+        if key == "strain" and not distinct_strain:
+            continue
+        values = _order_values([r[key] for r in rows])
+        if not any(values):
+            continue
+        columns[key] = {
+            "kind": "category", "label": key.title(), "short": key, "order": values,
+            "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(values)},
+        }
 
     outcome_vals = _order_values([r["outcome"] for r in rows], OUTCOME_ORDER)
     columns["outcome"] = {
@@ -635,13 +689,12 @@ def build_explorer_bundle(
 
     # Filter checkboxes on the left rail
     filters = []
-    if len(strain_vals) > 1:
-        filters.append("strain")
+    filters.extend(key for key in ("condition", "strain") if key in columns)
     if len(outcome_vals) > 1:
         filters.append("outcome")
     if len(ftype_vals) > 1:
         filters.append("founder_type")
-    if 1 < len(pos_vals) <= 16:
+    if 1 < len(pos_vals):
         filters.append("position")
     if "reviewed" in columns:
         filters.append("reviewed")
@@ -651,7 +704,11 @@ def build_explorer_bundle(
     if not filters:
         filters.append("outcome" if "outcome" in columns else "strain")
 
-    default_color = "strain" if len(strain_vals) > 1 else "outcome"
+    default_color = "outcome"
+    for key in ("strain", "condition"):
+        if len(columns.get(key, {}).get("order", [])) > 1:
+            default_color = key
+            break
     non_excluded_types = [t for t in ftype_vals if t != "excluded"] or ftype_vals
     non_excluded_outcomes = [o for o in outcome_vals if o != "exclusion"] or outcome_vals
 
@@ -735,12 +792,12 @@ def build_explorer_bundle(
             "trend": False,
         })
 
-    hover_cols = [c for c in ("strain", "position", "outcome", "founder_type", "lag_h", "pi_0", "pi_max") if c in columns]
+    hover_cols = [c for c in ("condition", "strain", "position", "outcome", "founder_type", "lag_h", "pi_0", "pi_max") if c in columns]
     hollow_vals = [v for v in outcome_vals if v != "division"]
 
     subtitle_parts = [f"{n} founders across {len(pos_vals)} position{'s' if len(pos_vals) != 1 else ''}"]
     if len(strain_vals) > 1:
-        subtitle_parts.append(f"{len(strain_vals)} conditions")
+        subtitle_parts.append(f"{len(strain_vals)} strains")
     if csv_matched:
         subtitle_parts.append(f"+{csv_matched} enriched from {Path(metrics_csv).name}")
 
@@ -772,7 +829,7 @@ def build_explorer_bundle(
         "notes": "Click any point to jump the microscopy viewer above to that position and focus on that founder. Solid points = divided; hollow points = non-divided / PI-dead / lost / excluded.",
         "features": features,
     }
-    return {"n": n, "ids": ids, "data": data, "spec": spec, "review_summary": review_summary}
+    return {"focus": focus, "n": n, "ids": ids, "data": data, "spec": spec, "review_summary": review_summary}
 
 
 def export_founders_csv(
@@ -875,18 +932,7 @@ def export_founders_csv(
         records = tracking.get("records") or []
         times = tracking.get("times") or []
         t0 = _time_at(times, 0)
-        condition = str(
-            entry.get("condition")
-            or tracking.get("condition")
-            or entry.get("strain")
-            or tracking.get("strain")
-            or f"Pos {pos}"
-        ).strip()
-        strain = str(
-            entry.get("strain")
-            or tracking.get("strain")
-            or ""
-        ).strip()
+        condition, strain = _position_labels(entry, tracking)
 
         for idx, rec in enumerate(records):
             if review_mode == "reviewed_only" and not rec.get("reviewed"):

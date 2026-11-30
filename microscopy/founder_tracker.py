@@ -43,7 +43,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy import ndimage as ndi
-from skimage.measure import regionprops
+from skimage.measure import label as connected_labels, regionprops
 from skimage.morphology import convex_hull_image
 from skimage.registration import phase_cross_correlation
 
@@ -135,6 +135,7 @@ class TrackerConfig:
     doublet_area_z_min: float = 2.0
     debris_area_min: int = 40
     debris_area_z_min: float = -3.0
+    min_cell_area_px: int = 25
 
 
 @dataclass
@@ -300,6 +301,49 @@ def compute_focus_score(phase_image: np.ndarray) -> float:
         lo, hi = np.percentile(sub, [1.0, 99.0])
         bg_med = max(float(hi - lo), 1.0)
     return float(np.median(np.abs(ndi.laplace(sub / bg_med))))
+
+
+def merge_small_labels(labels: np.ndarray, min_area_px: int) -> np.ndarray:
+    """Merge subthreshold 4-connected components along their longest shared edge."""
+    if min_area_px <= 1:
+        return labels
+    components = connected_labels(labels, background=0, connectivity=1)
+    areas = np.bincount(components.ravel())
+    small = np.flatnonzero((areas[1:] > 0) & (areas[1:] < min_area_px)) + 1
+    if not small.size:
+        return labels
+    boxes = ndi.find_objects(components)
+    # Work in compact component IDs so sparse or disconnected input IDs are safe.
+    originals = np.zeros(len(areas), dtype=labels.dtype)
+    originals[components] = labels
+    height, width = labels.shape
+    cross = ndi.generate_binary_structure(2, 1)
+    cross[1, 1] = False
+    for cid in small[np.argsort(areas[small], kind="stable")]:
+        if areas[cid] >= min_area_px:
+            continue
+        ys, xs = boxes[cid - 1]
+        y = slice(max(ys.start - 1, 0), min(ys.stop + 1, height))
+        x = slice(max(xs.start - 1, 0), min(xs.stop + 1, width))
+        patch = components[y, x]
+        mask = patch == cid
+        edges = ndi.convolve(mask.astype(np.uint8), cross, mode="constant")
+        boundary = (edges > 0) & ~mask & (patch > 0)
+        target = 0
+        if boundary.any():
+            neighbors, inverse = np.unique(patch[boundary], return_inverse=True)
+            shared = np.bincount(inverse, weights=edges[boundary])
+            # Prefer an established cell, then the longest contact and larger area.
+            best = max(range(len(neighbors)), key=lambda i: (
+                areas[neighbors[i]] >= min_area_px, shared[i], areas[neighbors[i]]
+            ))
+            target = neighbors[best]
+            ty, tx = boxes[target - 1]
+            boxes[target - 1] = (slice(min(ys.start, ty.start), max(ys.stop, ty.stop)),
+                                 slice(min(xs.start, tx.start), max(xs.stop, tx.stop)))
+            areas[target] += areas[cid]
+        patch[mask] = target
+    return originals[components]
 
 
 def fast_bg_median(image: np.ndarray, step: int = 4) -> float:
@@ -962,6 +1006,45 @@ class _FounderState:
     frame_labels: dict[int, list[int]] = field(default_factory=dict)
 
 
+class FocusMonitor:
+    """Accumulate framewise sharpness against the early focused baseline."""
+
+    def __init__(self, cfg: TrackerConfig, phase0: np.ndarray | None = None):
+        self.cfg = cfg
+        self.defocused_frames: list[int] = []
+        self.focus_scores: dict[int, float] = {}
+        self.last_frame = -1
+        self.focus_history: list[float] = []
+        self.baseline_focus: float | None = None
+        self.last_focus_ratio: float = 1.0
+        if phase0 is not None:
+            self.check_focus(0, phase0)
+
+    def check_focus(self, frame_idx: int, phase_image: np.ndarray | None) -> bool:
+        """Evaluate focus once even when segmentation preflights the same frame."""
+        if self.last_frame == frame_idx:
+            return frame_idx not in self.defocused_frames
+        is_focused = True
+        self.last_focus_ratio = 1.0
+        if phase_image is not None:
+            self.last_frame = frame_idx
+            score = compute_focus_score(phase_image)
+            if self.baseline_focus is not None and self.baseline_focus > 0.0:
+                self.last_focus_ratio = float(score / self.baseline_focus)
+                self.focus_scores[frame_idx] = self.last_focus_ratio
+                if score < self.cfg.focus_drop_ratio * self.baseline_focus:
+                    is_focused = False
+                    self.defocused_frames.append(frame_idx)
+            if is_focused:
+                self.focus_history.append(score)
+                if frame_idx == 0 or len(self.focus_history) <= self.cfg.focus_baseline_frames:
+                    self.baseline_focus = float(np.median(self.focus_history))
+                if frame_idx == 0 and score > 0:
+                    self.focus_scores[0] = 1.0
+
+        return is_focused
+
+
 class FieldTracker:
     """Stateful online/offline founder tracker for one microscopy field.
 
@@ -996,13 +1079,7 @@ class FieldTracker:
 
         self.prev_usable_labels = l0
         self.prev_phase_bin = _central_binned(phase0, self.cfg.drift_bin)[0] if phase0 is not None else None
-        self.focus_history: list[float] = []
-        self.baseline_focus: float | None = None
-        self.last_focus_ratio: float = 1.0
-        if phase0 is not None:
-            f0_score = compute_focus_score(phase0)
-            self.focus_history.append(f0_score)
-            self.baseline_focus = f0_score
+        self.focus = FocusMonitor(self.cfg, phase0)
 
         pop_stats = compute_frame0_population_stats(l0)
         bg_pi0 = fast_bg_median(pi0) if pi0 is not None else None
@@ -1226,20 +1303,27 @@ class FieldTracker:
                 if err_f <= self.cfg.drift_max_err and float(np.hypot(cand_dy, cand_dx)) <= self.cfg.drift_max_jump:
                     dy, dx = cand_dy, cand_dx
 
-        is_focused = True
-        self.last_focus_ratio = 1.0
-        if phase_image is not None:
-            score = compute_focus_score(phase_image)
-            if self.baseline_focus is not None and self.baseline_focus > 0.0:
-                self.last_focus_ratio = float(score / self.baseline_focus)
-                if score < self.cfg.focus_drop_ratio * self.baseline_focus:
-                    is_focused = False
-            if is_focused:
-                self.focus_history.append(score)
-                if len(self.focus_history) <= self.cfg.focus_baseline_frames:
-                    self.baseline_focus = float(np.median(self.focus_history))
+        return self.focus.check_focus(frame_idx, phase_image), dy, dx
 
-        return is_focused, dy, dx
+    @property
+    def focus_history(self) -> list[float]:
+        return self.focus.focus_history
+
+    @property
+    def baseline_focus(self) -> float | None:
+        return self.focus.baseline_focus
+
+    @property
+    def last_focus_ratio(self) -> float:
+        return self.focus.last_focus_ratio
+
+    @property
+    def defocused_frames(self) -> list[int]:
+        return self.focus.defocused_frames
+
+    @property
+    def focus_scores(self) -> dict[int, float]:
+        return self.focus.focus_scores
 
     def _finalize(
         self,
@@ -1312,9 +1396,11 @@ class FieldTracker:
         st.result = res
         return res
 
-    def pause_defocused(self, frame_idx: int) -> None:
+    def pause_defocused(self, frame_idx: int, *, record_defocus: bool = True) -> None:
         """Pause all active founders on a defocused frame without incrementing ``missing``."""
         self.last_frame = max(self.last_frame, frame_idx)
+        if record_defocus and frame_idx not in self.defocused_frames:
+            self.defocused_frames.append(frame_idx)
         self.defocused_after_last_use = True
         for st in self.states.values():
             if st.active:
@@ -1339,7 +1425,7 @@ class FieldTracker:
             is_focused = bool(force_focused)
 
         if not is_focused or labels is None:
-            self.pause_defocused(frame_idx)
+            self.pause_defocused(frame_idx, record_defocus=not is_focused)
             return {}
 
         self.defocused_after_last_use = False
@@ -1496,7 +1582,8 @@ class FieldTracker:
                     new_fam_crop = full_m[new_by0:new_by1, new_bx0:new_bx1]
                     m_sum = int(new_fam_crop.sum())
                     sub_lab = labs_f[new_by0:new_by1, new_bx0:new_bx1]
-                    big_count = sum(1 for lid in member_lids if int((sub_lab == lid).sum()) >= eff_frac * m_sum)
+                    minimum = max(cfg.min_cell_area_px, eff_frac * m_sum)
+                    big_count = sum(1 for lid in member_lids if int((sub_lab == lid).sum()) >= minimum)
                     expanded_to_full = True
 
             if not expanded_to_full:
@@ -1519,7 +1606,8 @@ class FieldTracker:
                     big_areas = [int(area[i]) for i in members]
                     if split_mask is not None:
                         big_areas.append(int(split_mask.sum()))
-                    big_count = sum(1 for a_px in big_areas if a_px >= eff_frac * m_sum)
+                    minimum = max(cfg.min_cell_area_px, eff_frac * m_sum)
+                    big_count = sum(1 for a_px in big_areas if a_px >= minimum)
 
             # Early colony-encroachment ('engulfed') check before committing this frame's mask
             prev_area = st.last_area

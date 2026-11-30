@@ -32,6 +32,7 @@ from microscopy.founder_tracker import (
     FieldTracker,
     FounderResult,
     TrackerConfig,
+    merge_small_labels,
     fast_bg_median,
     filter_phase_dark_labels,
 )
@@ -210,6 +211,7 @@ def unpack_mosaic_labels(
     phase_image: np.ndarray | None = None,
     bg_median: float | None = None,
     dark_ratio_max: float = 0.85,
+    min_cell_area_px: int = TrackerConfig.min_cell_area_px,
 ) -> np.ndarray:
     """Unpack mosaic label tiles back into a global ``(H, W)`` integer array.
 
@@ -301,7 +303,7 @@ def unpack_mosaic_labels(
         else:
             dst_lbl[fg] = mapped[fg]
 
-    return out
+    return merge_small_labels(out, min_cell_area_px)
 
 
 def save_npz_zlib1(path: str | Path, labels: np.ndarray) -> None:
@@ -389,10 +391,14 @@ class FastOmniposeRunner:
         context_pad: int = 16,
         cfg: TrackerConfig | None = None,
         *,
+        pretrained_model: str | Path | None = None,
         use_gpu_lock: bool = True,
         gpu_lock_path: str | Path | None = None,
         gpu_lock_timeout_s: float | None = None,
     ) -> None:
+        self.pretrained_model = Path(pretrained_model) if pretrained_model is not None else None
+        if self.pretrained_model is not None and not self.pretrained_model.is_file():
+            raise ValueError(f"Pretrained model file does not exist: {self.pretrained_model}")
         self.model_type = model_type
         self.gpu = gpu
         self.min_roi_size = int(min_roi_size)
@@ -439,7 +445,10 @@ class FastOmniposeRunner:
         self._torch = torch
         self._transforms = transforms
         self._omnipose_core = omnipose.core
-        self._model = models.CellposeModel(gpu=self.gpu, model_type=self.model_type)
+        if self.pretrained_model is None:
+            self._model = models.CellposeModel(gpu=self.gpu, model_type=self.model_type)
+        else:
+            self._model = models.CellposeModel(gpu=self.gpu, pretrained_model=str(self.pretrained_model))
         return time.perf_counter() - t0
 
     @_with_gpu_session
@@ -478,6 +487,8 @@ class FastOmniposeRunner:
             dP,
             cp,
             bd=bd,
+            # Keep small masks available for boundary-aware merging below.
+            min_size=1 if self.cfg.min_cell_area_px > 0 else None,
             mask_threshold=0,
             flow_threshold=0,
             cluster=False,
@@ -489,8 +500,9 @@ class FastOmniposeRunner:
         )[0]
         if self.gpu and self._torch.cuda.is_available():
             self._torch.cuda.synchronize()
+        labels = merge_small_labels(np.asarray(masks, dtype=np.int32), self.cfg.min_cell_area_px)
         t_post = time.perf_counter() - t1
-        return np.asarray(masks, dtype=np.int32), t_net, t_post
+        return labels, t_net, t_post
 
     @_with_gpu_session
     def warmup(self, sample_image: np.ndarray | None = None) -> None:
@@ -678,6 +690,7 @@ class FastOmniposeRunner:
                     phase_image=ph_f,
                     bg_median=bg_f,
                     dark_ratio_max=self.cfg.dark_ratio_max,
+                    min_cell_area_px=self.cfg.min_cell_area_px,
                 )
                 t_unpack = time.perf_counter() - t0
 
@@ -800,6 +813,7 @@ def segment_stack(
     model_type: str = "bact_phase_omni",
     gpu: bool = True,
     runner: FastOmniposeRunner | None = None,
+    pretrained_model: str | Path | None = None,
 ) -> list[np.ndarray]:
     """Segment a sequence of 2D phase images using ``FastOmniposeRunner``.
 
@@ -810,7 +824,9 @@ def segment_stack(
     frames = list(images)
     if not frames:
         return []
-    active = runner if runner is not None else FastOmniposeRunner(model_type=model_type, gpu=gpu)
+    if runner is not None and pretrained_model is not None and Path(pretrained_model) != runner.pretrained_model:
+        raise ValueError("The supplied runner must use the requested pretrained model")
+    active = runner or FastOmniposeRunner(model_type=model_type, gpu=gpu, pretrained_model=pretrained_model)
     masks: list[np.ndarray] = []
     with active.gpu_session("FastOmnipose.segment_stack"):
         active.load_model()

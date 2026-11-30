@@ -738,7 +738,9 @@ def _run_microscopy_job(
     register_proc: Callable[[subprocess.Popen | None], None] | None = None,
     **_kwargs,
 ) -> dict[str, Any]:
-    from ..onboarding import run_onboarding
+    from ..onboarding import run_onboarding, validate_model_options
+
+    model, min_area = validate_model_options(cfg.get("pretrained_model"), cfg.get("min_cell_area_px"))
 
     presets = list(cfg.get("presets") or ["raw_viewer"])
     use_omnipose = bool(cfg.get("use_omnipose", True))
@@ -777,6 +779,10 @@ def _run_microscopy_job(
             cmd.extend(["--structure-channel", str(cfg["structure_channel"])])
         if cfg.get("frame_interval_s") is not None:
             cmd.extend(["--frame-interval-s", str(cfg["frame_interval_s"])])
+        if model is not None:
+            cmd.extend(["--pretrained-model", model])
+        if min_area is not None:
+            cmd.extend(["--min-cell-area-px", str(min_area)])
         if cfg.get("masks_dir"):
             cmd.extend(["--masks-dir", str(cfg["masks_dir"])])
         if allow_fallback:
@@ -815,6 +821,8 @@ def _run_microscopy_job(
         file_pattern=cfg.get("file_pattern"),
         structure_channel=cfg.get("structure_channel"),
         frame_interval_s=cfg.get("frame_interval_s"),
+        pretrained_model=model,
+        min_cell_area_px=min_area,
         masks_dir=cfg.get("masks_dir"),
         use_omnipose=use_omnipose,
         allow_threshold_fallback=allow_fallback,

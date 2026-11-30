@@ -643,6 +643,7 @@ async function render() {
   paint("zoom", scene.zoom);
   overlays("overview", assigned, [], box);
   overlays("zoom", assigned, other, box);
+  $("focus-badge").hidden = !meta?.defocused_frames?.includes(f);
   $("time").textContent = "Frame " + f + "/" + maxFrame();
   if (Number.isFinite(meta.times[f]) && Number.isFinite(meta.times[0])) {
     const mins = Math.round((meta.times[f] - meta.times[0]) / 60);
@@ -820,6 +821,9 @@ function sidebar() {
     ticks = $("ticks");
   list.replaceChildren();
   ticks.replaceChildren();
+  for (const frame of meta?.defocused_frames || []) {
+    svg("rect", {x: frame, y: 0, width: 1, height: 10, fill: "#ffab61", opacity: 0.7}, ticks);
+  }
   const rows = eventRows();
   for (const e of rows) {
     const { r, i, t } = e,
@@ -2124,8 +2128,11 @@ async function init() {
   const observer = new ResizeObserver(resize);
   observer.observe($("zoom").parentElement);
   const list = await get("list");
-  for (const p of list)
-    $("pos").add(new Option(p.label || ("Pos" + p.pos + " · " + p.strain), p.pos));
+  for (const p of list) {
+    const parts = (p.label || ("Pos " + p.pos)).split(" · ");
+    for (const value of [p.condition, p.strain]) if (value && !parts.includes(value)) parts.push(value);
+    $("pos").add(new Option(parts.join(" · "), p.pos));
+  }
   if (!list.length) throw Error("position cache unavailable");
   const qs = new URLSearchParams(window.location.search);
   const urlPos = qs.get("pos");

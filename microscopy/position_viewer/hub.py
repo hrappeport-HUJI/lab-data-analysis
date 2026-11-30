@@ -894,6 +894,16 @@ class HubManager:
                 plates_per_scanner=n_plates,
             )
         else:
+            from ..onboarding import validate_model_options
+
+            model_input = str(payload.get("pretrained_model") or "").strip()
+            area_input = payload.get("min_cell_area_px")
+            if isinstance(area_input, str):
+                area_input = area_input.strip()
+                area_input = int(area_input) if area_input else None
+            model, min_area = validate_model_options(
+                _validate_local_path(model_input) if model_input else None, area_input
+            )
             raw_masks = (payload.get("masks_dir") or "").strip()
             if raw_masks:
                 masks_path = _validate_local_path(raw_masks)
@@ -1017,6 +1027,8 @@ class HubManager:
                     "file_pattern": (payload.get("file_pattern") or "").strip() or None,
                     "structure_channel": (payload.get("structure_channel") or "").strip() or None,
                     "frame_interval_s": frame_interval_s,
+                    "pretrained_model": model,
+                    "min_cell_area_px": min_area,
                     "masks_dir": masks_path_str,
                     "use_omnipose": use_omni,
                     "allow_threshold_fallback": allow_fb,

@@ -1207,3 +1207,53 @@ def test_microscopy_job_dispatches_to_gpu_python_subprocess(tmp_path, monkeypatc
         assert cfg_cpu["allow_threshold_fallback"] is True
     finally:
         hub.close()
+
+
+def test_explorer_condition_and_strain_categories():
+    import csv
+    import io
+    from microscopy.position_viewer.explorer import build_explorer_bundle, export_founders_csv
+
+    positions = [dict(pos=str(i), condition="medium", strain=s) for i, s in enumerate(["A", "B"])]
+    tracking = {p["pos"]: {"records": [{"founder_id": "1"}]} for p in positions}
+    bundle = build_explorer_bundle(positions, tracking)
+    assert {"condition", "strain"} <= set(bundle["spec"]["filters"])
+    assert bundle["spec"]["columns"]["strain"]["kind"] == "category"
+    assert bundle["data"]["strain"] == ["A", "B"]
+    exported = list(csv.DictReader(io.StringIO(export_founders_csv(positions, tracking))))
+    assert [(r["condition"], r["strain"]) for r in exported] == [("medium", "A"), ("medium", "B")]
+    for p in positions:
+        p["strain"] = p["condition"]
+    spec = build_explorer_bundle(positions, tracking)["spec"]
+    assert "condition" in spec["columns"] and "strain" not in spec["columns"]
+
+
+def test_explorer_focus_metadata_and_cached_stack(tmp_path):
+    import numpy as np
+    from microscopy.position_viewer.explorer import build_explorer_bundle
+
+    root = tmp_path / "cache"
+    (root / "0").mkdir(parents=True)
+    sharp = np.random.default_rng(7).integers(100, 200, (48, 48), dtype=np.uint16)
+    np.save(root / "0" / "Phase-512.npy", np.stack([sharp, sharp, sharp, np.full_like(sharp, 150)]))
+    metrics = tmp_path / "explorer_metrics.csv"
+    metrics.write_text("pos,condition,strain\n", encoding="utf8")
+    positions = [dict(pos="0", condition="medium", strain="A")]
+    tracking = {"0": {"times": [10, 70, 130, 250], "records": [{}]}}
+
+    def focus():
+        return build_explorer_bundle(positions, tracking, metrics_csv=metrics)["focus"]
+
+    measured = focus()
+    assert measured["by_pos"]["0"]["frames"] == [3]
+    assert len(measured["by_pos"]["0"]["focus_scores"]) == 4
+    assert measured["all_events"] == [dict(pos="0", condition="medium", strain="A",
+                                          frame=3, time_min=4, time_hr=4/60)]
+    multi_root = build_explorer_bundle(positions, tracking, cache_dirs=[tmp_path / "extra", root])
+    assert multi_root["focus"] == measured
+    tracking["0"].update(defocused_frames=[1], focus_scores=[3, None, 3, 3])
+    supplied = focus()["by_pos"]["0"]
+    assert supplied["frames"] == [1] and supplied["times_min"] == [1]
+    assert supplied["focus_scores"] == [3, None, 3, 3]
+    tracking["0"]["defocused_frames"] = []
+    assert focus()["all_events"] == []
