@@ -1257,3 +1257,143 @@ def test_explorer_focus_metadata_and_cached_stack(tmp_path):
     assert supplied["focus_scores"] == [3, None, 3, 3]
     tracking["0"]["defocused_frames"] = []
     assert focus()["all_events"] == []
+
+def test_wizard_map_controls_in_browser(tmp_path):
+    """Exercise actual button, checkbox and keyboard handlers against the shipped HTML."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    browser = next((p for p in (
+        shutil.which("chromium"), shutil.which("google-chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ) if p and Path(p).is_file()), None)
+    if not node or not browser:
+        pytest.skip("Map interaction check requires Node.js and a Chromium browser")
+
+    hub = Path(viewer.__file__).with_name("web") / "hub.html"
+    checks = tmp_path / "checks.js"
+    checks.write_text(r"""
+function verify(ok, message) { if (!ok) throw Error(message); }
+const range = $("bulk-range");
+const checkboxes = () => [...document.querySelectorAll("#map-table tbody tr td:first-child input")];
+const click = id => $(id).click();
+const enter = input => input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+const fill = col => [...$("bulk-fields").children].find(input => input.dataset.col === col);
+const remove = col => document.querySelector('[title=\'Remove "' + col + '" column\']').click();
+const ids = Array.from({length: 33}, (_, i) => i);
+verify(mapColumns.join() === "pos,condition", "initial columns");
+for (const format of [String, i => String(i).padStart(2, "0"), i => "Pos" + i,
+                      i => "Pos" + String(i).padStart(3, "0"), i => "pos_" + i,
+                      i => i + "-Pos000_000", i => i + "-Pos_001_002"]) {
+  mapRows = ids.map(i => ({pos: format(i)}));
+  renderMapTable();
+  click("map-check-all");
+  verify(selectedRows.size === 33, "header selects all");
+  range.value = "0-9";
+  fill("condition").value = "A";
+  click("bulk-apply");
+  verify(mapRows.every((r, i) => (r.condition === "A") === (i < 10)), "direct apply " + format(0));
+  verify(checkboxes().every((box, i) => box.checked === (i < 10)), "checked rows");
+  verify(document.querySelectorAll("#map-table tr.selected").length === 10, "highlight");
+  verify($("bulk-count").textContent === "10 of 33 selected" &&
+         $("bulk-apply").textContent === "Apply to 10 selected", "counts");
+  verify($("map-check-all").indeterminate, "partial selection");
+  click("bulk-none");
+}
+range.value = "1-2, 12-15";
+enter(range);
+verify(selectedRows.size === 6, "range enter replaces selection");
+range.value = "20-22";
+range.dispatchEvent(new Event("input"));
+verify(selectedRows.size === 3, "live range");
+click("bulk-none");
+checkboxes()[1].click();
+checkboxes()[4].dispatchEvent(new MouseEvent("click", {shiftKey: true}));
+verify(selectedRows.size === 4 && range.value === "", "shift-click");
+click("bulk-apply");
+verify($("bulk-status").textContent.includes("4 positions"), "checked-only fill");
+const chip = label => [...$("field-chips").children].find(b => b.textContent === "+ " + label);
+chip("Strain").click();
+verify(fill("strain") && !chip("Strain"), "quick add");
+$("map-new-field").value = "Dose";
+enter($("map-new-field"));
+verify(fill("Dose") && Object.hasOwn(mapRows[0], "Dose"), "custom add");
+for (const invalid of ["dose", "scanner", "_n_frames", "pos"]) {
+  $("map-new-field").value = invalid;
+  click("btn-add-col");
+  verify(mapColumns.length === 4, "invalid column " + invalid);
+}
+for (const col of ["strain", "Dose", "condition"]) {
+  remove(col);
+  verify(!fill(col) && !mapColumns.includes(col) && mapRows.every(r => !(col in r)), "remove " + col);
+}
+verify(chip("Strain") && chip("Condition"), "restore chips");
+$("paste-text").value = "pos,Dose\n0-Pos_001_002,high";
+click("btn-paste-apply");
+verify(fill("Dose") && mapRows[0].Dose === "high", "paste new field");
+mapRows = ["", "Pos", "Pos_000_000", "_000_001", "S-A", "1-Pos_000_001"].map(pos => ({pos}));
+verify(matchingMapRows("0").length === 0, "empty and ambiguous IDs");
+verify(matchingMapRows("Pos_000_000, Pos_000_001, S-A").length === 3, "exact site IDs");
+mapRows = ids.map(i => ({pos: String(i + 1)}));
+verify(matchingMapRows("0-9").length === 9, "one-based positions");
+wizType = "scanlag";
+$("wiz-name").value = "test";
+$("wiz-raw-dir").value = "sample";
+$("wiz-owner").append(new Option("owner", "owner", true, true));
+apiJson = async () => ({plate_rows: ["S1", "S2"].flatMap(scanner =>
+  [1,2,3,4].map(plate => ({scanner, plate})))});
+await handleWizardNext();
+verify(mapColumns.join() === "scanner,plate,exclude,condition", "ScanLag default columns");
+verify(!document.querySelector("#map-table .remove-field"), "protected ScanLag columns");
+verify(matchingMapRows("1-3").length === 6 && matchingMapRows("S1:1-3").length === 3 &&
+       matchingMapRows("all").length === 8, "plate ranges");
+""", encoding="utf-8")
+
+    # Node extracts and syntax-checks the production script. Replace only startup
+    # network requests, then run the interaction checks on a local file in Chromium.
+    runner = tmp_path / "verify.cjs"
+    runner.write_text(r"""
+const fs = require("node:fs"), cp = require("node:child_process");
+const [hub, checks, browser] = process.argv.slice(2);
+const html = fs.readFileSync(hub, "utf8");
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+cp.execFileSync(process.execPath, ["--check"], {input: script});
+const test = fs.readFileSync(checks, "utf8");
+const startup = "Promise.all([loadExperimentTypes(), loadPresets(), loadHubData()]);";
+if (!script.includes(startup)) throw Error("Missing wizard startup");
+fs.writeFileSync("map.html", html.replace(startup, () =>
+  "(async () => { try {" + test + "; document.body.textContent='MAP_PASSED'; }" +
+  "catch (e) { document.body.textContent=e.stack; } })();"));
+const url = require("node:url").pathToFileURL(require("node:path").resolve("map.html")).href;
+const dom = cp.execFileSync(browser, ["--headless", "--disable-gpu", "--no-sandbox",
+  "--disable-extensions", "--user-data-dir=" + process.cwd() + "/profile", "--dump-dom", url],
+  {encoding: "utf8", timeout: 45000, stdio: ["ignore", "pipe", "ignore"]});
+if (!/<body>MAP_PASSED\s*<\/body>/.test(dom)) throw Error(dom.slice(-1800));
+""", encoding="utf-8")
+    subprocess.run([node, runner, hub, checks, browser], cwd=tmp_path, check=True, timeout=60)
+
+def test_wizard_position_ids_and_optional_metadata(tmp_path):
+    from microscopy.onboarding import load_position_map
+    from microscopy.position_viewer.experiment_types import get_experiment_type, write_scanlag_conditions_csv
+
+    raw = tmp_path / "raw"
+    for name in ["Pos009", "pos_5", "1-Pos_001_002", "Pos_000_001"]:
+        directory = raw / name
+        directory.mkdir(parents=True)
+        tifffile.imwrite(directory / "img_000_Phase_000.tif", np.zeros((4, 4), dtype=np.uint16))
+    scan = get_experiment_type("microscopy").scan_fn(raw)
+    assert {p["pos"] for p in scan["positions"]} == {"009", "_5", "1-Pos_001_002", "_000_001"}
+
+    position_map = tmp_path / "position_map.csv"
+    position_map.write_text("pos,dose\n009,low\n", encoding="utf-8")
+    row, = load_position_map(position_map)
+    assert (row["pos"], row["dose"], row["condition"], row["strain"]) == ("009", "low", "", "")
+
+    layout, _ = write_scanlag_conditions_csv(
+        [{"scanner": "S1", "plate": "1", "condition": "control", "dose": "low"}],
+        tmp_path / "layout.csv",
+    )
+    assert layout.read_text(encoding="utf-8").splitlines() == ["condition,scanner,plates,dose", "control,S1,1,low"]

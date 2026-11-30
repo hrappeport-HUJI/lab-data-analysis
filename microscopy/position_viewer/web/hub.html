@@ -571,6 +571,12 @@ table.fb-table td.act-cell { width: 70px; text-align: right; padding-right: 10px
 }
 
 .map-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#wiz-step-2 > .map-tools { margin-top: 10px; }
+#bulk-fields input, #map-new-field { width: 10em; }
+#field-chips button, .remove-field { padding: 2px 6px; }
+.remove-field { margin-left: 4px; color: var(--muted); }
+.map-table tr.selected { background: #213c3d; }
+table.map-table input[type=checkbox] { width: auto; }
 .paste-box { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .map-table-wrap { max-height: 310px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
 table.map-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
@@ -918,15 +924,24 @@ button.review-done-btn.is-done {
       <!-- Step 2 -->
       <section id="wiz-step-2" hidden>
         <div class="scan-banner" id="scan-summary"></div>
-        <div class="map-tools" style="margin-top: 10px;">
-          <strong id="bulk-title">Bulk Fill Positions</strong>
-          <input type="text" aria-label="Range (blank uses checked rows)" id="bulk-range" placeholder="0-7, 12-15 or all" />
-          <button type="button" id="bulk-all">Select all</button>
-          <button type="button" id="bulk-none">Select none</button>
+        <div class="map-tools">
+          <label for="bulk-range">Select rows</label>
+          <input type="text" id="bulk-range" placeholder="0-9, 12-15" />
+          <button type="button" id="bulk-select">Select range</button>
+          <output id="bulk-count" aria-live="polite"></output>
+          <button type="button" id="bulk-none">Clear selection</button>
+        </div>
+        <div class="map-tools">
+          <strong id="bulk-title">Bulk fill</strong>
           <div class="map-tools" id="bulk-fields"></div>
-          <button type="button" id="bulk-apply">Apply to range</button>
+          <button type="button" id="bulk-apply">Apply to 0 selected</button>
           <output role="status" id="bulk-status"></output>
-          <button type="button" id="btn-add-col">+ Column</button>
+        </div>
+        <div class="map-tools">
+          <strong>Fields</strong>
+          <span class="map-tools" id="field-chips"></span>
+          <input id="map-new-field" aria-label="New field name" placeholder="New field name&hellip;" />
+          <button type="button" id="btn-add-col">+ Add</button>
           <button type="button" id="btn-paste-toggle">Paste Excel / CSV</button>
         </div>
         <div id="paste-box" class="paste-box" hidden>
@@ -1244,9 +1259,10 @@ let wizType = "microscopy";
 let scanResult = null;
 let lastScanSignature = "";
 let savedPresetSelection = null; // { type: string, presets: Set<string> } | null
-let mapColumns = ["pos", "condition", "strain", "notes"];
+let mapColumns = ["pos", "condition"];
 let mapRows = [];
-let selectedRows = new WeakSet();
+let selectedRows = new Set();
+let selectionAnchor = null;
 
 // File browser modal state
 let fbTargetInputId = "wiz-raw-dir";
@@ -2199,7 +2215,7 @@ function openWizard() {
   lastScanSignature = "";
   savedPresetSelection = null;
   wizType = "microscopy";
-  mapColumns = ["pos", "condition", "strain", "notes"];
+  mapColumns = ["pos", "condition"];
   mapRows = [];
   $("bulk-fields").replaceChildren();
   $("bulk-range").value = "";
@@ -2273,7 +2289,12 @@ function renderMapTable() {
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
   const selectHeader = document.createElement("th");
-  selectHeader.textContent = "Select";
+  const all = document.createElement("input");
+  all.type = "checkbox";
+  all.id = "map-check-all";
+  all.setAttribute("aria-label", "Select all rows");
+  all.onchange = () => replaceSelection(all.checked ? mapRows : []);
+  selectHeader.append(all);
   hr.append(selectHeader);
   for (const col of mapColumns) {
     const th = document.createElement("th");
@@ -2282,6 +2303,21 @@ function renderMapTable() {
     else if (col === "plate") th.textContent = "Plate";
     else if (col === "exclude") th.textContent = "Exclude";
     else th.textContent = col;
+    if (!readonlyCols.has(col) && !(isScanlag && ["condition", "exclude"].includes(col))) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove-field";
+      remove.textContent = "×";
+      remove.title = `Remove "${col}" column`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.onclick = () => {
+        mapColumns = mapColumns.filter(name => name !== col);
+        for (const row of mapRows) delete row[col];
+        renderMapTable();
+      };
+      th.append(remove);
+    }
+    if (isScanlag && col === "condition") th.title = "ScanLag groups plates by condition";
     hr.append(th);
   }
   if (!isScanlag) {
@@ -2301,9 +2337,17 @@ function renderMapTable() {
     check.type = "checkbox";
     check.checked = selectedRows.has(row);
     check.setAttribute("aria-label", "Select " + (row.pos ?? (row.scanner + " plate " + row.plate)));
-    check.onchange = () => {
+    check.title = "Shift-click to select a span of rows";
+    check.onclick = event => {
       $("bulk-range").value = "";
-      if (check.checked) selectedRows.add(row); else selectedRows.delete(row);
+      $("bulk-status").textContent = "";
+      setWizError("");
+      const anchor = event.shiftKey && selectionAnchor !== null ? selectionAnchor : i;
+      for (let j = Math.min(anchor, i); j <= Math.max(anchor, i); j++) {
+        if (check.checked) selectedRows.add(mapRows[j]); else selectedRows.delete(mapRows[j]);
+      }
+      selectionAnchor = i;
+      refreshMapSelection();
     };
     selectCell.append(check);
     if (isScanlag && row.exclude) tr.style.opacity = "0.52";
@@ -2311,7 +2355,7 @@ function renderMapTable() {
       const td = document.createElement("td");
       if (col === "pos") {
         td.className = "pos-col";
-        td.textContent = `Pos${row.pos}`;
+        td.textContent = String(row.pos);
       } else if (col === "scanner" || col === "plate") {
         td.className = "pos-col";
         td.textContent = String(row[col] ?? "");
@@ -2347,6 +2391,41 @@ function renderMapTable() {
     tbody.append(tr);
   }
   tbl.append(tbody);
+  const chips = $("field-chips");
+  chips.replaceChildren();
+  for (const col of ["condition", "strain", "notes", "replicate"]) {
+    if (mapColumns.includes(col)) continue;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.textContent = "+ " + col[0].toUpperCase() + col.slice(1);
+    chip.onclick = () => addMapField(col);
+    chips.append(chip);
+  }
+  refreshMapSelection();
+}
+
+function refreshMapSelection() {
+  const rows = $("map-table").tBodies[0].rows;
+  mapRows.forEach((row, i) => {
+    const checked = selectedRows.has(row);
+    rows[i].cells[0].firstChild.checked = checked;
+    rows[i].classList.toggle("selected", checked);
+  });
+  const count = selectedRows.size;
+  const all = $("map-check-all");
+  all.checked = count > 0 && count === mapRows.length;
+  all.indeterminate = count > 0 && count < mapRows.length;
+  $("bulk-count").textContent = `${count} of ${mapRows.length} selected`;
+  $("bulk-apply").textContent = `Apply to ${count} selected`;
+}
+
+function replaceSelection(rows, keepRange = false) {
+  selectedRows = new Set(rows);
+  selectionAnchor = null;
+  if (!keepRange) $("bulk-range").value = "";
+  $("bulk-status").textContent = "";
+  setWizError("");
+  refreshMapSelection();
 }
 
 function parseDelimitedLine(line, sep) {
@@ -2394,7 +2473,7 @@ function canonicalHeaderName(header) {
     pos: "pos",
     position: "position",
   };
-  return known[low] || clean;
+  return Object.hasOwn(known, low) ? known[low] : clean;
 }
 
 function parseDelimited(text) {
@@ -2402,7 +2481,13 @@ function parseDelimited(text) {
   if (lines.length < 2) throw new Error("Paste at least a header row and one data row.");
   const sep = lines[0].includes("\t") ? "\t" : ",";
   const splitLine = (line) => parseDelimitedLine(line, sep);
-  const headers = splitLine(lines[0]).map(canonicalHeaderName).filter(Boolean);
+  const headers = splitLine(lines[0]).map(header => {
+    const name = canonicalHeaderName(header);
+    return mapColumns.find(col => col.toLowerCase() === name.toLowerCase()) || name;
+  });
+  if (headers.includes("") || new Set(headers.map(name => name.toLowerCase())).size !== headers.length) {
+    throw new Error("Each pasted column needs a unique, nonempty header.");
+  }
 
   if (wizType === "scanlag") {
     const scIdx = headers.findIndex((h) => ["scanner", "scanner_id", "board"].includes(h.toLowerCase()));
@@ -2438,7 +2523,7 @@ function parseDelimited(text) {
 
   const posIdx = headers.findIndex((h) => ["pos", "position", "field", "field_id", "xy"].includes(h.toLowerCase()));
   if (posIdx < 0) throw new Error("Header row must include a 'pos' (or 'position') column.");
-  const outCols = ["pos", ...headers.filter((_, idx) => idx !== posIdx)];
+  const outCols = headers.filter((_, idx) => idx !== posIdx);
   const parsed = new Map();
   for (let i = 1; i < lines.length; i++) {
     const vals = splitLine(lines[i]);
@@ -2453,61 +2538,71 @@ function parseDelimited(text) {
   return { outCols, parsed };
 }
 
+function positionNumber(id) {
+  // Grid suffixes are coordinates. Only a leading site number identifies a position.
+  const match = id.match(/^(?:(?:position|pos|field)[ _-]?|_)?(\d+)$/i)
+    || id.match(/^(\d+)-pos_?\d+_\d+$/i);
+  return match ? Number(match[1]) : NaN;
+}
+
+function inNumericRange(value, token) {
+  const match = token.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+  if (!match) return false;
+  const start = Number(match[1]), end = Number(match[2] ?? match[1]);
+  return value >= Math.min(start, end) && value <= Math.max(start, end);
+}
+
+function matchingMapRows(spec) {
+  spec = spec.trim().toLowerCase();
+  if (spec === "all" || spec === "*") return mapRows;
+  if (wizType === "scanlag") {
+    const scannerNames = spec.split(",").map(name => name.trim());
+    const namesOnly = !spec.includes(":") && !scannerNames.some(name => /^\d+(?:\s*-\s*\d+)?$/.test(name));
+    const rules = spec.replace(/\s*,\s*/g, ",").replace(/\s*-\s*/g, "-").split(/\s+/);
+    return mapRows.filter(row => rules.some(rule => {
+      const scanner = String(row.scanner).toLowerCase();
+      if (namesOnly && scannerNames.includes(scanner)) return true;
+      const colon = rule.indexOf(":");
+      if (colon >= 0 && rule.slice(0, colon) !== scanner) return false;
+      const plates = rule.slice(colon + 1);
+      return plates === "*" || plates === "all" ||
+        plates.split(",").some(token => inNumericRange(Number(row.plate), token));
+    }));
+  }
+  const tokens = spec.split(",").map(token => token.trim()).filter(Boolean);
+  const exact = new Set(tokens);
+  // Default filename discovery can strip Pos from a grid folder name.
+  for (const token of tokens) {
+    if (/^pos_?\d+_\d+$/.test(token)) exact.add(token.slice(3));
+  }
+  const ranges = tokens.map(token => token.replace(/(?:position|pos|field)[ _-]?(?=\d)/g, ""));
+  const numbers = mapRows.map(row => positionNumber(String(row.pos ?? "").trim()));
+  const seen = new Set(), ambiguous = new Set();
+  for (const number of numbers) {
+    if (seen.has(number)) ambiguous.add(number);
+    seen.add(number);
+  }
+  return mapRows.filter((row, index) => {
+    const id = String(row.pos ?? "").trim().toLowerCase();
+    const number = numbers[index];
+    return exact.has(id) || (!ambiguous.has(number) && ranges.some(range => inNumericRange(number, range)));
+  });
+}
+
+function selectMapRange() {
+  const matches = matchingMapRows($("bulk-range").value);
+  replaceSelection(matches, true);
+  if (!matches.length) setWizError("No rows match this range.");
+}
+
 function applyBulkFill() {
   setWizError("");
-  const spec = ($("bulk-range").value || "").trim().toLowerCase();
+  const spec = $("bulk-range").value.trim();
+  if (spec) selectMapRange();
+  const selected = [...selectedRows];
+  if (!selected.length) return setWizError("Enter a matching range or check rows.");
   const fields = [...$("bulk-fields").children].filter(input => input.value.trim());
   if (!fields.length) return setWizError("Enter at least one value to fill.");
-  let matcher;
-  if (!spec) matcher = row => selectedRows.has(row);
-  else if (spec === "all" || spec === "*") matcher = () => true;
-  else if (wizType === "scanlag") {
-    if (spec.includes(":")) {
-      const rules = [];
-      for (const chunk of spec.split(/\s+/)) {
-        if (!chunk) continue;
-        const idx = chunk.indexOf(":");
-        if (idx <= 0) {
-          setWizError(`Invalid plate filter "${chunk}" — use format scanner:1-3 or scanner:*`);
-          return;
-        }
-        const scPat = chunk.slice(0, idx).trim();
-        const rhs = chunk.slice(idx + 1).trim();
-        if (rhs === "*" || rhs === "all") {
-          rules.push({ scPat, allPlates: true, plates: new Set() });
-        } else {
-          const plates = new Set(expandPlateNumbers(rhs));
-          if (plates.size === 0) {
-            setWizError(`Invalid plate range "${rhs}" in "${chunk}" — expected numbers like 1-3,5`);
-            return;
-          }
-          rules.push({ scPat, allPlates: false, plates });
-        }
-      }
-      matcher = (row) => rules.some((r) =>
-        String(row.scanner).toLowerCase() === r.scPat &&
-        (r.allPlates || r.plates.has(String(row.plate)))
-      );
-    } else {
-      const plates = new Set(expandPlateNumbers(spec));
-      if (plates.size > 0) {
-        matcher = (row) => plates.has(String(row.plate));
-      } else {
-        const names = new Set(spec.split(",").map((s) => s.trim()).filter(Boolean));
-        matcher = (row) => names.has(String(row.scanner).toLowerCase());
-      }
-    }
-  } else {
-    const parts = spec.split(",").map(part => part.trim().replace(/pos\s*(?=\d)/gi, ""));
-    const spans = parts.map(part => part.match(/^(\d+)(?:\s*-\s*(\d+))?$/));
-    if (spans.some(span => !span)) return setWizError("Use a range like 0-7, 12-15 or all.");
-    matcher = row => {
-      const id = Number(String(row.pos).replace(/^pos/i, ""));
-      return spans.some(([, start, end = start]) => id >= Math.min(+start, +end) && id <= Math.max(+start, +end));
-    };
-  }
-  const selected = mapRows.filter(matcher);
-  if (!selected.length) return setWizError("Enter a matching range or check rows.");
   for (const row of selected) for (const input of fields) {
     const col = input.dataset.col;
     row[col] = col === "exclude" ? parseBoolish(input.value) : input.value.trim();
@@ -2614,14 +2709,12 @@ async function handleWizardNext() {
             plates_per_scanner: platesPerScanner,
           }),
         });
-        mapColumns = ["scanner", "plate", "exclude", "condition", "strain", "replicate"];
+        mapColumns = ["scanner", "plate", "exclude", "condition"];
         mapRows = (scanResult.plate_rows || []).map((r) => ({
           scanner: r.scanner,
           plate: String(r.plate),
           exclude: !!r.exclude,
           condition: r.condition || "",
-          strain: r.strain || "",
-          replicate: r.replicate || "",
         }));
         const scDetails = (scanResult.scanners || [])
           .map((s) => `<b>${escapeHtml(s.name)}</b> (${s.n_scans} scans${s.interval_min ? `, ~${s.interval_min} min` : ""}${s.duration_h ? `, ${s.duration_h}h` : ""})`)
@@ -2646,12 +2739,10 @@ async function handleWizardNext() {
             frame_interval_s: intervalVal ? Number(intervalVal) : null,
           }),
         });
-        mapColumns = ["pos", "condition", "strain", "notes"];
+        mapColumns = ["pos", "condition"];
         mapRows = (scanResult.positions || []).map((p) => ({
           pos: p.pos,
           condition: "",
-          strain: "",
-          notes: "",
           _n_frames: p.n_frames,
         }));
         const unwrapped = scanResult.raw_root && scanResult.raw_root.toLowerCase() !== rawDir.replace(/[\\/]+$/, "").toLowerCase();
@@ -2664,6 +2755,12 @@ async function handleWizardNext() {
         $("bulk-range").placeholder = "Pos range (e.g. 0-9 or all)";
         $("paste-text").placeholder = "Paste directly from Excel (tab-separated) or CSV with header row (must include 'pos' column)";
       }
+      selectedRows.clear();
+      selectionAnchor = null;
+      $("bulk-range").value = "";
+      $("bulk-status").textContent = "";
+      $("bulk-fields").replaceChildren();
+      $("map-new-field").value = "";
       lastScanSignature = scanSig;
       renderMapTable();
       setWizStep(2);
@@ -2821,25 +2918,52 @@ $("wiz-browse-raw").onclick = () => {
 $("browse-model").onclick = () => openFileBrowser("wiz-pretrained-model", "Choose Omnipose weights file");
 $("wiz-browse-masks").onclick = () => openFileBrowser("wiz-masks-dir", "Select Pre-computed Masks Folder");
 
-for (const id of ["bulk-all", "bulk-none"]) $(id).onclick = () => {
-  selectedRows = new WeakSet(id === "bulk-all" ? mapRows : []);
-  $("bulk-range").value = "";
-  renderMapTable();
+$("bulk-select").onclick = selectMapRange;
+$("bulk-range").oninput = () => {
+  if ($("bulk-range").value.trim()) replaceSelection(matchingMapRows($("bulk-range").value), true);
 };
+$("bulk-none").onclick = () => replaceSelection([]);
 $("bulk-apply").onclick = applyBulkFill;
-$("btn-add-col").onclick = () => {
-  const col = (prompt("New column name (e.g. concentration, antibiotic, media):") || "").trim();
-  if (!col || mapColumns.includes(col)) return;
+
+function addMapField(raw) {
+  const col = canonicalHeaderName(raw);
+  if (!col) return setWizError("Enter a field name.");
+  if (isReservedField(col)) return setWizError("This field name is reserved.");
+  if (mapColumns.some(name => name.toLowerCase() === col.toLowerCase())) {
+    return setWizError("That field already exists.");
+  }
+  setWizError("");
   mapColumns.push(col);
-  for (const r of mapRows) r[col] = "";
+  for (const row of mapRows) row[col] = "";
   renderMapTable();
+  return true;
+}
+
+function isReservedField(col) {
+  return col.startsWith("_") || Object.hasOwn(Object.prototype, col) ||
+    ["pos", "position", "scanner", "plate", "plates", "exclude", "frames"].includes(col.toLowerCase());
+}
+
+$("btn-add-col").onclick = () => {
+  if (addMapField($("map-new-field").value)) $("map-new-field").value = "";
 };
+for (const [input, button] of [["bulk-range", "bulk-select"], ["map-new-field", "btn-add-col"]]) {
+  $(input).onkeydown = event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      $(button).click();
+    }
+  };
+}
 $("btn-paste-toggle").onclick = () => { $("paste-box").hidden = !$("paste-box").hidden; };
 $("btn-paste-cancel").onclick = () => { $("paste-box").hidden = true; };
 $("btn-paste-apply").onclick = () => {
   setWizError("");
   try {
     const { outCols, parsed } = parseDelimited($("paste-text").value);
+    if (outCols.some(c => isReservedField(c) && !(wizType === "scanlag" && c === "exclude"))) {
+      throw new Error("Pasted metadata contains a reserved field name.");
+    }
     for (const c of outCols) {
       if (!mapColumns.includes(c)) mapColumns.push(c);
     }
