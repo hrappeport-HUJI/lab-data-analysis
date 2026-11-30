@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -424,15 +426,36 @@ def list_presets() -> list[dict[str, Any]]:
     ]
 
 
+def _emit_progress(ctx: dict[str, Any], message: str) -> None:
+    cb = ctx.get("progress_cb")
+    if cb is not None:
+        try:
+            cb(message)
+        except Exception:
+            pass
+    if ctx.get("log_progress"):
+        print(message, file=sys.stderr, flush=True)
+
+
+def _check_cancelled(ctx: dict[str, Any]) -> None:
+    ev = ctx.get("cancel_event")
+    if ev is not None and ev.is_set():
+        raise RuntimeError("Job cancelled")
+
+
 def _run_raw_viewer(ctx: dict[str, Any]) -> dict[str, Any]:
     """Preset: build a raw Position Viewer cache with zero segmentation."""
     out_dir = Path(ctx["cache_dir"])
     structure = ctx["discovery"]["structure_channel"]
+    entries = ctx["entries"]
+    n_pos = len(entries)
     entries_out = []
     with _new_cache(out_dir) as root:
-        for entry in ctx["entries"]:
+        for pos_idx, entry in enumerate(entries, start=1):
+            _check_cancelled(ctx)
             pos = entry["pos"]
             finfo = ctx["discovery"]["field_data"][pos]
+            _emit_progress(ctx, f"[{pos_idx}/{n_pos}] Pos {pos}: building raw viewer cache ({len(finfo['frames'])} frames)…")
             sources = _build_sources(finfo, structure)
             _write_position(
                 root,
@@ -458,21 +481,26 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
     metrics_out = Path(ctx["out_dir"]) / "colony_fluorescence.csv"
     structure = ctx["discovery"]["structure_channel"]
     masks_dir = ctx.get("masks_dir")
+    entries = ctx["entries"]
+    n_pos = len(entries)
     entries_out = []
     csv_rows: list[dict[str, Any]] = []
     fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
 
     with _new_cache(out_dir) as root:
-        for entry in ctx["entries"]:
+        for pos_idx, entry in enumerate(entries, start=1):
+            _check_cancelled(ctx)
             pos = entry["pos"]
             finfo = ctx["discovery"]["field_data"][pos]
             frames = finfo["frames"]
             times = finfo["times"]
+            _emit_progress(ctx, f"[{pos_idx}/{n_pos}] Pos {pos}: measuring colony area & fluorescence ({len(frames)} frames)…")
             sources = _build_sources(finfo, structure)
             pre_masks = _load_mask_stack(masks_dir, pos, frames)
             colony_stack: list[np.ndarray] = []
 
             for idx, fr in enumerate(frames):
+                _check_cancelled(ctx)
                 if pre_masks is not None:
                     mask = pre_masks[idx] > 0
                 else:
@@ -541,212 +569,426 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_F0_SCORE_COLUMNS = (
+    ("length_px", "f0_length_px"),
+    ("solidity0", "f0_solidity0"),
+    ("notch_ratio", "f0_notch_ratio"),
+    ("refractility0", "f0_refractility0"),
+    ("baseline_yfp_net", "f0_baseline_yfp_net"),
+    ("doublet_score", "f0_doublet_score"),
+)
+
+
 def _run_founder_v2(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Preset: FieldTracker founder tracking, lag times, overlays, and Explorer metrics CSV."""
+    """Preset: FieldTracker founder tracking, lag times, overlays, and Explorer metrics CSV.
+
+    When ``masks_dir`` is omitted and ``use_omnipose=True``, loads ``bact_phase_omni``
+    once via :class:`~microscopy.fast_omnipose.FastOmniposeRunner` inside a shared
+    GPU lock session and runs stop-on-event packed active-ROI mosaic segmentation
+    frame by frame, retiring completed founders immediately.
+    """
     out_dir = Path(ctx["cache_dir"])
     metrics_out = Path(ctx["out_dir"]) / "explorer_metrics.csv"
     structure = ctx["discovery"]["structure_channel"]
     masks_dir = ctx.get("masks_dir")
     tcfg = ctx.get("tracker_config") or TrackerConfig()
+    use_omnipose = bool(ctx.get("use_omnipose", True))
+    allow_fallback = bool(ctx.get("allow_threshold_fallback", False))
 
     fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
     pi_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("pi", "mcherry", "rfp"))), None)
     yfp_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("yfp", "gfp", "cfp"))), None)
 
+    entries = ctx["entries"]
+    n_pos = len(entries)
     entries_out = []
     metric_rows: list[dict[str, Any]] = []
     segmentation_methods: dict[str, str] = {}
     fallback_reasons: dict[str, str] = {}
     total_founders = 0
 
-    with _new_cache(out_dir) as root:
-        for entry in ctx["entries"]:
-            pos = entry["pos"]
-            finfo = ctx["discovery"]["field_data"][pos]
-            frames = finfo["frames"]
-            times = finfo["times"]
-            sources = _build_sources(finfo, structure)
-            phase_seq = [tifffile.imread(finfo["paths"][structure][fr]) for fr in frames]
+    omni_runner = None
+    omni_helpers: dict[str, Any] | None = None
+    omni_init_error: str | None = None
 
-            seg_method = "precomputed_masks"
-            labels_seq = _load_mask_stack(masks_dir, pos, frames)
-            if labels_seq is None:
-                if ctx.get("use_omnipose", True):
+    with ExitStack() as stack:
+        root = stack.enter_context(_new_cache(out_dir))
+
+        def _ensure_omnipose_runner():
+            nonlocal omni_runner, omni_helpers, omni_init_error
+            if omni_runner is not None:
+                return omni_runner, omni_helpers
+            if omni_init_error is not None:
+                raise RuntimeError(omni_init_error)
+            try:
+                from . import fast_omnipose as _fo
+
+                runner = _fo.FastOmniposeRunner(model_type="bact_phase_omni", gpu=True, cfg=tcfg)
+                _emit_progress(ctx, "Acquiring GPU lock and loading Omnipose (bact_phase_omni)…")
+                stack.enter_context(runner.gpu_session("founder_v2"))
+                t_load = runner.load_model()
+                _emit_progress(ctx, f"Omnipose ready ({t_load:.1f}s) — starting {n_pos} position(s)…")
+                omni_runner = runner
+                omni_helpers = {
+                    "normalize_frame_quantiles": _fo.normalize_frame_quantiles,
+                    "normalize_array": _fo.normalize_array,
+                    "pack_active_rois": _fo.pack_active_rois,
+                    "unpack_mosaic_labels": _fo.unpack_mosaic_labels,
+                }
+                return omni_runner, omni_helpers
+            except Exception as exc:
+                omni_init_error = str(exc)
+                raise
+
+        try:
+            for pos_idx, entry in enumerate(entries, start=1):
+                _check_cancelled(ctx)
+                pos = entry["pos"]
+                finfo = ctx["discovery"]["field_data"][pos]
+                frames = finfo["frames"]
+                times = finfo["times"]
+                n_frames = len(frames)
+                sources = _build_sources(finfo, structure)
+                pos_t0 = time.perf_counter()
+
+                if n_frames == 0:
+                    _write_position(
+                        root,
+                        entry,
+                        times,
+                        [],
+                        sources,
+                        lambda _frame: ({}, [], None),
+                        tracking={
+                            "frames": frames,
+                            "structure_channel": structure,
+                            "preset": "founder_v2",
+                            "segmentation_method": "none",
+                        },
+                    )
+                    entries_out.append(entry)
+                    continue
+
+                def _read_phase(idx: int, _fi=finfo, _frs=frames, _st=structure) -> np.ndarray:
+                    return tifffile.imread(_fi["paths"][_st][_frs[idx]])
+
+                def _read_pi(idx: int, _fi=finfo, _frs=frames, _pch=pi_ch) -> np.ndarray | None:
+                    if not _pch or _pch not in _fi["paths"]:
+                        return None
+                    p = _fi["paths"][_pch].get(_frs[idx])
+                    return tifffile.imread(p) if p is not None else None
+
+                yfp0 = None
+                if yfp_ch and yfp_ch in finfo["paths"] and frames[0] in finfo["paths"][yfp_ch]:
+                    yfp0 = tifffile.imread(finfo["paths"][yfp_ch][frames[0]])
+
+                frame_polys: list[list[tuple[int, list[Any]]] | None] = [None] * n_frames
+                frame_fg_masks: list[np.ndarray | None] = [None] * n_frames
+
+                pre_masks = _load_mask_stack(masks_dir, pos, frames)
+                use_fast_omni = False
+                if pre_masks is not None:
+                    seg_method = "precomputed_masks"
+                    _emit_progress(ctx, f"[{pos_idx}/{n_pos}] Pos {pos}: tracking {n_frames} frames (precomputed masks)…")
+                elif use_omnipose:
                     try:
-                        from .fast_omnipose import segment_stack
-                        labels_seq = [np.asarray(m, dtype=np.int32) for m in segment_stack(phase_seq)]
+                        runner, helpers = _ensure_omnipose_runner()
+                        use_fast_omni = True
                         seg_method = "omnipose"
+                        _emit_progress(
+                            ctx,
+                            f"[{pos_idx}/{n_pos}] Pos {pos}: segmenting & tracking up to {n_frames} frames (Omnipose GPU)…",
+                        )
                     except Exception as exc:
-                        if not ctx.get("allow_threshold_fallback", False):
+                        if not allow_fallback:
                             raise RuntimeError(
-                                f"founder_v2 requires --masks-dir or Omnipose for Pos {pos}: {exc}"
+                                f"founder_v2 requires --masks-dir or Omnipose GPU for Pos {pos}: {exc}"
                             ) from exc
                         fallback_reasons[pos] = str(exc)
-                        labels_seq = None
-                if labels_seq is None:
-                    seg_method = "threshold_fallback"
-                    labels_seq = [
-                        ndimage.label(_threshold_colony_mask(img))[0].astype(np.int32)
-                        for img in phase_seq
-                    ]
-            segmentation_methods[pos] = seg_method
-
-            pi_seq = None
-            if pi_ch and pi_ch in finfo["paths"]:
-                pi_seq = [
-                    tifffile.imread(finfo["paths"][pi_ch][fr]) if fr in finfo["paths"][pi_ch] else None
-                    for fr in frames
-                ]
-            yfp0 = None
-            if yfp_ch and yfp_ch in finfo["paths"] and frames[0] in finfo["paths"][yfp_ch]:
-                yfp0 = tifffile.imread(finfo["paths"][yfp_ch][frames[0]])
-
-            tracked_items, excluded_items = group_frame0_founders(
-                labels_seq[0],
-                phase0=phase_seq[0],
-                dark_ratio_max=tcfg.dark_ratio_max,
-            )
-            included_map = {}
-            tracked_with_ids = []
-            s_num = 0
-            d_num = 0
-            for item in tracked_items:
-                if item.get("is_doublet"):
-                    d_num += 1
-                    fid = f"D{d_num}"
+                        seg_method = "threshold_fallback"
+                        _emit_progress(
+                            ctx,
+                            f"[{pos_idx}/{n_pos}] Pos {pos}: Omnipose unavailable, using threshold fallback ({n_frames} frames)…",
+                        )
                 else:
-                    s_num += 1
-                    fid = f"F{s_num}"
-                included_map[fid] = item["seeds"]
-                tracked_with_ids.append((fid, item))
+                    seg_method = "threshold_fallback"
+                    _emit_progress(
+                        ctx,
+                        f"[{pos_idx}/{n_pos}] Pos {pos}: tracking {n_frames} frames (CPU threshold)…",
+                    )
 
-            tracker = FieldTracker(
-                labels_seq[0],
-                included_map,
-                phase0=phase_seq[0],
-                pi0=pi_seq[0] if pi_seq is not None else None,
-                yfp0=yfp0,
-                cfg=tcfg,
-            )
-            assigned_labels_by_frame: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(len(frames))]
-            records: list[dict[str, Any]] = []
+                segmentation_methods[pos] = seg_method
 
-            for f_idx in range(1, len(frames)):
-                if not tracker.active_ids():
-                    break
-                tracker.step(
-                    f_idx,
-                    labels_seq[f_idx],
-                    phase_image=phase_seq[f_idx],
-                    pi_image=pi_seq[f_idx] if pi_seq is not None else None,
+                ph0 = _read_phase(0)
+                pi0 = _read_pi(0)
+                H, W = ph0.shape[:2]
+
+                if use_fast_omni:
+                    assert omni_runner is not None and omni_helpers is not None
+                    lo0, hi0, _ = omni_helpers["normalize_frame_quantiles"](ph0)
+                    norm0 = omni_helpers["normalize_array"](ph0, lo0, hi0)
+                    l0, _, _ = omni_runner.segment_normalized_fp32(norm0)
+                    l0 = np.asarray(l0, dtype=np.int32)
+                elif pre_masks is not None:
+                    l0 = np.asarray(pre_masks[0], dtype=np.int32)
+                else:
+                    l0 = ndimage.label(_threshold_colony_mask(ph0))[0].astype(np.int32)
+
+                frame_polys[0] = list(_label_polygons(l0))
+                frame_fg_masks[0] = l0 > 0
+
+                tracked_items, excluded_items = group_frame0_founders(
+                    l0,
+                    phase0=ph0,
+                    dark_ratio_max=tcfg.dark_ratio_max,
                 )
-            results = tracker.finish(recording_last_frame=len(frames) - 1)
-
-            dec_map = {
-                "division": "divided",
-                "lost": "unresolved",
-                "no_division": "not_grown",
-                "pi_positive_death": "pi_positive_death",
-                "ghost_lysis": "unresolved",
-            }
-            for fid, item in tracked_with_ids:
-                res = results[fid]
-                rec_idx = len(records)
-                vdec = dec_map.get(res.decision, res.decision)
-                rec = {
-                    "founder_id": fid,
-                    "x": round(float(item["x"]), 1),
-                    "y": round(float(item["y"]), 1),
-                    "decision": vdec,
-                    "reviewed": False,
-                    "is_doublet": bool(item.get("is_doublet")),
-                    "initial_count": int(item.get("initial_count", 1)),
-                    "baseline_frame": 0,
-                    "last_single_frame": res.lower_frame if vdec == "divided" else None,
-                    "division_frame": res.upper_frame if vdec == "divided" else None,
-                    "last_valid_frame": res.last_identity_frame,
-                    "event_frame": res.event_frame,
-                    "tracking_end_reason": res.tracking_end_reason,
-                    "pi_status": res.pi_status,
-                    "pi_0": res.pi_0,
-                    "pi_max": res.pi_max,
-                    "pi_last": res.pi_last,
-                    "area0": res.area0,
-                    "max_area": res.max_area,
-                    "last_area": res.last_area,
-                    "growth_ratio": res.growth_ratio,
-                    "elongation_ratio": res.elongation_ratio,
-                }
-                records.append(rec)
-                for lbl in item.get("label_ids", ()):
-                    assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
-                for f_idx, lbls in (res.frame_labels or {}).items():
-                    if 0 <= int(f_idx) < len(frames):
-                        for lbl in lbls:
-                            assigned_labels_by_frame[int(f_idx)][int(lbl)].append(rec_idx)
-                metric_rows.append({
-                    "pos": pos,
-                    "condition": entry.get("condition") or entry.get("strain", ""),
-                    "strain": entry.get("strain", ""),
-                    "founder_id": fid,
-                    "decision": res.decision,
-                    "event_frame": res.event_frame,
-                    "area0": res.area0,
-                    "max_area": res.max_area,
-                    "growth_ratio": res.growth_ratio,
-                    "elongation_ratio": res.elongation_ratio,
-                    "pi_0": res.pi_0,
-                    "pi_max": res.pi_max,
-                    "segmentation_method": seg_method,
-                })
-
-            for ex_idx, ex in enumerate(excluded_items, start=1):
-                rec_idx = len(records)
-                records.append({
-                    "founder_id": f"E{ex_idx}",
-                    "x": round(float(ex["x"]), 1),
-                    "y": round(float(ex["y"]), 1),
-                    "decision": "excluded",
-                    "reviewed": False,
-                    "is_doublet": False,
-                    "baseline_frame": 0,
-                    "event_frame": 0,
-                    "excluded_reason": ex.get("reason", "excluded"),
-                })
-                for lbl in ex.get("label_ids", ()):
-                    assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
-
-            total_founders += len(records)
-
-            def overlays(idx, lbl_seq=labels_seq, own=assigned_labels_by_frame):
-                labels = lbl_seq[idx]
-                owners = own[idx]
-                assigned = defaultdict(list)
-                unassigned = []
-                for lbl, polys in _label_polygons(labels):
-                    if lbl in owners:
-                        for r_idx in owners[lbl]:
-                            assigned[r_idx].extend(polys)
+                included_map = {}
+                tracked_with_ids = []
+                s_num = 0
+                d_num = 0
+                for item in tracked_items:
+                    if item.get("is_doublet"):
+                        d_num += 1
+                        fid = f"D{d_num}"
                     else:
-                        unassigned.extend(polys)
-                return dict(assigned), unassigned, labels
+                        s_num += 1
+                        fid = f"F{s_num}"
+                    included_map[fid] = item["seeds"]
+                    tracked_with_ids.append((fid, item))
 
-            _write_position(
-                root,
-                entry,
-                times,
-                records,
-                sources,
-                overlays,
-                tracking={
-                    "frames": frames,
-                    "structure_channel": structure,
-                    "preset": "founder_v2",
-                    "segmentation_method": seg_method,
-                },
-            )
-            entries_out.append(entry)
-        _write_json(root / "positions.json", entries_out)
+                tracker = FieldTracker(
+                    l0,
+                    included_map,
+                    phase0=ph0,
+                    pi0=pi0,
+                    yfp0=yfp0,
+                    cfg=tcfg,
+                )
+                del l0, ph0, pi0
+
+                frames_segmented = 1
+                min_roi_size = int(getattr(omni_runner, "min_roi_size", 160)) if use_fast_omni else 160
+                context_pad = int(getattr(omni_runner, "context_pad", 16)) if use_fast_omni else 16
+
+                for f_idx in range(1, n_frames):
+                    _check_cancelled(ctx)
+                    n_active = len(tracker.active_ids())
+                    if n_active == 0:
+                        break
+                    ph_f = _read_phase(f_idx)
+                    pi_f = _read_pi(f_idx)
+
+                    if use_fast_omni:
+                        assert omni_runner is not None and omni_helpers is not None
+                        is_focused, dy, dx = tracker.check_focus_and_shift(f_idx, ph_f)
+                        if not is_focused:
+                            tracker.pause_defocused(f_idx)
+                            continue
+                        bboxes = tracker.active_bboxes(next_dy=dy, next_dx=dx, pad=tcfg.pad)
+                        if not bboxes:
+                            break
+                        lo_f, hi_f, bg_f = omni_helpers["normalize_frame_quantiles"](ph_f)
+                        canvas, placements, _ = omni_helpers["pack_active_rois"](
+                            ph_f,
+                            bboxes,
+                            lo=lo_f,
+                            hi=hi_f,
+                            bg_median=bg_f,
+                            min_roi_size=min_roi_size,
+                            context_pad=context_pad,
+                        )
+                        m_canvas, _, _ = omni_runner.segment_normalized_fp32(canvas)
+                        lbl_f = omni_helpers["unpack_mosaic_labels"](
+                            m_canvas,
+                            placements,
+                            (H, W),
+                            phase_image=ph_f,
+                            bg_median=bg_f,
+                            dark_ratio_max=tcfg.dark_ratio_max,
+                        )
+                        tracker.step(
+                            f_idx,
+                            lbl_f,
+                            phase_image=ph_f,
+                            pi_image=pi_f,
+                            shift_override=(dy, dx),
+                            dark_filter_applied=True,
+                            force_focused=True,
+                        )
+                        frames_segmented += 1
+                    else:
+                        if pre_masks is not None:
+                            lbl_f = np.asarray(pre_masks[f_idx], dtype=np.int32)
+                        else:
+                            lbl_f = ndimage.label(_threshold_colony_mask(ph_f))[0].astype(np.int32)
+                        tracker.step(
+                            f_idx,
+                            lbl_f,
+                            phase_image=ph_f,
+                            pi_image=pi_f,
+                        )
+                        frames_segmented += 1
+
+                    frame_polys[f_idx] = list(_label_polygons(lbl_f))
+                    frame_fg_masks[f_idx] = lbl_f > 0
+
+                    if f_idx % 25 == 0:
+                        _emit_progress(
+                            ctx,
+                            f"[{pos_idx}/{n_pos}] Pos {pos}: frame {f_idx}/{n_frames - 1} ({len(tracker.active_ids())} active)",
+                        )
+
+                results = tracker.finish(recording_last_frame=n_frames - 1)
+                assigned_labels_by_frame: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(n_frames)]
+                records: list[dict[str, Any]] = []
+
+                dec_map = {
+                    "division": "divided",
+                    "lost": "unresolved",
+                    "no_division": "not_grown",
+                    "pi_positive_death": "pi_positive_death",
+                    "ghost_lysis": "unresolved",
+                }
+                for fid, item in tracked_with_ids:
+                    res = results[fid]
+                    rec_idx = len(records)
+                    vdec = dec_map.get(res.decision, res.decision)
+                    rec: dict[str, Any] = {
+                        "founder_id": fid,
+                        "x": round(float(item["x"]), 1),
+                        "y": round(float(item["y"]), 1),
+                        "decision": vdec,
+                        "reviewed": False,
+                        "is_doublet": bool(item.get("is_doublet")),
+                        "initial_count": int(item.get("initial_count", 1)),
+                        "baseline_frame": 0,
+                        "last_single_frame": res.lower_frame if vdec == "divided" else None,
+                        "division_frame": res.upper_frame if vdec == "divided" else None,
+                        "last_valid_frame": res.last_identity_frame,
+                        "event_frame": res.event_frame,
+                        "tracking_end_reason": res.tracking_end_reason,
+                        "pi_status": res.pi_status,
+                        "pi_0": res.pi_0,
+                        "pi_max": res.pi_max,
+                        "pi_last": res.pi_last,
+                        "pi_surge_max": res.pi_surge_max,
+                        "pi_surge_frame": res.pi_surge_frame,
+                        "pi_high_frame": res.pi_high_frame,
+                        "area0": res.area0,
+                        "max_area": res.max_area,
+                        "last_area": res.last_area,
+                        "growth_ratio": res.growth_ratio,
+                        "elongation_ratio": res.elongation_ratio,
+                        "r_0": res.r_0,
+                        "r_last": res.r_last,
+                        "r_post": res.r_post,
+                        "delta_r": res.delta_r,
+                    }
+                    f0_scores = res.frame0_scores or {}
+                    for src_key, dst_key in _F0_SCORE_COLUMNS:
+                        val = f0_scores.get(src_key)
+                        if val is not None:
+                            rec[dst_key] = val
+                    records.append(rec)
+                    for lbl in item.get("label_ids", ()):
+                        assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
+                    for f_idx, lbls in (res.frame_labels or {}).items():
+                        if 0 <= int(f_idx) < n_frames:
+                            for lbl in lbls:
+                                assigned_labels_by_frame[int(f_idx)][int(lbl)].append(rec_idx)
+                    mrow: dict[str, Any] = {
+                        "pos": pos,
+                        "condition": entry.get("condition") or entry.get("strain", ""),
+                        "strain": entry.get("strain", ""),
+                        "founder_id": fid,
+                        "decision": res.decision,
+                        "event_frame": res.event_frame,
+                        "area0": res.area0,
+                        "max_area": res.max_area,
+                        "last_area": res.last_area,
+                        "growth_ratio": res.growth_ratio,
+                        "elongation_ratio": res.elongation_ratio,
+                        "pi_0": res.pi_0,
+                        "pi_max": res.pi_max,
+                        "pi_last": res.pi_last,
+                        "pi_surge_max": res.pi_surge_max,
+                        "r_0": res.r_0,
+                        "r_last": res.r_last,
+                        "r_post": res.r_post,
+                        "delta_r": res.delta_r,
+                        "segmentation_method": seg_method,
+                    }
+                    for src_key, dst_key in _F0_SCORE_COLUMNS:
+                        val = f0_scores.get(src_key)
+                        if val is not None:
+                            mrow[dst_key] = val
+                    metric_rows.append(mrow)
+
+                for ex_idx, ex in enumerate(excluded_items, start=1):
+                    rec_idx = len(records)
+                    records.append({
+                        "founder_id": f"E{ex_idx}",
+                        "x": round(float(ex["x"]), 1),
+                        "y": round(float(ex["y"]), 1),
+                        "decision": "excluded",
+                        "reviewed": False,
+                        "is_doublet": False,
+                        "baseline_frame": 0,
+                        "event_frame": 0,
+                        "excluded_reason": ex.get("reason", "excluded"),
+                    })
+                    for lbl in ex.get("label_ids", ()):
+                        assigned_labels_by_frame[0][int(lbl)].append(rec_idx)
+
+                total_founders += len(records)
+                seg_dt = time.perf_counter() - pos_t0
+                _emit_progress(
+                    ctx,
+                    f"[{pos_idx}/{n_pos}] Pos {pos}: {len(tracked_with_ids)} tracked + {len(excluded_items)} excl "
+                    f"({frames_segmented}/{n_frames} frames in {seg_dt:.1f}s) — writing viewer cache…",
+                )
+
+                def overlays(idx, polys_by_frame=frame_polys, fg_by_frame=frame_fg_masks, own=assigned_labels_by_frame):
+                    polys_list = polys_by_frame[idx]
+                    fg_mask = fg_by_frame[idx]
+                    if polys_list is None:
+                        return {}, [], fg_mask
+                    owners = own[idx]
+                    assigned = defaultdict(list)
+                    unassigned = []
+                    for lbl, polys in polys_list:
+                        if lbl in owners:
+                            for r_idx in owners[lbl]:
+                                assigned[r_idx].extend(polys)
+                        else:
+                            unassigned.extend(polys)
+                    return dict(assigned), unassigned, fg_mask
+
+                _write_position(
+                    root,
+                    entry,
+                    times,
+                    records,
+                    sources,
+                    overlays,
+                    tracking={
+                        "frames": frames,
+                        "structure_channel": structure,
+                        "preset": "founder_v2",
+                        "segmentation_method": seg_method,
+                    },
+                )
+                entries_out.append(entry)
+            _write_json(root / "positions.json", entries_out)
+        finally:
+            if omni_runner is not None:
+                omni_runner = None
+                try:
+                    import torch  # type: ignore[import-not-found]
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
     if metric_rows:
         fieldnames = list(dict.fromkeys(k for r in metric_rows for k in r.keys()))
@@ -841,6 +1083,9 @@ def run_onboarding(
     masks_dir: str | Path | None = None,
     use_omnipose: bool = True,
     allow_threshold_fallback: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+    cancel_event: Any = None,
+    log_progress: bool = False,
 ) -> dict[str, Any]:
     """Validate inputs, run chosen analysis preset(s), and initialize reviews.sqlite."""
     raw_root = Path(raw_dir).resolve()
@@ -887,6 +1132,9 @@ def run_onboarding(
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
             "use_omnipose": use_omnipose,
             "allow_threshold_fallback": allow_threshold_fallback,
+            "progress_cb": progress_cb,
+            "cancel_event": cancel_event,
+            "log_progress": log_progress,
         }
         res = PRESETS[name].runner(ctx)
         results[name] = res
@@ -943,8 +1191,12 @@ def main(argv=None):
     run.add_argument("--structure-channel")
     run.add_argument("--frame-interval-s", type=float)
     run.add_argument("--masks-dir", type=Path, help="Optional folder of precomputed label masks")
+    run.add_argument("--no-omnipose", action="store_false", dest="use_omnipose", default=True,
+                     help="Disable Omnipose GPU segmentation and use CPU phase thresholding")
     run.add_argument("--allow-threshold-fallback", action="store_true",
                      help="Allow simple phase thresholding if Omnipose is unavailable for founder_v2")
+    run.add_argument("--quiet-manifest", action="store_true",
+                     help="Write onboarding_manifest.json without echoing the full JSON to stdout")
 
     args = parser.parse_args(argv)
     if args.command == "presets":
@@ -973,9 +1225,12 @@ def main(argv=None):
         structure_channel=args.structure_channel,
         frame_interval_s=args.frame_interval_s,
         masks_dir=args.masks_dir,
+        use_omnipose=args.use_omnipose,
         allow_threshold_fallback=args.allow_threshold_fallback,
+        log_progress=True,
     )
-    print(json.dumps(manifest, indent=2))
+    if not args.quiet_manifest:
+        print(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":

@@ -608,8 +608,8 @@ def test_omnipose_segment_stack_and_condition_vs_strain(tmp_path, monkeypatch):
         use_omnipose=True,
         allow_threshold_fallback=False,
     )
-    assert called["loads"] == 2
-    assert called["frames"] == 6
+    assert called["loads"] == 1
+    assert called["frames"] >= 2
     res = manifest["results"]["founder_v2"]
     assert res["used_threshold_fallback"] is False
     assert res["segmentation_methods"] == {"0": "omnipose", "1": "omnipose"}
@@ -1031,5 +1031,179 @@ def test_cookie_persists_across_restart_and_unlock_page(tmp_path, monkeypatch):
         assert st == 200 and b"NQB Lab Experiment Hub" in body
 
 
+def test_founder_v2_stop_on_event_and_no_silent_fallback(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from microscopy import fast_omnipose, onboarding
+
+    # Create a 2-position, 8-frame phase-only experiment with a dark cell that grows and splits
+    raw_dir = tmp_path / "phase_only_raw"
+    for pos_name in ("Pos0", "Pos1"):
+        pdir = raw_dir / pos_name
+        pdir.mkdir(parents=True, exist_ok=True)
+        for t in range(8):
+            img = np.full((64, 64), 2000, dtype=np.uint16)
+            if t < 2:
+                # Single dark bacterium
+                img[28:36, 26:38] = 800
+            else:
+                # Two separated dark daughters with > 1.4x total area
+                img[27:37, 18:30] = 800
+                img[27:37, 34:46] = 800
+            tifffile.imwrite(pdir / f"img_{t:09d}_Phase_000.tif", img)
+
+    called = {"loads": 0, "frames": 0}
+    progress_msgs = []
+
+    class DividingFakeRunner:
+        min_roi_size = 64
+        context_pad = 4
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def gpu_session(self, *_args, **_kwargs):
+            return nullcontext()
+
+        def load_model(self):
+            called["loads"] += 1
+            return 0.1
+
+        def segment_normalized_fp32(self, norm, **_kwargs):
+            called["frames"] += 1
+            from scipy import ndimage as ndi
+            # Segment dark pixels directly in normalized canvas
+            lbl, _ = ndi.label(norm < 0.5)
+            return lbl.astype(np.int32), 0.0, 0.0
+
+    monkeypatch.setattr(fast_omnipose, "FastOmniposeRunner", DividingFakeRunner)
+
+    out_dir = tmp_path / "phase_only_out"
+    manifest = onboarding.run_onboarding(
+        raw_dir,
+        out_dir,
+        presets=["founder_v2"],
+        frame_interval_s=300,
+        use_omnipose=True,
+        allow_threshold_fallback=False,
+        progress_cb=progress_msgs.append,
+    )
+    res = manifest["results"]["founder_v2"]
+    assert res["used_threshold_fallback"] is False
+    assert res["segmentation_methods"] == {"0": "omnipose", "1": "omnipose"}
+    assert called["loads"] == 1
+    # Stop-on-event retires the divided founder by frame 3 (persist=2), so far fewer than 2*8=16 frames run!
+    assert called["frames"] < 16
+    assert any("Pos 0" in m for m in progress_msgs)
+
+    t0 = json.loads((Path(res["cache_dir"]) / "0" / "tracking.json").read_bytes())
+    assert len(t0["records"]) == 1
+    rec = t0["records"][0]
+    assert rec["decision"] == "divided"
+    assert rec["r_0"] is not None
+    assert rec["pi_0"] is None and rec["pi_max"] is None
+
+    # Strict mode: if Omnipose fails to load and allow_threshold_fallback=False, raise loudly
+    class FailingRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def gpu_session(self, *_args, **_kwargs):
+            return nullcontext()
+
+        def load_model(self):
+            raise ModuleNotFoundError("No module named 'torch'")
+
+    monkeypatch.setattr(fast_omnipose, "FastOmniposeRunner", FailingRunner)
+    with pytest.raises(RuntimeError, match="Omnipose GPU"):
+        onboarding.run_onboarding(
+            raw_dir,
+            tmp_path / "phase_only_fail",
+            presets=["founder_v2"],
+            frame_interval_s=300,
+            use_omnipose=True,
+            allow_threshold_fallback=False,
+        )
 
 
+def test_microscopy_job_dispatches_to_gpu_python_subprocess(tmp_path, monkeypatch):
+    import sys
+    from microscopy.position_viewer import experiment_types as et
+    from microscopy.position_viewer.hub import HubManager
+
+    raw_dir = _make_raw_experiment(tmp_path / "gpu_dispatch_raw")
+    out_dir = tmp_path / "gpu_dispatch_out"
+
+    captured = {}
+
+    def fake_run_subprocess(cmd, *, cwd, env, step_label, log_path=None, progress_cb=None, **_kwargs):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(env)
+        captured["step_label"] = step_label
+        captured["log_path"] = log_path
+        if progress_cb is not None:
+            progress_cb("Omnipose GPU · [1/2] Pos 0")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "onboarding_manifest.json").write_text(
+            json.dumps({
+                "primary_cache_dir": str(out_dir / "cache"),
+                "reviews_db": str(out_dir / "reviews.sqlite"),
+                "results": {"founder_v2": {"used_threshold_fallback": False}},
+            }),
+            encoding="utf-8",
+        )
+        return "ok"
+
+    fake_gpu_py = tmp_path / "fake_gpu_python.exe"
+    fake_gpu_py.write_text("", encoding="utf-8")
+    monkeypatch.setattr(et, "find_gpu_python", lambda: str(fake_gpu_py))
+    monkeypatch.setattr(et, "_run_subprocess", fake_run_subprocess)
+    monkeypatch.setattr(et.importlib.util, "find_spec", lambda name: None if name == "cellpose_omni" else object())
+
+    msgs = []
+    manifest = et._run_microscopy_job(
+        {
+            "raw_dir": str(raw_dir),
+            "out_dir": str(out_dir),
+            "presets": ["founder_v2"],
+            "frame_interval_s": 300,
+            "use_omnipose": True,
+        },
+        exp_name="Phase Test",
+        progress_cb=msgs.append,
+    )
+    assert captured["cmd"][0] == str(fake_gpu_py)
+    assert "-m" in captured["cmd"] and "microscopy.onboarding" in captured["cmd"]
+    assert "--quiet-manifest" in captured["cmd"]
+    assert "--allow-threshold-fallback" not in captured["cmd"]
+    assert manifest["results"]["founder_v2"]["used_threshold_fallback"] is False
+    assert any("Omnipose GPU" in m for m in msgs)
+
+    # Verify HubManager defaults allow_threshold_fallback=False when use_omnipose=True
+    hub = HubManager(tmp_path / "hub_defaults")
+    try:
+        # Pause worker so we just inspect saved job_config
+        monkeypatch.setattr(hub._queue, "put", lambda _item: None)
+        exp_omni = hub.create_experiment({
+            "name": "Omni Exp",
+            "owner": "Hagai",
+            "raw_dir": str(raw_dir),
+            "presets": ["founder_v2"],
+            "use_omnipose": True,
+        })
+        exp_cpu = hub.create_experiment({
+            "name": "CPU Exp",
+            "owner": "Hagai",
+            "raw_dir": str(raw_dir),
+            "presets": ["founder_v2"],
+            "use_omnipose": False,
+        })
+        with hub.connect() as db:
+            cfg_omni = json.loads(db.execute("SELECT job_config FROM experiments WHERE id=?", (exp_omni["id"],)).fetchone()[0])
+            cfg_cpu = json.loads(db.execute("SELECT job_config FROM experiments WHERE id=?", (exp_cpu["id"],)).fetchone()[0])
+        assert cfg_omni["use_omnipose"] is True
+        assert cfg_omni["allow_threshold_fallback"] is False
+        assert cfg_cpu["use_omnipose"] is False
+        assert cfg_cpu["allow_threshold_fallback"] is True
+    finally:
+        hub.close()

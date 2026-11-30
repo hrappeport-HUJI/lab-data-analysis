@@ -17,6 +17,8 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass, field
 import html as _html
+import importlib.util
+import json
 import os
 from pathlib import Path
 import statistics
@@ -412,7 +414,13 @@ def _run_subprocess(
                 if len(tail) > 25:
                     tail.pop(0)
                 now = time.monotonic()
-                if progress_cb is not None and now - last_prog >= 1.5:
+                is_noisy = (
+                    "FutureWarning:" in stripped
+                    or "DeprecationWarning:" in stripped
+                    or "warnings.warn(" in stripped
+                )
+                is_priority = stripped.startswith("[") or stripped.startswith("Omnipose ") or stripped.startswith("Acquiring GPU")
+                if progress_cb is not None and not is_noisy and (is_priority or now - last_prog >= 1.5):
                     last_prog = now
                     progress_cb(f"{step_label} · {stripped[:120]}")
         rc = proc.wait()
@@ -707,16 +715,96 @@ def _scan_microscopy_raw(
     }
 
 
+def find_gpu_python() -> str | None:
+    """Return the GPU Python executable (CUDA PyTorch + Omnipose) when available."""
+    env_py = os.environ.get("MICROSCOPY_GPU_PYTHON")
+    if env_py and Path(env_py).is_file():
+        return str(Path(env_py).resolve())
+    for cand in (
+        Path(r"E:\microscopy\env-gpu\Scripts\python.exe"),
+        Path(r"E:\microscopy\env-gpu\bin\python"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def _run_microscopy_job(
     cfg: dict[str, Any],
     *,
     exp_name: str = "Microscopy Experiment",
     progress_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    register_proc: Callable[[subprocess.Popen | None], None] | None = None,
     **_kwargs,
 ) -> dict[str, Any]:
     from ..onboarding import run_onboarding
 
-    presets = cfg.get("presets") or ["raw_viewer"]
+    presets = list(cfg.get("presets") or ["raw_viewer"])
+    use_omnipose = bool(cfg.get("use_omnipose", True))
+    allow_fallback = (
+        bool(cfg["allow_threshold_fallback"])
+        if "allow_threshold_fallback" in cfg
+        else not use_omnipose
+    )
+    needs_gpu_env = "founder_v2" in presets and use_omnipose and not cfg.get("masks_dir")
+    has_local_omni = importlib.util.find_spec("cellpose_omni") is not None
+    gpu_py = find_gpu_python() if needs_gpu_env else None
+
+    if needs_gpu_env and gpu_py and (not has_local_omni or os.environ.get("MICROSCOPY_GPU_PYTHON")):
+        out_dir = Path(cfg["out_dir"]).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        repo_root = Path(__file__).resolve().parents[2]
+        cmd = [
+            gpu_py,
+            "-u",
+            "-m",
+            "microscopy.onboarding",
+            "run",
+            "--raw-dir",
+            str(cfg["raw_dir"]),
+            "--out-dir",
+            str(out_dir),
+            "--quiet-manifest",
+        ]
+        for preset in presets:
+            cmd.extend(["--preset", str(preset)])
+        if cfg.get("position_map"):
+            cmd.extend(["--position-map", str(cfg["position_map"])])
+        if cfg.get("file_pattern"):
+            cmd.extend(["--file-pattern", str(cfg["file_pattern"])])
+        if cfg.get("structure_channel"):
+            cmd.extend(["--structure-channel", str(cfg["structure_channel"])])
+        if cfg.get("frame_interval_s") is not None:
+            cmd.extend(["--frame-interval-s", str(cfg["frame_interval_s"])])
+        if cfg.get("masks_dir"):
+            cmd.extend(["--masks-dir", str(cfg["masks_dir"])])
+        if allow_fallback:
+            cmd.append("--allow-threshold-fallback")
+
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+
+        if progress_cb is not None:
+            progress_cb(f"Starting Omnipose GPU worker ({', '.join(presets)})…")
+        _run_subprocess(
+            cmd,
+            cwd=repo_root,
+            env=env,
+            step_label="Omnipose GPU",
+            log_path=out_dir / "job.log",
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            register_proc=register_proc,
+        )
+        manifest_path = out_dir / "onboarding_manifest.json"
+        if not manifest_path.is_file():
+            raise RuntimeError(f"Omnipose GPU worker finished without writing {manifest_path}")
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
     if progress_cb is not None:
         progress_cb(f"Running {', '.join(presets)}…")
     return run_onboarding(
@@ -728,8 +816,10 @@ def _run_microscopy_job(
         structure_channel=cfg.get("structure_channel"),
         frame_interval_s=cfg.get("frame_interval_s"),
         masks_dir=cfg.get("masks_dir"),
-        use_omnipose=cfg.get("use_omnipose", True),
-        allow_threshold_fallback=cfg.get("allow_threshold_fallback", True),
+        use_omnipose=use_omnipose,
+        allow_threshold_fallback=allow_fallback,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
     )
 
 

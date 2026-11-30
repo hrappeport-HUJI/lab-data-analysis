@@ -948,7 +948,7 @@ button.review-done-btn.is-done {
         <div id="wiz-opts-microscopy">
           <label style="display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12.5px;">
             <input type="checkbox" id="wiz-omnipose" checked />
-            Use Omnipose bacterial segmentation (recommended; falls back to thresholding if unavailable)
+            Use Omnipose bacterial segmentation on NVIDIA GPU (recommended; uncheck for fast CPU threshold only)
           </label>
         </div>
 
@@ -2679,7 +2679,7 @@ async function handleWizardSubmit() {
     payload.frame_interval_s = intervalVal ? Number(intervalVal) : null;
     payload.masks_dir = $("wiz-masks-dir").value.trim() || null;
     payload.use_omnipose = $("wiz-omnipose").checked;
-    payload.allow_threshold_fallback = true;
+    payload.allow_threshold_fallback = !payload.use_omnipose;
   }
 
   $("wiz-submit").disabled = true;

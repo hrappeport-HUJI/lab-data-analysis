@@ -1002,6 +1002,12 @@ class HubManager:
                     pos_map_path = out_dir / "position_map.csv"
                     pos_map_path.write_text(csv_text.strip() + "\n", encoding="utf-8")
 
+                use_omni = bool(payload.get("use_omnipose", True))
+                allow_fb = (
+                    bool(payload["allow_threshold_fallback"])
+                    if "allow_threshold_fallback" in payload
+                    else not use_omni
+                )
                 job_cfg = {
                     "experiment_type": "microscopy",
                     "raw_dir": str(raw_path),
@@ -1012,8 +1018,8 @@ class HubManager:
                     "structure_channel": (payload.get("structure_channel") or "").strip() or None,
                     "frame_interval_s": frame_interval_s,
                     "masks_dir": masks_path_str,
-                    "use_omnipose": bool(payload.get("use_omnipose", True)),
-                    "allow_threshold_fallback": bool(payload.get("allow_threshold_fallback", True)),
+                    "use_omnipose": use_omni,
+                    "allow_threshold_fallback": allow_fb,
                 }
                 reviews_db_path = str(run_out / "reviews.sqlite")
 
