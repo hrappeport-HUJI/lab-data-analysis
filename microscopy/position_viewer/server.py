@@ -27,7 +27,7 @@ from ._format import (
     LEVELS, NATIVE, PIXEL_DTYPE, box_resize, channel_name, component,
     natural_key, overview_pixels, overview_shape,
 )
-from .explorer import build_explorer_bundle
+from .explorer import build_explorer_bundle, export_founders_csv
 from .hub import HubManager, _slugify, browse_directories
 from .review_store import StandaloneReviewStore, apply_standalone_review
 
@@ -42,7 +42,7 @@ STATIC = {
     "/position.css": ("position.css", "text/css"),
 }
 DATA_PREFIX = "/position-data/"
-DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer"}
+DATA_ROUTES = {"list", "meta", "a", "u", "hist", "overview", "zoom", "explorer", "export.csv"}
 MAX_REVIEW_BODY_BYTES = 64 * 1024
 MAX_HUB_BODY_BYTES = 2 * 1024 * 1024
 MAX_MOUNTED_EXPERIMENTS = 4
@@ -636,7 +636,7 @@ class PositionDataset:
             lambda: self._build_explorer_bundle(review_mode, revision),
         )
 
-    def _build_explorer_bundle(self, review_mode, revision):
+    def _collect_tracking_by_pos(self):
         tracking_by_pos = {}
         snap = self._review_snapshot() if self.review_enabled else (0, {})
         for entry in self.positions:
@@ -651,6 +651,10 @@ class PositionDataset:
                 tracking_by_pos[pos] = self._apply_standalone_overlay(pos, raw_tracking, snap[0], snap[1])
             else:
                 tracking_by_pos[pos] = raw_tracking
+        return tracking_by_pos
+
+    def _build_explorer_bundle(self, review_mode, revision):
+        tracking_by_pos = self._collect_tracking_by_pos()
         return build_explorer_bundle(
             self.positions,
             tracking_by_pos,
@@ -661,6 +665,17 @@ class PositionDataset:
                 "review_enabled": self.review_enabled,
                 "review_revision": revision,
             },
+        )
+
+    def export_founders_csv(self, review_mode="adjudicated"):
+        if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
+            raise ValueError("Invalid export mode")
+        tracking_by_pos = self._collect_tracking_by_pos()
+        return export_founders_csv(
+            self.positions,
+            tracking_by_pos,
+            metrics_csv=self.metrics_csv,
+            review_mode=review_mode,
         )
 
     def save_review(self, payload):
@@ -995,6 +1010,9 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def explorer_bundle(self, review_mode="adjudicated"):
         return self.default_dataset.explorer_bundle(review_mode=review_mode)
+
+    def export_founders_csv(self, review_mode="adjudicated"):
+        return self.default_dataset.export_founders_csv(review_mode=review_mode)
 
     def save_review(self, payload):
         return self.default_dataset.save_review(payload)
@@ -1339,6 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
             exp_id,
             name=payload.get("name"),
             owner=payload.get("owner"),
+            review_status=payload.get("review_status") if "review_status" in payload else None,
         )
         s._sync_exp_dataset_name(exp_id, updated["name"])
         return self.json_reply(updated)
@@ -1355,6 +1374,14 @@ class Handler(BaseHTTPRequestHandler):
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
         if m_exp:
             return self._update_experiment_route(unquote(m_exp.group(1)))
+        m_fb = re.fullmatch(r"/hub-api/feedback/(\d+)", url.path)
+        if m_fb:
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            updated = s.hub.update_feedback(
+                int(m_fb.group(1)),
+                status=payload.get("status", ""),
+            )
+            return self.json_reply(updated)
         return self.reply(404)
 
     def dispatch_post(self):
@@ -1384,6 +1411,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404)
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
             created = s.hub.create_user(payload.get("name", ""))
+            return self.json_reply(created, status=201)
+
+        if url.path == "/hub-api/feedback":
+            if s.hub is None:
+                return self.reply(404)
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("Feedback payload must be a JSON object")
+            created = s.hub.create_feedback(
+                author=payload.get("author", ""),
+                category=payload.get("category", "feature"),
+                message=payload.get("message", ""),
+                exp_id=payload.get("exp_id", ""),
+                exp_name=payload.get("exp_name", ""),
+                context=payload.get("context") if isinstance(payload.get("context"), dict) else None,
+            )
             return self.json_reply(created, status=201)
 
         if url.path == "/hub-api/experiments":
@@ -1449,6 +1492,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not deleted:
                     return self._safe_error(404, f"Unknown user folder: {uname}", as_json=True)
                 return self.json_reply({"deleted": True, "name": uname})
+        m_fb = re.fullmatch(r"/hub-api/feedback/(\d+)", url.path)
+        if m_fb:
+            fid = int(m_fb.group(1))
+            deleted = s.hub.delete_feedback(fid)
+            if not deleted:
+                return self._safe_error(404, f"Unknown feedback item: {fid}", as_json=True)
+            return self.json_reply({"deleted": True, "id": fid})
         return self.reply(404)
 
     def dispatch(self):
@@ -1632,6 +1682,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/hub-api/browse":
             refresh = str(query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
             return self.json_reply(browse_directories(query.get("path"), refresh=refresh))
+        if path == "/hub-api/feedback":
+            status_filter = (query.get("status") or "").strip().lower() or None
+            return self.json_reply(s.hub.list_feedback(status=status_filter))
         m = re.fullmatch(r"/hub-api/experiments/([^/]+)/report", path)
         if m:
             exp_id = unquote(m.group(1))
@@ -1667,6 +1720,18 @@ class Handler(BaseHTTPRequestHandler):
         if route == "explorer":
             mode = query.get("mode", "adjudicated")
             return self.json_reply(ds.explorer_bundle(review_mode=mode))
+        if route == "export.csv":
+            mode = query.get("mode", "adjudicated")
+            csv_text = ds.export_founders_csv(review_mode=mode)
+            slug = _slugify(ds.experiment_name or "experiment")
+            suffix = "" if mode == "adjudicated" else f"_{mode}"
+            fname = f"{slug}_founders{suffix}.csv"
+            return self.reply(
+                200,
+                "text/csv; charset=utf-8",
+                csv_text.encode("utf-8-sig"),
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
         pos = query["pos"]
         if pos not in ds.position_ids:
             raise ValueError("Unknown position")

@@ -867,9 +867,18 @@ function sidebar() {
   card();
 }
 function updateReviewHint() {
+  const hubActive = Boolean(BASE_PREFIX || meta?.hub_enabled);
   const hubLink = $("hub-link");
   if (hubLink) {
-    hubLink.hidden = !(BASE_PREFIX || meta?.hub_enabled);
+    hubLink.hidden = !hubActive;
+  }
+  const fbBtn = $("feedback-btn");
+  if (fbBtn) {
+    fbBtn.hidden = !hubActive;
+  }
+  const csvBtn = $("export-csv-btn");
+  if (csvBtn) {
+    csvBtn.href = BASE_PREFIX + "/position-data/export.csv?mode=adjudicated";
   }
   const titleEl = $("viewer-title");
   if (titleEl && meta?.experiment_name) {
@@ -1777,6 +1786,7 @@ function controls() {
       Escape: () => {
         bc = null;
         $("bc").hidden = true;
+        if ($("fb-backdrop")) $("fb-backdrop").hidden = true;
       },
     };
     if (actions[e.key]) {
@@ -1980,7 +1990,9 @@ async function focusFounder(req) {
   if (idx < 0 || idx >= meta.records.length) return;
   stop();
   const r = record(idx);
-  const rawFrame = when(r) ?? (Number.isFinite(req.eventFrame) ? req.eventFrame : 0);
+  const rawFrame = (req.preferFrame && Number.isFinite(req.eventFrame))
+    ? req.eventFrame
+    : (when(r) ?? (Number.isFinite(req.eventFrame) ? req.eventFrame : 0));
   f = clamp(Math.round(rawFrame ?? 0), 0, maxFrame());
   chosen = idx;
   editing = false;
@@ -2023,11 +2035,91 @@ function setupExplorerBridge() {
     }
   });
 }
+function setupFeedbackModal() {
+  const btn = $("feedback-btn");
+  const backdrop = $("fb-backdrop");
+  const form = $("fb-form");
+  if (!btn || !backdrop || !form) return;
+
+  const currentExpId = () => {
+    const m = BASE_PREFIX.match(/^\/exp\/([^/]+)$/);
+    return m ? decodeURIComponent(m[1]) : "";
+  };
+  const currentFounderId = () => {
+    if (chosen != null && meta?.records?.[chosen]?.founder_id != null) {
+      return String(meta.records[chosen].founder_id);
+    }
+    return "";
+  };
+  const openModal = () => {
+    try {
+      const saved = localStorage.getItem("nqb_author") || "";
+      if (saved && !$("fb-author").value) $("fb-author").value = saved;
+    } catch (_) {}
+    const parts = [];
+    if (meta?.experiment_name) parts.push(meta.experiment_name);
+    if (pos != null) parts.push("Pos " + pos);
+    parts.push("Frame " + f);
+    const fid = currentFounderId();
+    if (fid) parts.push("Founder #" + fid);
+    $("fb-ctx").textContent = "Context: " + (parts.join(" · ") || "Position viewer");
+    $("fb-status").textContent = "";
+    $("fb-submit").disabled = false;
+    backdrop.hidden = false;
+    $("fb-msg").focus();
+  };
+  const closeModal = () => {
+    backdrop.hidden = true;
+  };
+  btn.onclick = openModal;
+  $("fb-close").onclick = closeModal;
+  $("fb-cancel").onclick = closeModal;
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) closeModal();
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const msg = $("fb-msg").value.trim();
+    if (!msg) return;
+    const author = $("fb-author").value.trim();
+    try {
+      if (author) localStorage.setItem("nqb_author", author);
+    } catch (_) {}
+    $("fb-submit").disabled = true;
+    $("fb-status").textContent = "Sending…";
+    try {
+      const fid = currentFounderId();
+      const ctx = { pos: pos != null ? String(pos) : "", frame: String(f), page: "position" };
+      if (fid) ctx.founder_id = fid;
+      const r = await fetch("/hub-api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          author,
+          category: $("fb-cat").value,
+          message: msg,
+          exp_id: currentExpId(),
+          exp_name: meta?.experiment_name || "",
+          context: ctx,
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw Error(data.error || "HTTP " + r.status);
+      $("fb-msg").value = "";
+      $("fb-status").textContent = "Sent to Lab Inbox (#" + data.id + ")";
+      setTimeout(() => closeModal(), 700);
+    } catch (err) {
+      $("fb-status").textContent = "Error: " + err.message;
+      $("fb-submit").disabled = false;
+    }
+  };
+}
 async function init() {
   controls();
   interactions("overview");
   interactions("zoom");
   setupExplorerBridge();
+  setupFeedbackModal();
   resize();
   const observer = new ResizeObserver(resize);
   observer.observe($("zoom").parentElement);
@@ -2035,11 +2127,32 @@ async function init() {
   for (const p of list)
     $("pos").add(new Option(p.label || ("Pos" + p.pos + " · " + p.strain), p.pos));
   if (!list.length) throw Error("position cache unavailable");
-  const urlPos = new URLSearchParams(window.location.search).get("pos");
+  const qs = new URLSearchParams(window.location.search);
+  const urlPos = qs.get("pos");
+  const urlFrameRaw = qs.get("f");
+  const urlFounder = qs.get("founder");
+  const urlFrame = urlFrameRaw != null && urlFrameRaw !== "" && Number.isFinite(Number(urlFrameRaw))
+    ? Math.round(Number(urlFrameRaw))
+    : null;
   if (urlPos && Array.from($("pos").options).some((opt) => opt.value === urlPos)) {
     $("pos").value = urlPos;
   }
   $("pos").onchange = () => selectPosition().catch(failure);
-  await selectPosition();
+  if (urlFounder) {
+    await focusFounder({
+      pos: $("pos").value,
+      founderId: urlFounder,
+      eventFrame: urlFrame,
+      preferFrame: urlFrame != null,
+      scroll: false,
+    });
+  } else {
+    await selectPosition({ skipInitialRender: urlFrame != null });
+    if (urlFrame != null) {
+      f = clamp(urlFrame, 0, maxFrame());
+      notifyExplorerSelection();
+      await render();
+    }
+  }
 }
 init().catch(failure);

@@ -694,6 +694,97 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   border-radius: 7px;
   background: #11171c;
 }
+.inbox-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 5px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--warn);
+  color: #10151a;
+}
+.review-done-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok);
+  background: rgba(105, 233, 174, 0.14);
+  border: 1px solid rgba(105, 233, 174, 0.4);
+}
+button.review-done-btn.is-done {
+  color: var(--ok);
+  border-color: rgba(105, 233, 174, 0.45);
+  background: rgba(105, 233, 174, 0.12);
+}
+.inbox-tabs {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.inbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.inbox-item {
+  background: #10161b;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.inbox-item.resolved {
+  opacity: 0.72;
+}
+.inbox-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.inbox-cat {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid #3c4c58;
+  background: #1c262e;
+  color: var(--ink);
+}
+.inbox-cat.bug { color: var(--err); border-color: rgba(255,107,139,0.45); background: rgba(255,107,139,0.1); }
+.inbox-cat.analysis { color: var(--warn); border-color: rgba(240,198,138,0.45); background: rgba(240,198,138,0.1); }
+.inbox-cat.feature { color: var(--info); border-color: rgba(125,184,255,0.45); background: rgba(125,184,255,0.1); }
+.inbox-cat.review_done { color: var(--ok); border-color: rgba(105,233,174,0.45); background: rgba(105,233,174,0.1); }
+.inbox-msg {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.45;
+}
+.inbox-item-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.inbox-item-foot .spacer { flex: 1; }
 </style>
 </head>
 <body>
@@ -705,6 +796,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   </div>
   <div class="spacer"></div>
   <div class="actions">
+    <button type="button" id="btn-feedback" title="Send a bug report, analysis request, or system suggestion">💬 Feedback</button>
+    <button type="button" id="btn-inbox" title="Open the Lab Feedback &amp; Suggestions Inbox">📥 Inbox<span id="inbox-badge" class="inbox-badge" hidden>0</span></button>
     <button type="button" id="btn-refresh">Refresh</button>
     <button type="button" id="btn-add-user">+ Add User Folder</button>
     <button type="button" class="primary" id="btn-new">+ New Experiment</button>
@@ -1017,6 +1110,78 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
       <a class="btn" id="rep-dl-csv" href="#" download>Download Disagreements (.csv)</a>
       <div class="spacer"></div>
       <button type="button" class="primary" id="rep-ok">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Lab Feedback Modal -->
+<div class="modal-backdrop top-layer" id="feedback-backdrop" hidden>
+  <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="lfb-title">
+    <div class="modal-head">
+      <h2 id="lfb-title">💬 Send Lab Feedback / Suggestion</h2>
+      <button type="button" id="lfb-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="lfb-error" class="warn-banner" hidden></div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="lfb-author">Your name</label>
+          <input type="text" id="lfb-author" placeholder="e.g. Bob" maxlength="80" />
+        </div>
+        <div class="field">
+          <label for="lfb-cat">Category</label>
+          <select id="lfb-cat">
+            <option value="bug">Bug / UI issue</option>
+            <option value="analysis">Analysis / pipeline issue</option>
+            <option value="feature" selected>Feature / workflow idea</option>
+            <option value="question">Question</option>
+            <option value="review_done">Reviews done (ready to tune)</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label for="lfb-exp">Related experiment (optional)</label>
+          <select id="lfb-exp">
+            <option value="">General / whole system</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label for="lfb-msg">Message *</label>
+          <textarea id="lfb-msg" rows="4" placeholder="Describe a bug, pipeline question, or system improvement idea…"></textarea>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="lfb-status" style="font-size:12px;color:var(--ok);"></span>
+      <div class="spacer"></div>
+      <button type="button" id="lfb-cancel">Cancel</button>
+      <button type="button" class="primary" id="lfb-submit">Send to Inbox</button>
+    </div>
+  </div>
+</div>
+
+<!-- Lab Feedback & Suggestions Inbox Modal -->
+<div class="modal-backdrop" id="inbox-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="inbox-title">
+    <div class="modal-head">
+      <h2 id="inbox-title">📥 Lab Feedback &amp; Suggestions Inbox</h2>
+      <div class="inbox-tabs" role="group" aria-label="Filter feedback">
+        <button type="button" class="type-filter-btn active" id="inbox-tab-open">Open</button>
+        <button type="button" class="type-filter-btn" id="inbox-tab-resolved">Resolved</button>
+        <button type="button" class="type-filter-btn" id="inbox-tab-all">All</button>
+      </div>
+      <button type="button" id="inbox-close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
+        <span>Also synced automatically to <code style="font-family:var(--mono);color:var(--accent);">feedback.md</code> in the Hub folder.</span>
+        <button type="button" class="primary" id="inbox-new-btn">+ New Feedback</button>
+      </div>
+      <div id="inbox-error" class="warn-banner" hidden></div>
+      <div id="inbox-list" class="inbox-list"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button type="button" class="primary" id="inbox-ok">Close</button>
     </div>
   </div>
 </div>
@@ -1408,6 +1573,7 @@ function renderHub() {
       presetHtml += `<span class="preset-tag" style="color:var(--warn);border-color:rgba(240,198,138,0.45);" title="Omnipose was unavailable or failed on one or more fields; threshold fallback was used">⚠ Threshold fallback</span>`;
     }
 
+    const isReviewDone = expType === "microscopy" && exp.review_status === "done";
     card.innerHTML = `
       <div class="card-head">
         <div class="card-title-wrap">
@@ -1418,6 +1584,7 @@ function renderHub() {
       </div>
       <div class="meta-line">
         <span class="type-pill">${escapeHtml(tInfo.icon || "🧪")} ${escapeHtml(tInfo.short_label || expType)}</span>
+        ${isReviewDone ? `<span class="review-done-pill" title="Marked ready for pipeline tuning / final summary">✓ Reviews Done</span>` : ""}
         <span>Updated: ${escapeHtml(fmtDate(exp.updated_at))}</span>
       </div>
       ${renderCardStatsHtml(exp, expType)}
@@ -1444,27 +1611,65 @@ function renderHub() {
 
       if (expType === "scanlag") {
         const extraLinks = [
-          ["histograms", "Histograms"],
-          ["qc", "QC Report"],
-          ["density", "Density"],
-          ["job_log", "Log"],
+          ["histograms", "Histograms", false],
+          ["qc", "QC Report", false],
+          ["density", "Density", false],
+          ["colonies_csv", "⬇ Colonies CSV", true],
+          ["summary_csv", "⬇ Summary CSV", true],
+          ["job_log", "Log", false],
         ];
-        for (const [k, label] of extraLinks) {
-          if (artUrls[k] && artUrls[k] !== exp.viewer_url) {
+        const summaryUrl = artUrls.summary_csv || artUrls.pipeline_summary_csv;
+        for (const [k, label, isDownload] of extraLinks) {
+          const href = k === "summary_csv" ? summaryUrl : artUrls[k];
+          if (href && href !== exp.viewer_url) {
             const a = document.createElement("a");
             a.className = "btn";
-            a.href = artUrls[k];
+            a.href = href;
+            if (isDownload) a.setAttribute("download", "");
             if (k === "job_log") a.target = "_blank";
             a.textContent = label;
             actions.append(a);
           }
         }
-      } else if (exp.reviews_db) {
-        const repBtn = document.createElement("button");
-        repBtn.type = "button";
-        repBtn.textContent = "Review Report";
-        repBtn.onclick = () => openReportModal(exp);
-        actions.append(repBtn);
+      } else {
+        const csvLink = document.createElement("a");
+        csvLink.className = "btn";
+        csvLink.href = `/exp/${encodeURIComponent(exp.id)}/position-data/export.csv?mode=adjudicated`;
+        csvLink.setAttribute("download", "");
+        csvLink.title = "Download all founders across all positions as Excel-ready CSV (includes saved human reviews)";
+        csvLink.textContent = "⬇ CSV";
+        actions.append(csvLink);
+
+        if (exp.reviews_db) {
+          const repBtn = document.createElement("button");
+          repBtn.type = "button";
+          repBtn.textContent = "Review Report";
+          repBtn.onclick = () => openReportModal(exp);
+          actions.append(repBtn);
+
+          const doneBtn = document.createElement("button");
+          doneBtn.type = "button";
+          doneBtn.className = "review-done-btn" + (isReviewDone ? " is-done" : "");
+          doneBtn.textContent = isReviewDone ? "✓ Reviews Done" : "Mark Reviews Done";
+          doneBtn.title = isReviewDone
+            ? "Click to clear the Reviews Done flag"
+            : "Mark that human reviews on this experiment are complete and ready for Hagai / pipeline tuning";
+          doneBtn.onclick = async () => {
+            doneBtn.disabled = true;
+            try {
+              await apiJson(`/hub-api/experiments/${encodeURIComponent(exp.id)}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ review_status: isReviewDone ? "" : "done" }),
+              });
+              await loadHubData(true);
+            } catch (err) {
+              showHubError(err.message);
+              doneBtn.disabled = false;
+            }
+          };
+          actions.append(doneBtn);
+        }
       }
     } else if (exp.status === "failed") {
       const retryBtn = document.createElement("button");
@@ -1535,14 +1740,26 @@ function schedulePoll() {
   pollTimer = setTimeout(() => loadHubData(true), anyActive ? 3000 : 15000);
 }
 
+function updateInboxBadge(openCount) {
+  const badge = $("inbox-badge");
+  if (!badge) return;
+  const n = Number(openCount || 0);
+  badge.textContent = String(n);
+  badge.hidden = !(n > 0);
+}
+
 async function loadHubData(silent = false) {
   try {
-    const [expRes, userRes] = await Promise.all([
+    const [expRes, userRes, fbRes] = await Promise.all([
       apiJson("/hub-api/experiments"),
       apiJson("/hub-api/users"),
+      apiJson("/hub-api/feedback?status=open").catch(() => null),
     ]);
     experiments = Array.isArray(expRes.experiments) ? expRes.experiments : [];
     userFolders = Array.isArray(userRes.users) ? userRes.users : [];
+    if (fbRes && fbRes.open_count != null) {
+      updateInboxBadge(fbRes.open_count);
+    }
     showHubError("");
     renderHub();
   } catch (err) {
@@ -2666,6 +2883,254 @@ $("edit-exp-name").onkeydown = (ev) => {
 // Report modal controls
 $("rep-close").onclick = () => { $("report-backdrop").hidden = true; };
 $("rep-ok").onclick = () => { $("report-backdrop").hidden = true; };
+
+// ---------------- Lab Feedback & Suggestions Inbox ----------------
+let inboxFilter = "open";
+let inboxItems = [];
+
+const FB_CAT_LABELS = {
+  bug: "Bug / UI",
+  analysis: "Analysis / Pipeline",
+  feature: "Feature / Idea",
+  question: "Question",
+  review_done: "Reviews Done",
+};
+
+function openFeedbackModal(preselectExpId = "") {
+  $("lfb-error").hidden = true;
+  $("lfb-status").textContent = "";
+  $("lfb-submit").disabled = false;
+  let savedAuthor = "";
+  try { savedAuthor = localStorage.getItem("nqb_author") || ""; } catch {}
+  $("lfb-author").value = activeFolder || savedAuthor || "";
+  const sel = $("lfb-exp");
+  sel.replaceChildren();
+  sel.add(new Option("General / whole system", ""));
+  for (const e of experiments) {
+    const label = `${e.name} (${e.owner})`;
+    sel.add(new Option(label, e.id));
+  }
+  if (preselectExpId) sel.value = preselectExpId;
+  $("feedback-backdrop").hidden = false;
+  $("lfb-msg").focus();
+}
+
+function closeFeedbackModal() {
+  $("feedback-backdrop").hidden = true;
+}
+
+async function submitFeedback() {
+  const msg = $("lfb-msg").value.trim();
+  if (!msg) {
+    $("lfb-error").hidden = false;
+    $("lfb-error").textContent = "Please write a short feedback message.";
+    return;
+  }
+  $("lfb-error").hidden = true;
+  $("lfb-submit").disabled = true;
+  $("lfb-status").textContent = "Sending…";
+  const author = $("lfb-author").value.trim();
+  try {
+    if (author) localStorage.setItem("nqb_author", author);
+  } catch {}
+  const expId = $("lfb-exp").value;
+  const matchedExp = experiments.find((e) => e.id === expId);
+  try {
+    const created = await apiJson("/hub-api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        author,
+        category: $("lfb-cat").value,
+        message: msg,
+        exp_id: expId,
+        exp_name: matchedExp ? matchedExp.name : "",
+        context: { page: "hub" },
+      }),
+    });
+    $("lfb-msg").value = "";
+    $("lfb-status").textContent = `Saved to Inbox (#${created.id})`;
+    await refreshInbox();
+    setTimeout(() => closeFeedbackModal(), 650);
+  } catch (err) {
+    $("lfb-error").hidden = false;
+    $("lfb-error").textContent = err.message;
+    $("lfb-status").textContent = "";
+    $("lfb-submit").disabled = false;
+  }
+}
+
+function buildFeedbackJumpUrl(item) {
+  if (!item || !item.exp_id) return null;
+  const exp = experiments.find((e) => e.id === item.exp_id);
+  const ctx = item.context || {};
+  if (exp && exp.type_info && exp.type_info.viewer_kind === "static_artifacts") {
+    return exp.viewer_url || null;
+  }
+  const params = new URLSearchParams();
+  if (ctx.pos != null && ctx.pos !== "") params.set("pos", String(ctx.pos));
+  if (ctx.frame != null && ctx.frame !== "") params.set("f", String(ctx.frame));
+  if (ctx.founder_id != null && ctx.founder_id !== "") params.set("founder", String(ctx.founder_id));
+  const qs = params.toString();
+  return `/exp/${encodeURIComponent(item.exp_id)}/position` + (qs ? `?${qs}` : "");
+}
+
+function renderInboxList() {
+  const list = $("inbox-list");
+  list.replaceChildren();
+  const shown = inboxItems.filter((it) => {
+    if (inboxFilter === "open") return it.status === "open";
+    if (inboxFilter === "resolved") return it.status !== "open";
+    return true;
+  });
+  if (!shown.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.style.padding = "28px 18px";
+    empty.innerHTML =
+      inboxFilter === "open"
+        ? "<h3>Inbox is clear</h3><p>No open feedback or system suggestions right now.</p>"
+        : "<h3>No items</h3><p>Nothing in this tab yet.</p>";
+    list.append(empty);
+    return;
+  }
+  for (const it of shown) {
+    const card = document.createElement("div");
+    card.className = "inbox-item" + (it.status !== "open" ? " resolved" : "");
+    const catLabel = FB_CAT_LABELS[it.category] || it.category;
+    const ctx = it.context || {};
+    const ctxParts = [];
+    if (it.exp_name || it.exp_id) ctxParts.push(it.exp_name || it.exp_id);
+    if (ctx.pos != null && ctx.pos !== "") ctxParts.push(`Pos ${ctx.pos}`);
+    if (ctx.frame != null && ctx.frame !== "") ctxParts.push(`Frame ${ctx.frame}`);
+    if (ctx.founder_id != null && ctx.founder_id !== "") ctxParts.push(`Founder #${ctx.founder_id}`);
+
+    card.innerHTML = `
+      <div class="inbox-item-head">
+        <span class="inbox-cat ${escapeHtml(it.category)}">${escapeHtml(catLabel)}</span>
+        <strong>${escapeHtml(it.author)}</strong>
+        <span>· ${escapeHtml(fmtDate(it.created_at))}</span>
+        <span style="font-family:var(--mono);font-size:11px;">#${it.id}</span>
+        ${it.status !== "open" ? `<span class="review-done-pill">Resolved</span>` : ""}
+      </div>
+      <div class="inbox-msg">${escapeHtml(it.message)}</div>
+      <div class="inbox-item-foot"></div>
+    `;
+
+    const foot = card.querySelector(".inbox-item-foot");
+    const jumpUrl = buildFeedbackJumpUrl(it);
+    if (jumpUrl && ctxParts.length) {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = jumpUrl;
+      a.textContent = `Open ${ctxParts.join(" · ")} →`;
+      foot.append(a);
+    } else if (ctxParts.length) {
+      const span = document.createElement("span");
+      span.style.cssText = "font-size:12px;color:var(--muted);";
+      span.textContent = ctxParts.join(" · ");
+      foot.append(span);
+    }
+
+    const sp = document.createElement("div");
+    sp.className = "spacer";
+    foot.append(sp);
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.textContent = it.status === "open" ? "✓ Mark Resolved" : "↻ Reopen";
+    toggleBtn.onclick = async () => {
+      toggleBtn.disabled = true;
+      try {
+        await apiJson(`/hub-api/feedback/${it.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: it.status === "open" ? "resolved" : "open" }),
+        });
+        await refreshInbox();
+      } catch (err) {
+        $("inbox-error").hidden = false;
+        $("inbox-error").textContent = err.message;
+        toggleBtn.disabled = false;
+      }
+    };
+    foot.append(toggleBtn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "danger";
+    delBtn.textContent = "Delete";
+    delBtn.onclick = async () => {
+      if (!confirm(`Delete feedback item #${it.id}?`)) return;
+      delBtn.disabled = true;
+      try {
+        await apiJson(`/hub-api/feedback/${it.id}`, { method: "DELETE" });
+        await refreshInbox();
+      } catch (err) {
+        $("inbox-error").hidden = false;
+        $("inbox-error").textContent = err.message;
+        delBtn.disabled = false;
+      }
+    };
+    foot.append(delBtn);
+
+    list.append(card);
+  }
+}
+
+async function refreshInbox() {
+  try {
+    const res = await apiJson("/hub-api/feedback");
+    inboxItems = Array.isArray(res.items) ? res.items : [];
+    updateInboxBadge(res.open_count || 0);
+    $("inbox-error").hidden = true;
+    const openN = inboxItems.filter((i) => i.status === "open").length;
+    const resN = inboxItems.length - openN;
+    $("inbox-tab-open").textContent = `Open (${openN})`;
+    $("inbox-tab-resolved").textContent = `Resolved (${resN})`;
+    $("inbox-tab-all").textContent = `All (${inboxItems.length})`;
+    if (!$("inbox-backdrop").hidden) {
+      renderInboxList();
+    }
+  } catch (err) {
+    $("inbox-error").hidden = false;
+    $("inbox-error").textContent = err.message;
+  }
+}
+
+function setInboxTab(tab) {
+  inboxFilter = tab;
+  $("inbox-tab-open").classList.toggle("active", tab === "open");
+  $("inbox-tab-resolved").classList.toggle("active", tab === "resolved");
+  $("inbox-tab-all").classList.toggle("active", tab === "all");
+  renderInboxList();
+}
+
+async function openInboxModal() {
+  $("inbox-error").hidden = true;
+  $("inbox-backdrop").hidden = false;
+  await refreshInbox();
+  renderInboxList();
+}
+
+$("btn-feedback").onclick = () => openFeedbackModal();
+$("lfb-close").onclick = closeFeedbackModal;
+$("lfb-cancel").onclick = closeFeedbackModal;
+$("lfb-submit").onclick = submitFeedback;
+$("feedback-backdrop").onclick = (ev) => {
+  if (ev.target === $("feedback-backdrop")) closeFeedbackModal();
+};
+
+$("btn-inbox").onclick = () => openInboxModal();
+$("inbox-close").onclick = () => { $("inbox-backdrop").hidden = true; };
+$("inbox-ok").onclick = () => { $("inbox-backdrop").hidden = true; };
+$("inbox-new-btn").onclick = () => openFeedbackModal();
+$("inbox-tab-open").onclick = () => setInboxTab("open");
+$("inbox-tab-resolved").onclick = () => setInboxTab("resolved");
+$("inbox-tab-all").onclick = () => setInboxTab("all");
+$("inbox-backdrop").onclick = (ev) => {
+  if (ev.target === $("inbox-backdrop")) $("inbox-backdrop").hidden = true;
+};
 
 Promise.all([loadExperimentTypes(), loadPresets(), loadHubData()]);
 </script>

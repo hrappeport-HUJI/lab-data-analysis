@@ -867,3 +867,138 @@ def test_scanlag_subprocess_args_and_retry_and_unc_and_frame_validation(tmp_path
         assert attempts["n"] == 2
 
 
+def test_founders_csv_export_feedback_inbox_and_review_status(tmp_path):
+    import csv
+    import io
+
+    cache = tmp_path / "exp_cache"
+    _make_cache(cache, pos="0", condition="Amp 5ug")
+    reviews_db = tmp_path / "reviews.sqlite"
+    hub_dir = tmp_path / "hub"
+
+    with listening(
+        cache,
+        reviews_db=reviews_db,
+        hub_dir=hub_dir,
+        default_name="Bob Assay",
+        default_owner="Bob",
+        no_auth=True,
+        preload_ram=False,
+    ) as srv:
+        port = srv.server_port
+
+        # 1. Save a human review overriding founder 0_f1
+        st, _, body = http_req(
+            port,
+            "/exp/bob-assay/position-data/review",
+            method="POST",
+            body={
+                "pos": "0",
+                "founder_id": "0_f1",
+                "expected_revision": 0,
+                "action": "set_event",
+                "decision": "no_division",
+                "full_window_verified": True,
+                "note": "Checked manually — never divided",
+                "actor": "Bob",
+            },
+        )
+        assert st == 200, body
+
+        # 2. Export adjudicated CSV (UTF-8 BOM, reflects saved review & note)
+        st, hdrs, raw_csv = http_req(port, "/exp/bob-assay/position-data/export.csv?mode=adjudicated")
+        assert st == 200
+        assert raw_csv.startswith(b"\xef\xbb\xbf")
+        assert "attachment;" in hdrs.get("Content-Disposition", "")
+        assert "bob-assay_founders.csv" in hdrs.get("Content-Disposition", "")
+        rows = list(csv.DictReader(io.StringIO(raw_csv.decode("utf-8-sig"))))
+        assert len(rows) == 1
+        f1 = next(r for r in rows if r["founder_id"] == "0_f1")
+        assert f1["fate"] == "no division"
+        assert f1["raw_fate"] == "division"
+        assert f1["reviewed"] == "yes"
+        assert f1["changed_by_review"] == "yes"
+        assert f1["review_note"] == "Checked manually — never divided"
+        assert f1["review_actor"] == "Bob"
+
+        # 3. Export raw CSV keeps automated call while retaining reviewed flag
+        st, hdrs, raw_only = http_req(port, "/exp/bob-assay/position-data/export.csv?mode=raw")
+        assert st == 200
+        assert "bob-assay_founders_raw.csv" in hdrs.get("Content-Disposition", "")
+        raw_rows = list(csv.DictReader(io.StringIO(raw_only.decode("utf-8-sig"))))
+        f1_raw = next(r for r in raw_rows if r["founder_id"] == "0_f1")
+        assert f1_raw["fate"] == "division"
+
+        # 4. Toggle review_status on experiment card
+        st, _, body = http_req(
+            port,
+            "/hub-api/experiments/bob-assay",
+            method="PATCH",
+            body={"review_status": "done"},
+        )
+        assert st == 200 and json.loads(body)["review_status"] == "done"
+
+        st, _, _ = http_req(
+            port,
+            "/hub-api/experiments/bob-assay",
+            method="PATCH",
+            body={"review_status": "bogus"},
+        )
+        assert st == 400
+
+        st, _, body = http_req(
+            port,
+            "/hub-api/experiments/bob-assay",
+            method="PATCH",
+            body={"review_status": ""},
+        )
+        assert st == 200 and json.loads(body)["review_status"] == ""
+
+        # 5. Lab Feedback Inbox CRUD + feedback.md mirror
+        st, _, body = http_req(
+            port,
+            "/hub-api/feedback",
+            method="POST",
+            body={
+                "author": "Bob",
+                "category": "analysis",
+                "message": "Pos 0 frame 1 splits too early on founder 0_f1",
+                "exp_id": "bob-assay",
+                "context": {"pos": "0", "frame": "1", "founder_id": "0_f1"},
+            },
+        )
+        assert st == 201
+        fb = json.loads(body)
+        fb_id = fb["id"]
+        assert fb["exp_name"] == "Bob Assay"
+        assert fb["status"] == "open"
+        assert fb["context"]["founder_id"] == "0_f1"
+
+        fb_md = hub_dir / "feedback.md"
+        assert fb_md.is_file()
+        md_text = fb_md.read_text(encoding="utf-8")
+        assert "Pos 0 frame 1 splits too early" in md_text
+        assert "Bob Assay" in md_text
+
+        st, _, body = http_req(port, "/hub-api/feedback?status=open")
+        assert st == 200
+        listing = json.loads(body)
+        assert listing["open_count"] == 1
+        assert len(listing["items"]) == 1
+
+        st, _, body = http_req(
+            port,
+            f"/hub-api/feedback/{fb_id}",
+            method="PATCH",
+            body={"status": "resolved"},
+        )
+        assert st == 200 and json.loads(body)["status"] == "resolved"
+        assert json.loads(http_req(port, "/hub-api/feedback")[2])["open_count"] == 0
+        assert "## Resolved" in fb_md.read_text(encoding="utf-8")
+
+        st, _, body = http_req(port, f"/hub-api/feedback/{fb_id}", method="DELETE")
+        assert st == 200 and json.loads(body)["deleted"] is True
+        assert json.loads(http_req(port, "/hub-api/feedback")[2])["total_count"] == 0
+
+
+

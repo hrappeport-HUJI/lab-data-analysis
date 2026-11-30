@@ -400,10 +400,27 @@ class HubManager:
                     presets TEXT NOT NULL DEFAULT '[]',
                     job_config TEXT NOT NULL DEFAULT '{}',
                     summary_json TEXT NOT NULL DEFAULT '{}',
+                    review_status TEXT NOT NULL DEFAULT '',
                     n_positions INTEGER NOT NULL DEFAULT 0,
                     n_founders INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    exp_id TEXT NOT NULL DEFAULT '',
+                    exp_name TEXT NOT NULL DEFAULT '',
+                    context_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'open'
                 )
                 """
             )
@@ -426,6 +443,10 @@ class HubManager:
             if "run_id" not in existing_cols:
                 db.execute(
                     "ALTER TABLE experiments ADD COLUMN run_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "review_status" not in existing_cols:
+                db.execute(
+                    "ALTER TABLE experiments ADD COLUMN review_status TEXT NOT NULL DEFAULT ''"
                 )
             # Ensure default user folders (e.g. Hagai) and any existing experiment owners exist.
             for uname in self._default_users:
@@ -617,6 +638,7 @@ class HubManager:
             "reviews_db": reviews_db,
             "presets": presets,
             "summary": summary,
+            "review_status": str(row["review_status"] or "") if "review_status" in row.keys() else "",
             "n_positions": n_pos,
             "n_founders": n_founders,
             "n_reviewed": n_reviewed,
@@ -644,8 +666,9 @@ class HubManager:
         *,
         name: str | None = None,
         owner: str | None = None,
+        review_status: str | None = None,
     ) -> dict[str, Any]:
-        """Rename an experiment and/or move it into a different user folder."""
+        """Rename an experiment, move its user folder, and/or toggle review_status."""
         updates: list[str] = []
         vals: list[Any] = []
         with self.connect() as db:
@@ -662,8 +685,14 @@ class HubManager:
                 clean_owner = self._ensure_user_in_db(db, owner)
                 updates.append("owner=?")
                 vals.append(clean_owner)
+            if review_status is not None:
+                clean_rs = str(review_status).strip().lower()
+                if clean_rs not in {"", "done"}:
+                    raise ValueError("review_status must be '' or 'done'")
+                updates.append("review_status=?")
+                vals.append(clean_rs)
             if not updates:
-                raise ValueError("Provide a new name or user folder")
+                raise ValueError("Provide a new name, user folder, or review_status")
             updates.append("updated_at=?")
             vals.append(utc())
             vals.append(str(exp_id))
@@ -1242,3 +1271,190 @@ class HubManager:
 
     def experiment_types(self) -> list[dict[str, Any]]:
         return list_experiment_types()
+
+    # ---------------- Lab Feedback & System Suggestions Inbox ----------------
+    _VALID_FEEDBACK_CATEGORIES = ("bug", "analysis", "feature", "question", "review_done")
+
+    @staticmethod
+    def _feedback_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            ctx = json.loads(row["context_json"] or "{}")
+            if not isinstance(ctx, dict):
+                ctx = {}
+        except Exception:
+            ctx = {}
+        return {
+            "id": int(row["id"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "author": row["author"],
+            "category": row["category"],
+            "message": row["message"],
+            "exp_id": row["exp_id"],
+            "exp_name": row["exp_name"],
+            "context": ctx,
+            "status": row["status"],
+        }
+
+    def _sync_feedback_markdown(self) -> None:
+        """Write an easy-to-read ``feedback.md`` mirror in ``hub_dir`` atomically."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM feedback ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC"
+            ).fetchall()
+        items = [self._feedback_row_to_dict(r) for r in rows]
+        open_items = [it for it in items if it["status"] == "open"]
+        resolved_items = [it for it in items if it["status"] != "open"]
+
+        lines = [
+            "# NQB Lab Experiment Hub — Feedback & Suggestions Inbox",
+            "",
+            f"- **Open:** {len(open_items)} · **Resolved:** {len(resolved_items)}",
+            "",
+        ]
+
+        def _fmt_section(title: str, bucket: list[dict[str, Any]]):
+            lines.append(f"## {title}")
+            lines.append("")
+            if not bucket:
+                lines.append("_None._")
+                lines.append("")
+                return
+            for it in bucket:
+                ctx_parts = []
+                if it["exp_name"] or it["exp_id"]:
+                    ctx_parts.append(f"Exp: {it['exp_name'] or it['exp_id']}")
+                ctx = it["context"] or {}
+                if ctx.get("pos") not in (None, ""):
+                    ctx_parts.append(f"Pos {ctx['pos']}")
+                if ctx.get("frame") not in (None, ""):
+                    ctx_parts.append(f"Frame {ctx['frame']}")
+                if ctx.get("founder_id") not in (None, ""):
+                    ctx_parts.append(f"Founder {ctx['founder_id']}")
+                ctx_str = f" ({' · '.join(ctx_parts)})" if ctx_parts else ""
+                lines.append(
+                    f"- **#{it['id']} [{it['category']}]** by **{it['author']}** · {it['created_at']}{ctx_str}"
+                )
+                for msg_line in str(it["message"]).splitlines():
+                    lines.append(f"  > {msg_line}")
+                lines.append("")
+
+        _fmt_section("Open", open_items)
+        _fmt_section("Resolved", resolved_items)
+
+        target = self.root / "feedback.md"
+        tmp = self.root / f".feedback.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text("\n".join(lines), encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    def list_feedback(self, status: str | None = None) -> dict[str, Any]:
+        with self.connect() as db:
+            if status in {"open", "resolved"}:
+                rows = db.execute(
+                    "SELECT * FROM feedback WHERE status=? ORDER BY id DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM feedback ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC"
+                ).fetchall()
+            open_count = int(
+                db.execute("SELECT COUNT(*) FROM feedback WHERE status='open'").fetchone()[0]
+            )
+            total_count = int(
+                db.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+            )
+        return {
+            "items": [self._feedback_row_to_dict(r) for r in rows],
+            "open_count": open_count,
+            "total_count": total_count,
+        }
+
+    def create_feedback(
+        self,
+        *,
+        author: str = "",
+        category: str = "feature",
+        message: str = "",
+        exp_id: str = "",
+        exp_name: str = "",
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            raise ValueError("Please write a short feedback message")
+        clean_msg = clean_msg[:4000]
+        clean_author = str(author or "").strip()[:80] or "Lab member"
+        clean_cat = str(category or "feature").strip().lower()
+        if clean_cat not in self._VALID_FEEDBACK_CATEGORIES:
+            raise ValueError(
+                f"Invalid feedback category {clean_cat!r} "
+                f"(choose from {', '.join(self._VALID_FEEDBACK_CATEGORIES)})"
+            )
+        clean_exp_id = str(exp_id or "").strip()[:120]
+        clean_exp_name = str(exp_name or "").strip()[:160]
+        if clean_exp_id and not clean_exp_name:
+            exp = self.get_experiment(clean_exp_id, include_live_reviews=False)
+            if exp is not None:
+                clean_exp_name = str(exp.get("name") or "")
+        safe_ctx: dict[str, Any] = {}
+        if isinstance(context, dict):
+            for k in ("pos", "frame", "founder_id", "page", "url"):
+                if k in context and context[k] not in (None, ""):
+                    safe_ctx[k] = str(context[k])[:240]
+        now = utc()
+        with self.connect() as db:
+            cur = db.execute(
+                """
+                INSERT INTO feedback (
+                    created_at, updated_at, author, category, message,
+                    exp_id, exp_name, context_json, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                """,
+                (
+                    now,
+                    now,
+                    clean_author,
+                    clean_cat,
+                    clean_msg,
+                    clean_exp_id,
+                    clean_exp_name,
+                    json.dumps(safe_ctx),
+                ),
+            )
+            fid = int(cur.lastrowid)
+            row = db.execute("SELECT * FROM feedback WHERE id=?", (fid,)).fetchone()
+        self._sync_feedback_markdown()
+        return self._feedback_row_to_dict(row)
+
+    def update_feedback(self, feedback_id: int, *, status: str) -> dict[str, Any]:
+        clean_status = str(status or "").strip().lower()
+        if clean_status not in {"open", "resolved"}:
+            raise ValueError("status must be 'open' or 'resolved'")
+        now = utc()
+        with self.connect() as db:
+            cur = db.execute(
+                "UPDATE feedback SET status=?, updated_at=? WHERE id=?",
+                (clean_status, now, int(feedback_id)),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown feedback item: {feedback_id}")
+            row = db.execute("SELECT * FROM feedback WHERE id=?", (int(feedback_id),)).fetchone()
+        self._sync_feedback_markdown()
+        return self._feedback_row_to_dict(row)
+
+    def delete_feedback(self, feedback_id: int) -> bool:
+        with self.connect() as db:
+            cur = db.execute("DELETE FROM feedback WHERE id=?", (int(feedback_id),))
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._sync_feedback_markdown()
+        return deleted
+

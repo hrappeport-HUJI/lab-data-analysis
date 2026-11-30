@@ -10,6 +10,8 @@
       <h1 id="viewer-title">Position viewer</h1>
       <select id="pos" aria-label="Position"></select>
       <button id="to-explorer" type="button" title="Jump to interactive 2D scatter plot &amp; histograms below">Data explorer ↓</button>
+      <a id="export-csv-btn" class="hdr-link" href="position-data/export.csv?mode=adjudicated" download title="Download all founders across all positions as Excel-ready CSV (includes saved reviews)">⬇ CSV</a>
+      <button id="feedback-btn" type="button" hidden title="Send a bug report, analysis request, or system suggestion (auto-captures current experiment, position, frame &amp; founder)">💬 Feedback</button>
       <span class="spacer"></span>
       <small id="review-mode-hint">Review edits are temporary</small>
       <label>
@@ -170,5 +172,40 @@
       Auto every frame
     </label>
   </section>
+  <div id="fb-backdrop" class="fb-backdrop" hidden>
+    <form id="fb-form" class="fb-modal">
+      <div class="fb-head">
+        <h3>💬 Send Lab Feedback / Suggestion</h3>
+        <button type="button" id="fb-close" aria-label="Close">×</button>
+      </div>
+      <div class="fb-body">
+        <div class="fb-ctx" id="fb-ctx"></div>
+        <div class="fb-row">
+          <label class="fb-field">Your name
+            <input id="fb-author" type="text" placeholder="e.g. Bob" maxlength="80" />
+          </label>
+          <label class="fb-field">Category
+            <select id="fb-cat">
+              <option value="bug">Bug / UI issue</option>
+              <option value="analysis">Analysis / pipeline issue</option>
+              <option value="feature" selected>Feature / workflow idea</option>
+              <option value="question">Question</option>
+              <option value="review_done">Reviews done (ready to tune)</option>
+            </select>
+          </label>
+        </div>
+        <label class="fb-field">Message
+          <textarea id="fb-msg" required placeholder="Describe what happened, what looks wrong, or what feature would help…"></textarea>
+        </label>
+      </div>
+      <div class="fb-foot">
+        <span class="fb-status" id="fb-status"></span>
+        <div class="fb-actions">
+          <button type="button" id="fb-cancel">Cancel</button>
+          <button type="submit" id="fb-submit" class="primary">Send to Inbox</button>
+        </div>
+      </div>
+    </form>
+  </div>
   <script src="/position.js" defer></script>
 </html>

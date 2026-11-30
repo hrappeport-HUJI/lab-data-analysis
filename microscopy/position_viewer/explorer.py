@@ -1,6 +1,7 @@
 """Build a Data Explorer bundle from loaded Position Viewer caches."""
 
 import csv
+import io
 import math
 from pathlib import Path
 
@@ -772,3 +773,233 @@ def build_explorer_bundle(
         "features": features,
     }
     return {"n": n, "ids": ids, "data": data, "spec": spec, "review_summary": review_summary}
+
+
+def export_founders_csv(
+    positions,
+    tracking_by_pos,
+    *,
+    metrics_csv=None,
+    review_mode="adjudicated",
+):
+    """Export all founders across positions as an Excel-ready CSV string.
+
+    Includes both adjudicated and raw pipeline calls, division timings (frames,
+    minutes, hours), PI fluorescence metrics, morphometrics, review notes/tags,
+    and any extra columns from ``positions.json`` or ``metrics_csv``.
+    """
+    if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
+        raise ValueError("review_mode must be 'adjudicated', 'raw', or 'reviewed_only'")
+
+    by_id, by_pos_label, csv_fields = _load_metrics_csv(metrics_csv)
+    extra_csv_cols = [
+        col for col in csv_fields
+        if col not in CSV_SKIP_COLUMNS and not col.startswith("_")
+    ]
+    pos_meta_reserved = {"pos", "label", "strain", "condition"}
+    extra_pos_cols = []
+    for entry in positions:
+        for key, value in entry.items():
+            if key in pos_meta_reserved or key.startswith("_") or value is None:
+                continue
+            if isinstance(value, (str, int, float, bool)) and key not in extra_pos_cols:
+                extra_pos_cols.append(key)
+
+    base_cols = [
+        "pos",
+        "founder_id",
+        "condition",
+        "strain",
+        "fate",
+        "decision",
+        "raw_fate",
+        "raw_decision",
+        "reviewed",
+        "changed_by_review",
+        "founder_type",
+        "is_doublet",
+        "division_frame",
+        "last_single_frame",
+        "last_valid_frame",
+        "event_frame",
+        "division_time_min",
+        "division_lag_h",
+        "event_time_h",
+        "followed_h",
+        "pi_status",
+        "pi_surge_frame",
+        "pi_0",
+        "pi_max",
+        "pi_last",
+        "pi_ratio",
+        "area0",
+        "max_area",
+        "last_area",
+        "growth_ratio",
+        "x_px",
+        "y_px",
+        "excluded_reason",
+        "tracking_end_reason",
+        "primary_tag",
+        "failure_tags",
+        "confidence",
+        "review_note",
+        "review_actor",
+        "review_updated_at",
+    ]
+    all_cols = list(base_cols)
+    for col in extra_pos_cols:
+        if col not in all_cols:
+            all_cols.append(col)
+    for col in extra_csv_cols:
+        if col not in all_cols:
+            all_cols.append(col)
+
+    def _fmt(val):
+        if val is None:
+            return ""
+        if isinstance(val, bool):
+            return "yes" if val else "no"
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                return ""
+            return f"{val:.6g}"
+        return str(val)
+
+    rows_out = []
+    for entry in positions:
+        pos = str(entry["pos"])
+        tracking = tracking_by_pos.get(pos)
+        if not tracking:
+            continue
+        records = tracking.get("records") or []
+        times = tracking.get("times") or []
+        t0 = _time_at(times, 0)
+        condition = str(
+            entry.get("condition")
+            or tracking.get("condition")
+            or entry.get("strain")
+            or tracking.get("strain")
+            or f"Pos {pos}"
+        ).strip()
+        strain = str(
+            entry.get("strain")
+            or tracking.get("strain")
+            or ""
+        ).strip()
+
+        for idx, rec in enumerate(records):
+            if review_mode == "reviewed_only" and not rec.get("reviewed"):
+                continue
+            active = _raw_record_view(rec) if review_mode == "raw" else rec
+            raw_view = _raw_record_view(rec)
+            fate = record_outcome(active)
+            raw_fate = record_outcome(raw_view)
+            ev_frame = record_event_frame(active, fate)
+            founder_id = str(rec.get("founder_id") if rec.get("founder_id") is not None else idx)
+
+            div_frame = _int_or_none(active.get("division_frame"))
+            last_single = _int_or_none(active.get("last_single_frame"))
+            last_valid = _int_or_none(active.get("last_valid_frame"))
+            pi_surge = _int_or_none(active.get("pi_surge_frame"))
+
+            lag_h = None
+            div_min = None
+            if fate == "division" and div_frame is not None and t0 is not None:
+                t_div = _time_at(times, div_frame)
+                t_prev = _time_at(times, last_single) if last_single is not None else None
+                if t_div is not None and t_prev is not None:
+                    mid_s = (t_div + t_prev) * 0.5 - t0
+                    lag_h = mid_s / 3600.0
+                    div_min = mid_s / 60.0
+                elif t_div is not None:
+                    lag_h = (t_div - t0) / 3600.0
+                    div_min = (t_div - t0) / 60.0
+
+            event_h = None
+            if ev_frame is not None and t0 is not None:
+                t_ev = _time_at(times, ev_frame)
+                if t_ev is not None:
+                    event_h = (t_ev - t0) / 3600.0
+
+            followed_h = None
+            if last_valid is not None and t0 is not None:
+                t_lv = _time_at(times, last_valid)
+                if t_lv is not None:
+                    followed_h = (t_lv - t0) / 3600.0
+
+            pi_0 = _finite_float(rec.get("pi_0"))
+            pi_max = _finite_float(rec.get("pi_max"))
+            pi_last = _finite_float(rec.get("pi_last"))
+            pi_ratio = (pi_max / pi_0) if (pi_0 is not None and pi_0 > 0 and pi_max is not None) else None
+
+            raw_div_frame = _int_or_none(raw_view.get("division_frame"))
+            changed = bool(rec.get("reviewed")) and (
+                fate != raw_fate or (fate == "division" and div_frame != raw_div_frame)
+            )
+            ftags = rec.get("failure_tags")
+            ftags_str = ";".join(str(t) for t in ftags if t) if isinstance(ftags, list) else str(ftags or "")
+
+            row = {
+                "pos": pos,
+                "founder_id": founder_id,
+                "condition": condition,
+                "strain": strain,
+                "fate": fate,
+                "decision": str(active.get("decision") or ""),
+                "raw_fate": raw_fate,
+                "raw_decision": str(raw_view.get("decision") or ""),
+                "reviewed": "yes" if rec.get("reviewed") else "no",
+                "changed_by_review": "yes" if changed else "no",
+                "founder_type": _founder_type(active, fate),
+                "is_doublet": "yes" if active.get("is_doublet") else "no",
+                "division_frame": div_frame if div_frame is not None else "",
+                "last_single_frame": last_single if last_single is not None else "",
+                "last_valid_frame": last_valid if last_valid is not None else "",
+                "event_frame": ev_frame if ev_frame is not None else "",
+                "division_time_min": _fmt(round(div_min, 2)) if div_min is not None else "",
+                "division_lag_h": _fmt(round(lag_h, 4)) if lag_h is not None else "",
+                "event_time_h": _fmt(round(event_h, 4)) if event_h is not None else "",
+                "followed_h": _fmt(round(followed_h, 4)) if followed_h is not None else "",
+                "pi_status": str(active.get("pi_status") or ""),
+                "pi_surge_frame": pi_surge if pi_surge is not None else "",
+                "pi_0": _fmt(pi_0),
+                "pi_max": _fmt(pi_max),
+                "pi_last": _fmt(pi_last),
+                "pi_ratio": _fmt(pi_ratio),
+                "area0": _fmt(_finite_float(rec.get("area0"))),
+                "max_area": _fmt(_finite_float(rec.get("max_area"))),
+                "last_area": _fmt(_finite_float(rec.get("last_area"))),
+                "growth_ratio": _fmt(_finite_float(rec.get("growth_ratio"))),
+                "x_px": _fmt(_finite_float(rec.get("x"))),
+                "y_px": _fmt(_finite_float(rec.get("y"))),
+                "excluded_reason": str(
+                    active.get("exclude_reason")
+                    or active.get("excluded_reason")
+                    or active.get("reason")
+                    or ""
+                ),
+                "tracking_end_reason": str(rec.get("tracking_end_reason") or ""),
+                "primary_tag": str(rec.get("primary_tag") or ""),
+                "failure_tags": ftags_str,
+                "confidence": str(rec.get("confidence") or ""),
+                "review_note": str(rec.get("review_note") or rec.get("note") or ""),
+                "review_actor": str(rec.get("review_actor") or ""),
+                "review_updated_at": str(rec.get("review_updated_at") or ""),
+            }
+            for col in extra_pos_cols:
+                if col not in row and entry.get(col) is not None:
+                    row[col] = _fmt(entry.get(col))
+            csv_row = _match_csv_row(pos, rec, by_id, by_pos_label)
+            if csv_row is not None:
+                for col in extra_csv_cols:
+                    if col not in row and csv_row.get(col) not in (None, ""):
+                        row[col] = str(csv_row.get(col)).strip()
+            rows_out.append(row)
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=all_cols, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows_out)
+    return buf.getvalue()
+
