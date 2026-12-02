@@ -862,7 +862,7 @@ register_experiment_type(
         icon="🔬",
         description="Micro-Manager / 2D TIFF fields: Position Viewer, Omnipose founder tracking, colony fluorescence, and review workbench.",
         input_label="Raw microscopy images folder (on this PC or external drive)",
-        input_placeholder=r"Click Browse… or paste path (e.g. E:\microscopy\raw\MyExperiment)",
+        input_placeholder=r"Click Browse… or paste path (e.g. D:\microscopy\raw\MyExperiment)",
         map_kind="positions",
         viewer_kind="position_viewer",
         default_presets=("founder_v2",),

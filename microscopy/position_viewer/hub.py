@@ -129,9 +129,14 @@ def _list_windows_drives(*, refresh: bool = False) -> list[dict[str, Any]]:
 def _quick_shortcuts() -> list[dict[str, str]]:
     """Return existing helpful starting folders for the file browser sidebar."""
     candidates: list[tuple[str, Path]] = []
-    microscopy_root = Path("E:\\microscopy")
-    if microscopy_root.is_dir():
-        candidates.append(("Microscopy (E:\\microscopy)", microscopy_root))
+    for label, p in (
+        ("Microscopy SSD (D:\\microscopy)", Path("D:\\microscopy")),
+        ("Raw Data (D:\\microscopy\\raw)", Path("D:\\microscopy\\raw")),
+        ("Models (D:\\microscopy\\models)", Path("D:\\microscopy\\models")),
+        ("Archive (E:\\microscopy)", Path("E:\\microscopy")),
+    ):
+        if p.is_dir():
+            candidates.append((label, p))
     home = Path.home()
     for name in ("Desktop", "Downloads", "Documents"):
         p = home / name
