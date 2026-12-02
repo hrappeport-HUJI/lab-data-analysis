@@ -7,6 +7,7 @@ import sys
 from html import escape
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import getpass
 import hashlib
@@ -36,7 +37,7 @@ from ._format import (
     natural_key, overview_pixels, overview_shape,
 )
 from .explorer import _position_focus, build_explorer_bundle, export_founders_csv
-from .hub import HubManager, _slugify, browse_directories
+from .hub import HubManager, _slugify, browse_directories, fold_name
 from .review_store import StandaloneReviewStore, apply_standalone_review
 
 WEB = Path(__file__).parent / "web"
@@ -58,6 +59,14 @@ RAM_PRELOAD_MIN_BYTES = 32 * 2**30
 RAM_EAGER_PRELOAD_MAX_BYTES = 32 * 2**20
 RAM_PRELOAD_MAX_FILE_BYTES = 2 * 2**30
 _TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+UNLOCK_COOKIE_TTL_S = 12 * 3600
+UNLOCK_COOKIE_VERSION = 2
+UNLOCK_MAX_FAILURES = 5
+UNLOCK_FAILURE_WINDOW_S = 60.0
+EXPLORER_MODES = frozenset({"adjudicated", "raw", "reviewed_only"})
+FORK_EXPLORER_TIMEOUT_S = 120
+# Each fork Explorer request starts a Python process; bound how many run at once.
+_FORK_EXPLORER_SLOTS = threading.BoundedSemaphore(2)
 
 _CANONICAL_TO_VIEWER_DECISION = {
     "division": "divided",
@@ -642,7 +651,7 @@ class PositionDataset:
         return self._attach_hub_meta(merged), acquired
 
     def explorer_bundle(self, review_mode="adjudicated"):
-        if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
+        if review_mode not in EXPLORER_MODES:
             raise ValueError("Invalid explorer mode")
         revision = self._current_review_revision() if self.review_enabled else 0
         return self._explorer_cache.get_or_load(
@@ -650,13 +659,41 @@ class PositionDataset:
             lambda: build_explorer_bundle(**self._explorer_arguments(review_mode, revision)),
         )
 
-    def fork_explorer(self, source, mode):
+    @staticmethod
+    def fork_explorer_signature(root):
+        """Hash names, sizes and mtimes of a fork's viewer modules (a few stats, ~1 ms)."""
+        digest = hashlib.sha256()
+        for path in sorted((Path(root) / "microscopy/position_viewer").glob("*.py")):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            digest.update(f"{path.name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+        return digest.hexdigest()[:16]
+
+    def _tracking_with_focus(self, tracking_by_pos):
+        """Add the parent's cached focus QC so a fork process never rescans Phase stacks."""
+        out = {}
+        for pos, tracking in tracking_by_pos.items():
+            if isinstance(tracking, dict) and "defocused_frames" not in tracking:
+                qc = _position_focus(pos, tracking, self.cache_roots)
+                tracking = dict(tracking, defocused_frames=list(qc["frames"]))
+                if "focus_scores" not in tracking and qc.get("focus_scores") is not None:
+                    tracking["focus_scores"] = list(qc["focus_scores"])
+            out[pos] = tracking
+        return out
+
+    def fork_explorer(self, source, mode, *, exp_id=None):
+        if mode not in EXPLORER_MODES:
+            raise ValueError("Invalid explorer mode")
         root = Path(source["path"])
-        module = root / "microscopy/position_viewer/explorer.py"
+        if not (root / "microscopy/position_viewer/explorer.py").is_file():
+            raise FileNotFoundError(f"Fork has no Explorer module: {root}")
         revision = self._current_review_revision() if self.review_enabled else 0
 
         def load():
             args = self._explorer_arguments(mode, revision)
+            args["tracking_by_pos"] = self._tracking_with_focus(args["tracking_by_pos"])
             # run_path reads source on every cache miss, including edits within the same second.
             program = """import contextlib, json, runpy, sys
 with contextlib.redirect_stdout(sys.stderr):
@@ -666,8 +703,14 @@ json.dump(result, sys.stdout, allow_nan=False)
 """
             env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
                        PYTHONIOENCODING="utf-8")
-            proc = subprocess.run([sys.executable, "-c", program], cwd=root, env=env, input=json.dumps(args),
-                                  capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+            if not _FORK_EXPLORER_SLOTS.acquire(timeout=FORK_EXPLORER_TIMEOUT_S):
+                raise RuntimeError("Fork Explorer is busy with other requests; try again shortly")
+            try:
+                proc = subprocess.run([sys.executable, "-c", program], cwd=root, env=env, input=json.dumps(args),
+                                      capture_output=True, encoding="utf-8", errors="replace",
+                                      timeout=FORK_EXPLORER_TIMEOUT_S)
+            finally:
+                _FORK_EXPLORER_SLOTS.release()
             if proc.returncode:
                 raise RuntimeError(f"Fork explorer failed in {root}: {proc.stderr[-4000:]}")
             bundle = json.loads(proc.stdout)
@@ -675,7 +718,8 @@ json.dump(result, sys.stdout, allow_nan=False)
                 raise ValueError("Fork explorer returned a non-object bundle")
             return bundle
 
-        return self._explorer_cache.get_or_load((source["id"], module.stat().st_mtime_ns, mode, revision), load)
+        key = ("fork", exp_id, mode, revision, source["id"], self.fork_explorer_signature(root))
+        return self._explorer_cache.get_or_load(key, load)
 
     def _collect_tracking_by_pos(self):
         tracking_by_pos = {}
@@ -949,7 +993,10 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 hub_enabled=hub_dir is not None,
             )
 
-        self.folder_write_lock = threading.RLock()
+        # Short per-folder locks pair a permission check with its DB write; slow work stays outside.
+        self._folder_locks = tuple(threading.Lock() for _ in range(64))
+        self._unlock_failures_lock = threading.Lock()
+        self._unlock_failures = {}
         self._exp_lock = threading.Lock()
         self._exp_datasets: OrderedDict[str, PositionDataset] = OrderedDict()
         self._default_exp_id = None
@@ -978,6 +1025,9 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             h.lower() for h in (allow_hosts or ()) if ":" in str(h)
         }
         self.cookie_name = f"{COOKIE}_{self.server_port}"
+        # Browsers share cookies across ports of one host, so name Hub cookies per server port.
+        self.unlock_cookie_name = f"hub_unlocked_{self.server_port}"
+        self.code_source_cookie_name = f"hub_code_source_{self.server_port}"
 
         # Initialize HubManager only AFTER the socket has bound so a failed duplicate
         # launch on an occupied port never disrupts jobs running on the live server.
@@ -1071,6 +1121,45 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
 
     def mask(self, pos, frame, overview, shape, height, width, x, y, n):
         return self.default_dataset.mask(pos, frame, overview, shape, height, width, x, y, n)
+
+    @contextmanager
+    def folder_lock(self, *names):
+        """Hold the locks of the named folders (sorted, so two-folder moves cannot deadlock)."""
+        # A fixed pool of striped locks: request-supplied names cannot grow memory.
+        slots = sorted({
+            int.from_bytes(hashlib.blake2s(fold_name(str(n or "")).encode(), digest_size=4).digest(), "big")
+            % len(self._folder_locks)
+            for n in names
+        })
+        with ExitStack() as stack:
+            for slot in slots:
+                stack.enter_context(self._folder_locks[slot])
+            yield
+
+    def unlock_retry_after(self, client, folder):
+        """Return seconds until ``client`` may try ``folder`` again, or 0 when allowed."""
+        now = time.monotonic()
+        with self._unlock_failures_lock:
+            attempts = [t for t in self._unlock_failures.get((client, folder), ()) if now - t < UNLOCK_FAILURE_WINDOW_S]
+            if attempts:
+                self._unlock_failures[(client, folder)] = attempts
+            else:
+                self._unlock_failures.pop((client, folder), None)
+            if len(attempts) < UNLOCK_MAX_FAILURES:
+                return 0
+            return max(1, int(UNLOCK_FAILURE_WINDOW_S - (now - attempts[0]) + 0.999))
+
+    def record_unlock_failure(self, client, folder):
+        now = time.monotonic()
+        with self._unlock_failures_lock:
+            if len(self._unlock_failures) > 10_000:  # Drop stale keys so memory stays bounded.
+                for key in [k for k, v in self._unlock_failures.items() if now - v[-1] >= UNLOCK_FAILURE_WINDOW_S]:
+                    del self._unlock_failures[key]
+            self._unlock_failures.setdefault((client, folder), []).append(now)
+
+    def clear_unlock_failures(self, client, folder):
+        with self._unlock_failures_lock:
+            self._unlock_failures.pop((client, folder), None)
 
     def _invalidate_exp_dataset(self, exp_id):
         key = str(exp_id)
@@ -1213,7 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(sum(map(len, chunks))))
-        self.send_header("Cache-Control", "no-store" if getattr(self, "folder_owner", None) else cache_control)
+        self.send_header("Cache-Control", "no-store" if getattr(self, "force_no_store", False) else cache_control)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         for name, value in (headers or {}).items():
@@ -1230,7 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store" if getattr(self, "folder_owner", None) else cache_control)
+        self.send_header("Cache-Control", "no-store" if getattr(self, "force_no_store", False) else cache_control)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         for name, value in (headers or {}).items():
@@ -1257,9 +1346,15 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(status, data=message.encode("utf-8"))
 
-    def do_GET(self):
-        self.folder_owner = None
+    def _reset_request_state(self):
+        # Keep-alive connections reuse one handler; clear per-request permission state.
         self._headers_sent = False
+        self.folder_owner = None
+        self.force_no_store = False
+        self._unlocked_cache = None
+
+    def do_GET(self):
+        self._reset_request_state()
         as_json = self.path.startswith("/hub-api/")
         try:
             self.dispatch()
@@ -1277,10 +1372,9 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        self._headers_sent = False
+        self._reset_request_state()
         try:
-            with self.server.folder_write_lock:
-                self.dispatch_post()
+            self.dispatch_post()
         except FileNotFoundError as exc:
             self._safe_error(404, str(exc), as_json=True)
         except PermissionError as exc:
@@ -1293,10 +1387,9 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_error(500, str(exc) or "Could not save request", as_json=True)
 
     def do_PATCH(self):
-        self._headers_sent = False
+        self._reset_request_state()
         try:
-            with self.server.folder_write_lock:
-                self.dispatch_patch()
+            self.dispatch_patch()
         except FileNotFoundError as exc:
             self._safe_error(404, str(exc), as_json=True)
         except KeyError as exc:
@@ -1311,10 +1404,9 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_error(500, str(exc) or "Could not update request", as_json=True)
 
     def do_DELETE(self):
-        self._headers_sent = False
+        self._reset_request_state()
         try:
-            with self.server.folder_write_lock:
-                self.dispatch_delete()
+            self.dispatch_delete()
         except PermissionError as exc:
             self._safe_error(403, str(exc), as_json=True)
         except (ValueError, KeyError) as exc:
@@ -1333,31 +1425,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def _signature(self, payload, names):
         # Bind grants to password generations, so rotation and folder recreation revoke old cookies.
-        with self.server.hub.connect() as db:
-            generations = [(r[0], r[1]) for r in db.execute(
-                "SELECT lower(name), password_hash FROM users ORDER BY name"
-            ) if r[0] in names]
+        generations = self.server.hub.password_generations(names)
         msg = json.dumps([payload, generations]).encode()
         return hmac.digest(self.server.session_secret, msg, "sha256").hex()
 
     def _unlocked(self):
+        """Return folded folder names unlocked by a valid, unexpired grant for this server port."""
+        cached = getattr(self, "_unlocked_cache", None)
+        if cached is not None and cached[0] == self.headers.get("Cookie", ""):
+            return set(cached[1])
+        names = set()
         try:
-            payload, signature = self._cookie("hub_unlocked").split(".")
-            names = json.loads(base64.urlsafe_b64decode(payload))
-            if isinstance(names, list) and all(isinstance(n, str) for n in names):
-                if hmac.compare_digest(signature, self._signature(payload, names)):
-                    return set(names)
-        except (ValueError, TypeError, binascii.Error):
-            pass
-        return set()
+            payload, signature = self._cookie(self.server.unlock_cookie_name).split(".")
+            grant = json.loads(base64.urlsafe_b64decode(payload))
+            folders = grant.get("folders") if isinstance(grant, dict) else None
+            if (
+                grant.get("v") == UNLOCK_COOKIE_VERSION
+                and grant.get("port") == self.server.server_port
+                and isinstance(grant.get("exp"), (int, float))
+                and grant["exp"] > time.time()
+                and isinstance(folders, list)
+                and all(isinstance(n, str) for n in folders)
+                and hmac.compare_digest(signature, self._signature(payload, folders))
+            ):
+                names = set(folders)
+        except (ValueError, TypeError, AttributeError, binascii.Error):
+            names = set()
+        self._unlocked_cache = (self.headers.get("Cookie", ""), frozenset(names))
+        return set(names)
 
     def _grant_reply(self, result, names, status=200):
         names = sorted(names)
-        payload = base64.urlsafe_b64encode(json.dumps(names).encode()).decode()
-        cookie = payload + "." + self._signature(payload, names)
-        return self.json_reply(dict(result, unlocked_folders=names), status, headers={
-            "Set-Cookie": f"hub_unlocked={cookie}; Path=/; HttpOnly; SameSite=Lax"
-        })
+        cookie_name = self.server.unlock_cookie_name
+        if not names:
+            header = f"{cookie_name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        else:
+            grant = {"v": UNLOCK_COOKIE_VERSION, "exp": int(time.time()) + UNLOCK_COOKIE_TTL_S,
+                     "port": self.server.server_port, "folders": names}
+            payload = base64.urlsafe_b64encode(json.dumps(grant, separators=(",", ":")).encode()).decode()
+            header = (f"{cookie_name}={payload}.{self._signature(payload, names)}; Path=/; HttpOnly; "
+                      f"SameSite=Lax; Max-Age={UNLOCK_COOKIE_TTL_S}")
+        self._unlocked_cache = None
+        return self.json_reply(dict(result, unlocked_folders=names), status, headers={"Set-Cookie": header})
 
     def _access(self, owner):
         try:
@@ -1368,7 +1477,7 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _grant_name(name):
         # Match the SQLite NOCASE collation used by users.name.
-        return name.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+        return fold_name(name)
 
     def _can_write_folder(self, owner):
         access = self._access(owner)
@@ -1377,6 +1486,9 @@ class Handler(BaseHTTPRequestHandler):
     def _can_read_folder(self, owner):
         access = self._access(owner)
         return not access or access["read_public"] or self._can_write_folder(owner)
+
+    def _readable_private_folders(self, *extra):
+        return self._unlocked() | {self._grant_name(n) for n in extra if n}
 
     def _denied(self, owner, *, write=False, page=False):
         self.close_connection = True  # A rejected write may still have an unread request body.
@@ -1394,6 +1506,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply({"error": "Unknown experiment"}, 404)
             return False
         self.folder_owner = owner
+        access = self._access(owner)
+        # Browsers may cache public tiles; private folders must never leave copies behind.
+        self.force_no_store = bool(access and not access["read_public"])
         allowed = self._can_write_folder(owner) if write else self._can_read_folder(owner)
         if allowed:
             return True
@@ -1408,7 +1523,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _source_id(self):
-        return self._cookie("hub_code_source") or "main"
+        return self._cookie(self.server.code_source_cookie_name) or "main"
 
     def _active_source(self):
         hub = self.server.hub
@@ -1424,6 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
         if source and not source["is_default"]:
             path = Path(source["path"]) / "microscopy/position_viewer/web" / filename
             if path.is_file():
+                self.force_no_store = True  # Fork code changes without a version in the URL.
                 return path
         return WEB / filename
 
@@ -1541,18 +1657,74 @@ class Handler(BaseHTTPRequestHandler):
     def _update_experiment_route(self, exp_id):
         s = self.server
         payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
-        if not self._guard_experiment(exp_id, write=True):
-            return
-        if payload.get("owner") is not None and not self._can_write_folder(payload["owner"]):
-            return self._denied(s.hub.owner_name(payload["owner"]), write=True)
-        updated = s.hub.update_experiment(
-            exp_id,
-            name=payload.get("name"),
-            owner=payload.get("owner"),
-            review_status=payload.get("review_status") if "review_status" in payload else None,
-        )
+        current = s.hub.experiment_owner(exp_id)
+        new_owner = s.hub.owner_name(payload["owner"]) if payload.get("owner") is not None else None
+        with s.folder_lock(current, new_owner):
+            if not self._guard_experiment(exp_id, write=True):
+                return
+            if new_owner is not None and not self._can_write_folder(new_owner):
+                return self._denied(new_owner, write=True)
+            updated = s.hub.update_experiment(
+                exp_id,
+                name=payload.get("name"),
+                owner=payload.get("owner"),
+                review_status=payload.get("review_status") if "review_status" in payload else None,
+            )
         s._sync_exp_dataset_name(exp_id, updated["name"])
         return self.json_reply(updated)
+
+    def _update_access_route(self, name):
+        s = self.server
+        payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+        before = s.hub.get_user_access(name)
+        canonical = self._grant_name(before["name"])
+        try:
+            # Password checks and hashing run first; the folder lock only covers the write.
+            updated = s.hub.update_user_access(
+                before["name"], current_password=payload.get("current_password"),
+                new_password=payload.get("new_password"), clear_password=payload.get("clear_password") is True,
+                read_public=payload.get("read_public"), mutation_lock=s.folder_lock(before["name"]),
+            )
+        except PermissionError as exc:
+            missing = not isinstance(payload.get("current_password"), str) or not payload.get("current_password")
+            return self.json_reply(dict(
+                error=str(exc), owner=before["name"],
+                code="current_password_required" if missing else "current_password_invalid",
+            ), 403)
+        names = self._unlocked()
+        if updated["has_password"]:
+            names.add(canonical)
+        else:
+            names.discard(canonical)
+        return self._grant_reply(updated, names)
+
+    def _unlock_route(self, name, action):
+        s = self.server
+        body = self._read_json_body(MAX_REVIEW_BODY_BYTES) if int(self.headers.get("Content-Length", 0)) else {}
+        names = self._unlocked()
+        if action == "lock" and name == "_all":
+            names.clear()
+            return self._grant_reply(dict(unlocked=False), names)
+        access = s.hub.get_user_access(name)
+        canonical = self._grant_name(access["name"])
+        if action == "lock":
+            names.discard(canonical)
+            return self._grant_reply(dict(unlocked=False), names)
+        client = self.client_address[0]
+        retry_after = s.unlock_retry_after(client, canonical)
+        if retry_after:
+            return self.json_reply(dict(
+                error=f"Too many wrong passwords for {access['name']}; try again in {retry_after} s",
+                owner=access["name"], code="too_many_attempts", retry_after=retry_after,
+            ), 429, headers={"Retry-After": str(retry_after)})
+        password = body.get("password", "")
+        if not s.hub.verify_user_password(access["name"], password):
+            s.record_unlock_failure(client, canonical)
+            return self._denied(access["name"], write=True)
+        s.clear_unlock_failures(client, canonical)
+        if access["has_password"]:
+            names.add(canonical)
+        return self._grant_reply(dict(unlocked=True), names)
 
     def dispatch_patch(self):
         s = self.server
@@ -1565,24 +1737,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         match = re.fullmatch(r"/hub-api/users/([^/]+)/access", url.path)
         if match:
-            name = unquote(match[1])
-            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
-            before = s.hub.get_user_access(name)
-            names = self._unlocked()
-            canonical = self._grant_name(before["name"])
-            try:
-                updated = s.hub.update_user_access(
-                    name, current_password=payload.get("current_password"), new_password=payload.get("new_password"),
-                    clear_password=payload.get("clear_password") is True, read_public=payload.get("read_public"),
-                    unlocked=canonical in names,
-                )
-            except PermissionError:
-                return self._denied(before["name"], write=True)
-            if updated["has_password"]:
-                names.add(canonical)
-            else:
-                names.discard(canonical)
-            return self._grant_reply(updated, names)
+            return self._update_access_route(unquote(match[1]))
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
         if m_exp:
             return self._update_experiment_route(unquote(m_exp.group(1)))
@@ -1609,26 +1764,11 @@ class Handler(BaseHTTPRequestHandler):
         if s.hub and url.path == "/hub-api/code-sources/select":
             source = s.hub.resolve_source(self._read_json_body(MAX_REVIEW_BODY_BYTES).get("id"))
             return self.json_reply(dict(active=source["id"], source=source), headers={
-                "Set-Cookie": f"hub_code_source={source['id']}; Path=/; HttpOnly; SameSite=Lax"
+                "Set-Cookie": f"{s.code_source_cookie_name}={source['id']}; Path=/; HttpOnly; SameSite=Lax"
             })
         match = re.fullmatch(r"/hub-api/users/([^/]+)/(unlock|lock)", url.path)
         if s.hub and match:
-            name, action = unquote(match[1]), match[2]
-            names = self._unlocked()
-            body = self._read_json_body(MAX_REVIEW_BODY_BYTES) if int(self.headers.get("Content-Length", 0)) else {}
-            if action == "lock" and name == "_all":
-                names.clear()
-            else:
-                access = s.hub.get_user_access(name)
-                canonical = self._grant_name(access["name"])
-                if action == "unlock":
-                    if not s.hub.verify_user_password(name, body.get("password", "")):
-                        return self._denied(access["name"], write=True)
-                    if access["has_password"]:
-                        names.add(canonical)
-                else:
-                    names.discard(canonical)
-            return self._grant_reply(dict(unlocked=action == "unlock"), names)
+            return self._unlock_route(unquote(match[1]), match[2])
 
         if url.path == "/hub-api/scan":
             if s.hub is None:
@@ -1641,6 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
                 structure_channel=payload.get("structure_channel"),
                 frame_interval_s=payload.get("frame_interval_s"),
                 plates_per_scanner=payload.get("plates_per_scanner"),
+                blocked_roots=s.hub.private_roots(self._readable_private_folders()),
             )
             return self.json_reply(result)
 
@@ -1673,20 +1814,29 @@ class Handler(BaseHTTPRequestHandler):
             if s.hub is None:
                 return self.reply(404)
             payload = self._read_json_body(MAX_HUB_BODY_BYTES)
-            if not self._can_write_folder(payload.get("owner")):
-                return self._denied(s.hub.owner_name(payload.get("owner")), write=True)
+            owner = s.hub.owner_name(payload.get("owner"))
+            # Fail fast before scanning; the check repeats inside the insert transaction.
+            if not self._can_write_folder(owner):
+                return self._denied(owner, write=True)
             if "code_source" not in payload:
                 payload["code_source"] = self._active_source()["id"]
-            created = s.hub.create_experiment(payload)
+            created = s.hub.create_experiment(
+                payload,
+                blocked_roots=s.hub.private_roots(self._readable_private_folders(owner)),
+                authorize=self._can_write_folder,
+            )
             return self.json_reply(created, status=201)
 
         m_retry = re.fullmatch(r"/hub-api/experiments/([^/]+)/retry", url.path)
         if m_retry and s.hub is not None:
             exp_id = unquote(m_retry[1])
-            if not self._guard_experiment(exp_id, write=True):
-                return
             body = self._read_json_body(MAX_REVIEW_BODY_BYTES) if int(self.headers.get("Content-Length", 0)) else {}
-            retried = s.hub.retry_experiment(exp_id, body["code_source"] if "code_source" in body else self._active_source()["id"])
+            # Retry keeps the experiment's original code source unless the request names one.
+            code_source = body.get("code_source") if body.get("code_source") else None
+            with s.folder_lock(s.hub.experiment_owner(exp_id)):
+                if not self._guard_experiment(exp_id, write=True):
+                    return
+                retried = s.hub.retry_experiment(exp_id, code_source)
             return self.json_reply(retried)
 
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
@@ -1694,26 +1844,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._update_experiment_route(unquote(m_exp.group(1)))
 
         if url.path == DATA_PREFIX + "review":
-            if not self._guard_experiment(s._default_exp_id, write=self.command == "POST"):
-                return
             ds = s.get_dataset(None)
             if ds is None:
                 return self.reply(404)
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
-            status, body = ds.save_review(payload)
+            owner = s.hub.experiment_owner(s._default_exp_id) if s.hub is not None and s._default_exp_id else None
+            with s.folder_lock(owner):
+                if not self._guard_experiment(s._default_exp_id, write=True):
+                    return
+                status, body = ds.save_review(payload)
             return self.json_reply(body, status=status)
 
         parsed = self._parse_exp_path(url.path)
         if parsed is not None:
             exp_id, sub = parsed
             if sub == DATA_PREFIX + "review":
-                if not self._guard_experiment(exp_id, write=True):
-                    return
-                ds = s.get_dataset(exp_id)
-                if ds is None:
-                    return self.reply(404)
                 payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
-                status, body = ds.save_review(payload)
+                owner = s.hub.experiment_owner(exp_id) if s.hub is not None else None
+                with s.folder_lock(owner):
+                    if not self._guard_experiment(exp_id, write=True):
+                        return
+                    ds = s.get_dataset(exp_id)
+                    if ds is None:
+                        return self.reply(404)
+                    status, body = ds.save_review(payload)
                 return self.json_reply(body, status=status)
 
         return self.reply(404)
@@ -1731,9 +1885,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith(exp_prefix):
             exp_id = unquote(url.path[len(exp_prefix):]).strip("/")
             if exp_id and "/" not in exp_id:
-                if not self._guard_experiment(exp_id, write=True):
-                    return
-                deleted = s.hub.delete_experiment(exp_id)
+                with s.folder_lock(s.hub.experiment_owner(exp_id)):
+                    if not self._guard_experiment(exp_id, write=True):
+                        return
+                    deleted = s.hub.delete_experiment(exp_id)
                 s._invalidate_exp_dataset(exp_id)
                 if not deleted:
                     return self._safe_error(404, f"Unknown experiment: {exp_id}", as_json=True)
@@ -1742,9 +1897,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith(user_prefix):
             uname = unquote(url.path[len(user_prefix):]).strip("/")
             if uname and "/" not in uname:
-                if not self._can_write_folder(uname):
-                    return self._denied(uname, write=True)
-                deleted = s.hub.delete_user(uname)
+                with s.folder_lock(uname):
+                    if not self._can_write_folder(uname):
+                        return self._denied(uname, write=True)
+                    deleted = s.hub.delete_user(uname)
                 if not deleted:
                     return self._safe_error(404, f"Unknown user folder: {uname}", as_json=True)
                 return self.json_reply({"deleted": True, "name": uname})
@@ -1851,7 +2007,7 @@ button:hover{{background:rgba(137,222,203,.26)}}
             if sub.startswith(DATA_PREFIX):
                 route = sub[len(DATA_PREFIX):]
                 if route in DATA_ROUTES:
-                    return self.position(ds, route, query)
+                    return self.position(ds, route, query, exp_id=exp_id)
             return self.reply(404)
 
         if url.path in {"/", "/position", "/data-explorer"} or url.path.startswith(DATA_PREFIX):
@@ -1883,7 +2039,7 @@ button:hover{{background:rgba(137,222,203,.26)}}
                 return self.reply(404)
             route = url.path[len(DATA_PREFIX):]
             if route in DATA_ROUTES:
-                return self.position(ds, route, query)
+                return self.position(ds, route, query, exp_id=s._default_exp_id)
         self.reply(404)
 
     def _serve_experiment_artifact(self, exp, rel_path):
@@ -1989,7 +2145,13 @@ button:hover{{background:rgba(137,222,203,.26)}}
             return self.json_reply({"presets": s.hub.presets()})
         if path == "/hub-api/browse":
             refresh = str(query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
-            return self.json_reply(browse_directories(query.get("path"), refresh=refresh))
+            hub_root = s.hub.root
+            return self.json_reply(browse_directories(
+                query.get("path"), refresh=refresh,
+                blocked_roots=[s.hub.users_dir],
+                hidden_files={hub_root: {"hub.sqlite", "hub.sqlite-wal", "hub.sqlite-shm", "hub.sqlite-journal",
+                                         ".hub_session_secret"}},
+            ))
         if path == "/hub-api/feedback":
             status_filter = (query.get("status") or "").strip().lower() or None
             hidden = s.hub.private_experiment_ids(self._unlocked())
@@ -2035,15 +2197,17 @@ button:hover{{background:rgba(137,222,203,.26)}}
             return self.json_reply(exp)
         return self.reply(404)
 
-    def position(self, ds, route, query):
+    def position(self, ds, route, query, exp_id=None):
         if route == "list":
             return self.json_reply(ds.positions)
         if route == "explorer":
             mode = query.get("mode", "adjudicated")
+            if mode not in EXPLORER_MODES:  # Before any fork process starts.
+                raise ValueError("Invalid explorer mode")
             source = self._active_source()
             if source and not source["is_default"]:
                 try:
-                    bundle = ds.fork_explorer(source, mode)
+                    bundle = ds.fork_explorer(source, mode, exp_id=exp_id)
                 except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
                     return self.json_reply({"error": str(exc)}, 500)
                 return self.json_reply(dict(bundle, code_source=source))

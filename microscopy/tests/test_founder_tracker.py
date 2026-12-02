@@ -802,7 +802,9 @@ def test_runner_loads_pretrained_model(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "cellpose_omni", SimpleNamespace(
         models=SimpleNamespace(CellposeModel=constructor), transforms=object()))
     FastOmniposeRunner(gpu=False, pretrained_model=weights).load_model()
-    constructor.assert_called_once_with(gpu=False, pretrained_model=str(weights))
+    # Without model_type, cellpose_omni needs the bact_phase_omni architecture spelled out (H4).
+    constructor.assert_called_once_with(gpu=False, pretrained_model=str(weights), omni=True,
+                                        nclasses=3, nchan=2, dim=2, net_avg=False)
 
 
 def test_onboarding_focus_timeline_after_tracking_finishes(tmp_path):
@@ -840,3 +842,79 @@ def test_small_neighbors_accumulate_before_final_cutoff(threshold, remaining_are
     cleaned = merge_small_labels(labels, threshold)
     assert np.count_nonzero(cleaned) == remaining_area
     assert len(np.unique(cleaned[cleaned > 0])) <= 1
+
+
+def test_merge_small_labels_keeps_diagonally_connected_cell_intact():
+    labels = np.zeros((16, 16), dtype=np.int32)
+    # One 32 px cell whose two halves (16 px each) touch only at a corner.
+    labels[2:6, 2:6] = 1
+    labels[6:10, 6:10] = 1
+    # 4-connected splitting would drop the upper half and give the lower half to this neighbor.
+    labels[6:12, 10:16] = 2
+    np.testing.assert_array_equal(merge_small_labels(labels, 25), labels)
+
+
+def test_merge_small_labels_diagonal_contact_and_isolated_opt_out():
+    labels = np.zeros((14, 14), dtype=np.int32)
+    labels[2:8, 2:8] = 1
+    labels[8:10, 8:10] = 2  # A small fragment touching cell 1 only diagonally joins it.
+    labels[12, 12] = 3  # Touches nothing: segmentation noise.
+    merged = merge_small_labels(labels, 25)
+    assert np.all(merged[8:10, 8:10] == 1) and merged[12, 12] == 0
+    kept = merge_small_labels(labels, 25, drop_isolated=False)
+    assert np.all(kept[8:10, 8:10] == 1) and kept[12, 12] == 3
+    assert merge_small_labels(labels, 0) is labels
+
+
+def test_onboarding_masks_dir_skips_merging_unless_cutoff_requested(tmp_path, monkeypatch):
+    import json
+    import tifffile
+    from microscopy import onboarding
+
+    raw = tmp_path / "raw"
+    pos = raw / "Pos0"
+    pos.mkdir(parents=True)
+    sharp = _make_bg((48, 48)).astype(np.uint16)
+    for idx in range(3):
+        tifffile.imwrite(pos / f"img_{idx:09d}_Phase_000.tif", sharp)
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    stack = np.zeros((3, 48, 48), np.int32)
+    stack[:, 10:20, 10:20] = 1
+    stack[:, 10:12, 20:22] = 2  # A 4 px fragment the user's segmentation kept on purpose.
+    np.save(masks / "Pos0.npy", stack)
+
+    cutoffs = []
+    real_merge = onboarding.merge_small_labels
+
+    def recording_merge(labels, minimum, **kwargs):
+        cutoffs.append(minimum)
+        return real_merge(labels, minimum, **kwargs)
+
+    monkeypatch.setattr(onboarding, "merge_small_labels", recording_merge)
+
+    def run(name, **kwargs):
+        cutoffs.clear()
+        out = tmp_path / name
+        manifest = onboarding.run_onboarding(raw, out, presets=["founder_v2"], **kwargs)
+        tracking = json.loads((out / "cache" / "0" / "tracking.json").read_bytes())
+        saved = json.loads((out / "onboarding_manifest.json").read_bytes())
+        assert saved["min_cell_area_px"] == manifest["min_cell_area_px"]
+        return manifest, tracking
+
+    manifest, tracking = run("supplied", masks_dir=masks)
+    assert (manifest["min_cell_area_px"], manifest["min_cell_area_px_requested"],
+            manifest["min_cell_area_px_source"]) == (0, None, "disabled_for_masks_dir")
+    assert manifest["results"]["founder_v2"]["min_cell_area_px"] == 0
+    assert (tracking["min_cell_area_px"], tracking["min_cell_area_px_source"]) == (0, "disabled_for_masks_dir")
+    assert cutoffs and set(cutoffs) == {0}
+
+    manifest, tracking = run("explicit", masks_dir=masks, min_cell_area_px=29)
+    assert (manifest["min_cell_area_px"], manifest["min_cell_area_px_requested"],
+            manifest["min_cell_area_px_source"]) == (29, 29, "explicit")
+    assert tracking["min_cell_area_px"] == 29 and set(cutoffs) == {29}
+
+    manifest, tracking = run("threshold", use_omnipose=False, allow_threshold_fallback=True)
+    assert (manifest["min_cell_area_px"], manifest["min_cell_area_px_source"]) == (
+        TrackerConfig.min_cell_area_px, "default")
+    assert set(cutoffs) == {TrackerConfig.min_cell_area_px}

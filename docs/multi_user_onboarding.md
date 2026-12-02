@@ -241,6 +241,14 @@ counts, and result path. Check with me before expanding the pilot.
 
 For an on-PC browser, use `--host 127.0.0.1 --no-auth` on Position Viewer only when other users on that PC may see the data. Loopback is shared by Windows users. For approved remote review, use key authentication and restrict access to your own client address, for example `--host 0.0.0.0 --allow-client 100.101.102.103/32` with your client's actual Tailscale IP. Have the administrator allow only the assigned viewer port and authorized address through Windows Firewall. Keep access URLs with keys private. The T3 server port and viewer ports are separate. See the [Review Workbench network options](microscopy/README.md#reviewing-from-another-computer).
 
+### Lab Hub folders and code checkouts
+
+- A password-protected Hub folder needs its current password to change its privacy or password, even in a browser that has already unlocked it. Unlocking lasts 12 hours per Hub port. Five wrong passwords within a minute block further tries for that folder from the same address for up to a minute.
+- The Hub's **Code** picker lists `main` and checkouts in `D:\microscopy\users\<name>\lab-data-analysis`, `D:\microscopy\worktrees\<name>`, the same folders on `E:` and the roots in `MICROSCOPY_CODE_ROOTS`. Each entry shows its folder, branch, commit and path. The Hub reads branch and commit from `.git` files and never runs `git` in another user's checkout. An administrator can limit the list by setting `MICROSCOPY_ALLOWED_CODE_SOURCES` on the Hub account to paths or Hub IDs separated by `;` or `,`. `main` stays listed.
+- **Retry** reruns a failed experiment with its original code checkout. Each finished run records the branch and commit it actually ran as `executed_branch` and `executed_commit` in its manifest and Hub summary.
+- The Hub file browser hides the Hub's `users` folder. New experiments cannot read raw or mask folders inside another user's private Hub folder until that folder is unlocked.
+- With precomputed masks (`masks_dir`), founder tracking keeps small mask fragments unless you set a minimum cell area. `onboarding_manifest.json` records the cutoff used as `min_cell_area_px` (with `min_cell_area_px_requested` and `min_cell_area_px_source`).
+
 ## Part 4 — Quick Troubleshooting Table
 
 | Symptom | Check and fix |

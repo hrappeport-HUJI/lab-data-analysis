@@ -1110,7 +1110,7 @@ button.review-done-btn.is-done {
   <form id="access-form">
     <div class="modal-head"><h2 id="access-title"></h2></div>
     <div class="modal-body field">
-      <label id="current-field">Current password <input id="access-current" type="password" autocomplete="current-password"></label>
+      <label id="current-field"><span id="current-label">Current password</span> <input id="access-current" type="password" autocomplete="current-password"></label>
       <div id="access-settings" class="field">
         <label>New password <input id="access-new" type="password" autocomplete="new-password"></label>
         <label><input id="access-clear" type="checkbox"> Remove password</label>
@@ -1409,6 +1409,9 @@ function openAccess(u, settings = false) {
   $("access-form").reset();
   $("access-settings").hidden = !settings;
   $("current-field").hidden = !u.has_password;
+  // A protected folder's privacy or password changes only with its current password.
+  $("current-label").textContent = settings ? "Current password (required to change privacy or password)" : "Password";
+  $("access-current").setAttribute("aria-required", u.has_password ? "true" : "false");
   $("access-title").textContent = (settings ? "Folder access for " : "Unlock ") + u.name;
   $("access-public").checked = u.read_public;
   $("access-error").textContent = "";
@@ -1417,6 +1420,13 @@ function openAccess(u, settings = false) {
   $("access-form").onsubmit = async ev => {
     ev.preventDefault();
     const password = $("access-current").value;
+    if (u.has_password && !password) {
+      $("access-error").textContent = settings
+        ? "Enter the folder's current password to change its privacy or password."
+        : "Enter the folder password.";
+      $("access-current").focus();
+      return;
+    }
     const payload = settings ? {current_password: password, read_public: $("access-public").checked,
       clear_password: $("access-clear").checked} : {password};
     if (settings && $("access-new").value) payload.new_password = $("access-new").value;
@@ -1434,11 +1444,20 @@ async function loadSources() {
   try {
     const {active, sources} = await apiJson("/hub-api/code-sources");
     const selector = $("code-source");
-    selector.replaceChildren(...sources.map(s => new Option(s.label, s.id)));
+    // Show branch, commit and path so a fork can never be mistaken for production main.
+    const describe = s => s.display || (s.label + " (" + (s.branch || "unknown branch") + " @ " +
+      (s.commit || "unknown commit") + ") — " + s.path);
+    selector.replaceChildren(...sources.map(s => {
+      const option = new Option(s.is_default ? describe(s) : "Fork: " + describe(s), s.id);
+      option.title = describe(s) + (s.owner_hint ? " · owner: " + s.owner_hint : "");
+      return option;
+    }));
     selector.value = active;
     const source = sources.find(s => s.id === active);
+    selector.title = describe(source);
     $("fork-mode").hidden = source.is_default;
-    $("fork-mode").textContent = "Fork mode: " + source.label + " (" + source.branch + " @ " + source.commit + ") - Analyses & viewers";
+    $("fork-mode").textContent = "Fork mode: " + describe(source) +
+      (source.owner_hint ? " · owner: " + source.owner_hint : "") + " - Analyses & viewers";
     selector.onchange = async () => {
       try {
         await apiJson("/hub-api/code-sources/select", {method: "POST", headers: {"Content-Type":"application/json"},
@@ -1798,6 +1817,7 @@ function renderHub() {
       retryBtn.type = "button";
       retryBtn.className = "primary";
       retryBtn.textContent = "↻ Retry";
+      retryBtn.title = "Retry with this experiment's original code source (" + (exp.code_source || "main") + ")";
       retryBtn.onclick = async () => {
         retryBtn.disabled = true;
         try {
@@ -2325,7 +2345,7 @@ function openWizard() {
   mapColumns = ["pos", "condition"];
   mapRows = [];
   $("bulk-fields").replaceChildren();
-  $("bulk-range").value = "";
+  clearBulkRange();
   $("bulk-status").textContent = "";
   $("wiz-pretrained-model").value = "";
   $("wiz-min-cell-area").value = "";
@@ -2400,7 +2420,10 @@ function renderMapTable() {
   all.type = "checkbox";
   all.id = "map-check-all";
   all.setAttribute("aria-label", "Select all rows");
-  all.onchange = () => replaceSelection(all.checked ? mapRows : []);
+  all.onchange = () => {
+    clearBulkRange();
+    replaceSelection(all.checked ? mapRows : []);
+  };
   selectHeader.append(all);
   hr.append(selectHeader);
   for (const col of mapColumns) {
@@ -2446,7 +2469,7 @@ function renderMapTable() {
     check.setAttribute("aria-label", "Select " + (row.pos ?? (row.scanner + " plate " + row.plate)));
     check.title = "Shift-click to select a span of rows";
     check.onclick = event => {
-      $("bulk-range").value = "";
+      clearBulkRange();
       $("bulk-status").textContent = "";
       setWizError("");
       const anchor = event.shiftKey && selectionAnchor !== null ? selectionAnchor : i;
@@ -2526,10 +2549,15 @@ function refreshMapSelection() {
   $("bulk-apply").textContent = `Apply to ${count} selected`;
 }
 
+// A manual checkbox change makes the checked rows the selection; Apply must not re-run an old range.
+function clearBulkRange() {
+  $("bulk-range").value = "";
+}
+
 function replaceSelection(rows, keepRange = false) {
   selectedRows = new Set(rows);
   selectionAnchor = null;
-  if (!keepRange) $("bulk-range").value = "";
+  if (!keepRange) clearBulkRange();
   $("bulk-status").textContent = "";
   setWizError("");
   refreshMapSelection();
@@ -2864,7 +2892,7 @@ async function handleWizardNext() {
       }
       selectedRows.clear();
       selectionAnchor = null;
-      $("bulk-range").value = "";
+      clearBulkRange();
       $("bulk-status").textContent = "";
       $("bulk-fields").replaceChildren();
       $("map-new-field").value = "";

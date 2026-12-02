@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 from ..gpu_lock import gpu_lock, gpu_lock_disabled
 from ..onboarding import list_presets as list_microscopy_presets
+from ._gitinfo import git_head_info
 
 VALID_SCANLAG_DETECTORS = ("unet", "classical", "cellpose")
 VALID_SCANLAG_GROWTH = ("both", "radial", "doubling")
@@ -545,14 +546,16 @@ def run_scanlag_job(
 ) -> dict[str, Any]:
     """Execute a ScanLag analysis job via ``scanlag_analyser`` scripts."""
     code_dir = scanlag_code_dir()
-    if cfg.get("code_root"):
+    # Only an explicit fork overrides the ScanLag code; main always respects SCANLAG_CODE_DIR.
+    if cfg.get("code_root") and str(cfg.get("code_source") or "main") != "main":
         root = Path(cfg["code_root"])
         if (root / "scanlag").is_dir():
             code_dir = root / "scanlag"
-        elif root.resolve() != Path(__file__).resolve().parents[2]:
+        elif (root / "scanlag_analyser").is_dir():
             code_dir = root / "scanlag_analyser"
     if not (code_dir / "scripts" / "scanlag_pipeline.py").is_file():
         raise FileNotFoundError(f"scanlag_analyser scripts not found at {code_dir}")
+    provenance = execution_provenance(code_dir)
 
     py = find_scanlag_python()
     raw_dir = Path(cfg["raw_dir"]).resolve()
@@ -602,7 +605,7 @@ def run_scanlag_job(
             register_proc=register_proc,
         )
         _write_density_index_html(out_dir, exp_name)
-        return _collect_scanlag_summary(out_dir, is_density_only=True)
+        return dict(_collect_scanlag_summary(out_dir, is_density_only=True), **provenance)
 
     # Full ScanLag pipeline: density + segment + track + QC + export -> histograms -> interactive viewer
     # Passing --max-colonies 500 with stdin=DEVNULL writes density/ tables + PNGs without blocking on prompts.
@@ -683,7 +686,36 @@ def run_scanlag_job(
                 register_proc=register_proc,
             )
 
-    return _collect_scanlag_summary(out_dir, is_density_only=False)
+    return dict(_collect_scanlag_summary(out_dir, is_density_only=False), **provenance)
+
+
+def _checkout_root(path: str | Path) -> Path | None:
+    """Return the nearest folder at or above ``path`` that holds a ``.git`` entry."""
+    current = Path(path).resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def execution_provenance(code_path: str | Path) -> dict[str, str]:
+    """Read the branch and commit of the checkout a job runs from (pure Python, no ``git``)."""
+    root = _checkout_root(code_path)
+    info = git_head_info(root) if root is not None else {"branch": "", "commit": ""}
+    return {
+        "executed_code_root": str(root if root is not None else Path(code_path).resolve()),
+        "executed_branch": info["branch"],
+        "executed_commit": info["commit"],
+    }
+
+
+def _record_provenance(manifest: dict[str, Any], provenance: dict[str, str], manifest_path: Path) -> dict[str, Any]:
+    manifest = dict(manifest, **provenance)
+    try:
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return manifest
 
 
 def _scan_microscopy_raw(
@@ -761,6 +793,8 @@ def _run_microscopy_job(
 
     main_root = Path(__file__).resolve().parents[2]
     repo_root = Path(cfg.get("code_root") or main_root).resolve()
+    # Record what actually runs; the checkout may have moved since the job was queued.
+    provenance = execution_provenance(repo_root)
     use_gpu_worker = needs_gpu_env and gpu_py and (not has_local_omni or os.environ.get("MICROSCOPY_GPU_PYTHON"))
     if repo_root != main_root or use_gpu_worker:
         out_dir = Path(cfg["out_dir"]).resolve()
@@ -820,11 +854,12 @@ def _run_microscopy_job(
         manifest_path = out_dir / "onboarding_manifest.json"
         if not manifest_path.is_file():
             raise RuntimeError(f"{worker_label} worker finished without writing {manifest_path}")
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return _record_provenance(manifest, provenance, manifest_path)
 
     if progress_cb is not None:
         progress_cb(f"Running {', '.join(presets)}…")
-    return run_onboarding(
+    manifest = run_onboarding(
         cfg["raw_dir"],
         cfg["out_dir"],
         position_map=cfg.get("position_map"),
@@ -840,6 +875,7 @@ def _run_microscopy_job(
         progress_cb=progress_cb,
         cancel_event=cancel_event,
     )
+    return _record_provenance(manifest, provenance, Path(cfg["out_dir"]).resolve() / "onboarding_manifest.json")
 
 
 def list_scanlag_presets() -> list[dict[str, Any]]:

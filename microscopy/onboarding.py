@@ -462,6 +462,21 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
     return {"focus_scores": scores, "defocused_frames": monitor.defocused_frames}
 
 
+def effective_min_cell_area(
+    requested: int | None, masks_dir: str | Path | None, default: int = TrackerConfig.min_cell_area_px,
+) -> tuple[int, str]:
+    """Return ``(cutoff_px, source)`` for small-fragment merging.
+
+    User-supplied masks are used as given unless a cutoff was requested explicitly; ``0`` disables
+    merging. ``source`` is ``"explicit"``, ``"default"`` or ``"disabled_for_masks_dir"``.
+    """
+    if requested is not None:
+        return int(requested), "explicit"
+    if masks_dir:
+        return 0, "disabled_for_masks_dir"
+    return int(default), "default"
+
+
 def validate_model_options(
     pretrained_model: str | Path | None, min_cell_area_px: int | None,
 ) -> tuple[str | None, int | None]:
@@ -500,7 +515,7 @@ def _run_raw_viewer(ctx: dict[str, Any]) -> dict[str, Any]:
                     "structure_channel": structure,
                     "preset": "raw_viewer",
                     "pretrained_model": ctx.get("pretrained_model"),
-                    "min_cell_area_px": ctx.get("min_cell_area_px"),
+                    "min_cell_area_px": ctx.get("min_cell_area_px_effective", ctx.get("min_cell_area_px")),
                     **_cache_focus_metadata(sources, structure, len(finfo["frames"]), FocusMonitor(TrackerConfig())),
                 },
             )
@@ -631,8 +646,8 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
         pretrained_model if pretrained_model is not None else ctx.get("pretrained_model"),
         min_cell_area_px if min_cell_area_px is not None else ctx.get("min_cell_area_px"),
     )
-    if min_cell_area_px is not None:
-        tcfg = replace(tcfg, min_cell_area_px=min_cell_area_px)
+    effective_area, area_source = effective_min_cell_area(min_cell_area_px, masks_dir, tcfg.min_cell_area_px)
+    tcfg = replace(tcfg, min_cell_area_px=effective_area)
     use_omnipose = bool(ctx.get("use_omnipose", True))
     allow_fallback = bool(ctx.get("allow_threshold_fallback", False))
 
@@ -708,6 +723,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                             "preset": "founder_v2",
                             "pretrained_model": pretrained_model,
                             "min_cell_area_px": tcfg.min_cell_area_px,
+                            "min_cell_area_px_source": area_source,
                             "focus_scores": [],
                             "defocused_frames": [],
                             "segmentation_method": "none",
@@ -1028,6 +1044,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "preset": "founder_v2",
                         "pretrained_model": pretrained_model,
                         "min_cell_area_px": tcfg.min_cell_area_px,
+                        "min_cell_area_px_source": area_source,
                         **_cache_focus_metadata(sources, structure, n_frames, tracker.focus),
                         "segmentation_method": seg_method,
                     },
@@ -1060,6 +1077,8 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
         "segmentation_methods": segmentation_methods,
         "used_threshold_fallback": any(m == "threshold_fallback" for m in segmentation_methods.values()),
         "fallback_reasons": fallback_reasons,
+        "min_cell_area_px": tcfg.min_cell_area_px,
+        "min_cell_area_px_source": area_source,
     }
 
 
@@ -1146,8 +1165,8 @@ def run_onboarding(
     """Validate inputs, run chosen analysis preset(s), and initialize reviews.sqlite."""
     raw_root = Path(raw_dir).resolve()
     pretrained_model, min_cell_area_px = validate_model_options(pretrained_model, min_cell_area_px)
-    if min_cell_area_px is None:
-        min_cell_area_px = TrackerConfig.min_cell_area_px
+    # Keep the request separate: user-supplied masks skip merging unless a cutoff was requested.
+    effective_area, area_source = effective_min_cell_area(min_cell_area_px, masks_dir)
     dest = Path(out_dir).resolve()
     if dest == raw_root or dest.is_relative_to(raw_root):
         raise ValueError("Output directory must be outside the raw acquisition folder")
@@ -1191,6 +1210,7 @@ def run_onboarding(
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
             "pretrained_model": pretrained_model,
             "min_cell_area_px": min_cell_area_px,
+            "min_cell_area_px_effective": effective_area,
             "use_omnipose": use_omnipose,
             "allow_threshold_fallback": allow_threshold_fallback,
             "progress_cb": progress_cb,
@@ -1213,7 +1233,9 @@ def run_onboarding(
 
     manifest = {
         "pretrained_model": pretrained_model,
-        "min_cell_area_px": min_cell_area_px,
+        "min_cell_area_px": effective_area,
+        "min_cell_area_px_requested": min_cell_area_px,
+        "min_cell_area_px_source": area_source,
         "raw_root": str(raw_root),
         "out_dir": str(dest),
         "position_map": str(Path(position_map).resolve()) if position_map else None,

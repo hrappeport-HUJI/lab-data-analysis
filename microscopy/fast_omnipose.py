@@ -38,6 +38,10 @@ from microscopy.founder_tracker import (
 )
 from microscopy.gpu_lock import gpu_lock, gpu_lock_disabled
 
+# Network shape of bact_phase_omni (boundary-field Omnipose model, 2 input channels, 2D).
+# cellpose_omni sets these itself only when given model_type, so a custom file needs them spelled out.
+PRETRAINED_MODEL_ARCHITECTURE = {"omni": True, "nclasses": 3, "nchan": 2, "dim": 2, "net_avg": False}
+
 
 @dataclass(frozen=True)
 class TilePlacement:
@@ -448,7 +452,10 @@ class FastOmniposeRunner:
         if self.pretrained_model is None:
             self._model = models.CellposeModel(gpu=self.gpu, model_type=self.model_type)
         else:
-            self._model = models.CellposeModel(gpu=self.gpu, pretrained_model=str(self.pretrained_model))
+            # Without model_type, cellpose_omni leaves nclasses=None and fails computing nclasses + 1.
+            # Pass the bact_phase_omni architecture so fine-tuned copies of it load.
+            self._model = models.CellposeModel(gpu=self.gpu, **PRETRAINED_MODEL_ARCHITECTURE,
+                                               pretrained_model=str(self.pretrained_model))
         return time.perf_counter() - t0
 
     @_with_gpu_session

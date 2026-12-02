@@ -303,11 +303,17 @@ def compute_focus_score(phase_image: np.ndarray) -> float:
     return float(np.median(np.abs(ndi.laplace(sub / bg_med))))
 
 
-def merge_small_labels(labels: np.ndarray, min_area_px: int) -> np.ndarray:
-    """Merge subthreshold 4-connected components along their longest shared edge."""
+def merge_small_labels(labels: np.ndarray, min_area_px: int, *, drop_isolated: bool = True) -> np.ndarray:
+    """Merge subthreshold label fragments into the neighbor they touch most.
+
+    Fragments are 8-connected pieces of one label, so pixels of one bacterium that touch only
+    diagonally stay together. A fragment joins the touching cell with the longest shared edge
+    (diagonal contact counts when no edge is shared). Fragments touching no cell are segmentation
+    noise and are removed, unless ``drop_isolated=False`` keeps them.
+    """
     if min_area_px <= 1:
         return labels
-    components = connected_labels(labels, background=0, connectivity=1)
+    components = connected_labels(labels, background=0, connectivity=2)
     areas = np.bincount(components.ravel())
     small = np.flatnonzero((areas[1:] > 0) & (areas[1:] < min_area_px)) + 1
     if not small.size:
@@ -319,6 +325,8 @@ def merge_small_labels(labels: np.ndarray, min_area_px: int) -> np.ndarray:
     height, width = labels.shape
     cross = ndi.generate_binary_structure(2, 1)
     cross[1, 1] = False
+    ring = np.ones((3, 3), dtype=bool)
+    ring[1, 1] = False
     for cid in small[np.argsort(areas[small], kind="stable")]:
         if areas[cid] >= min_area_px:
             continue
@@ -328,20 +336,25 @@ def merge_small_labels(labels: np.ndarray, min_area_px: int) -> np.ndarray:
         patch = components[y, x]
         mask = patch == cid
         edges = ndi.convolve(mask.astype(np.uint8), cross, mode="constant")
-        boundary = (edges > 0) & ~mask & (patch > 0)
-        target = 0
-        if boundary.any():
-            neighbors, inverse = np.unique(patch[boundary], return_inverse=True)
-            shared = np.bincount(inverse, weights=edges[boundary])
-            # Prefer an established cell, then the longest contact and larger area.
-            best = max(range(len(neighbors)), key=lambda i: (
-                areas[neighbors[i]] >= min_area_px, shared[i], areas[neighbors[i]]
-            ))
-            target = neighbors[best]
-            ty, tx = boxes[target - 1]
-            boxes[target - 1] = (slice(min(ys.start, ty.start), max(ys.stop, ty.stop)),
-                                 slice(min(xs.start, tx.start), max(xs.stop, tx.stop)))
-            areas[target] += areas[cid]
+        touches = ndi.convolve(mask.astype(np.uint8), ring, mode="constant")
+        boundary = (touches > 0) & ~mask & (patch > 0)
+        if not boundary.any():
+            if drop_isolated:
+                patch[mask] = 0
+            continue
+        neighbors, inverse = np.unique(patch[boundary], return_inverse=True)
+        shared = np.bincount(inverse, weights=edges[boundary], minlength=len(neighbors))
+        corners = np.bincount(inverse, weights=touches[boundary], minlength=len(neighbors))
+        # Prefer an established cell, then the longest edge, any contact, and larger area.
+        best = max(range(len(neighbors)), key=lambda i: (
+            areas[neighbors[i]] >= min_area_px, shared[i], corners[i], areas[neighbors[i]]
+        ))
+        target = neighbors[best]
+        ty, tx = boxes[target - 1]
+        boxes[target - 1] = (slice(min(ys.start, ty.start), max(ys.stop, ty.stop)),
+                             slice(min(xs.start, tx.start), max(xs.stop, tx.stop)))
+        areas[target] += areas[cid]
+        areas[cid] = 0
         patch[mask] = target
     return originals[components]
 

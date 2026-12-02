@@ -1315,6 +1315,21 @@ checkboxes()[4].dispatchEvent(new MouseEvent("click", {shiftKey: true}));
 verify(selectedRows.size === 4 && range.value === "", "shift-click");
 click("bulk-apply");
 verify($("bulk-status").textContent.includes("4 positions"), "checked-only fill");
+click("bulk-none");
+range.value = "0-9";
+range.dispatchEvent(new Event("input"));
+verify(selectedRows.size === 10, "typed range selects");
+checkboxes()[20].click();
+verify(range.value === "" && selectedRows.size === 11, "row change clears range");
+fill("condition").value = "B";
+click("bulk-apply");
+verify(mapRows.filter(r => r.condition === "B").length === 11 &&
+       $("bulk-status").textContent.includes("(checked)"), "apply uses checked rows only");
+range.value = "1-3";
+range.dispatchEvent(new Event("input"));
+click("map-check-all");
+verify(range.value === "" && selectedRows.size === 33, "header change clears range");
+click("bulk-none");
 const chip = label => [...$("field-chips").children].find(b => b.textContent === "+ " + label);
 chip("Strain").click();
 verify(fill("strain") && !chip("Strain"), "quick add");
@@ -1446,7 +1461,13 @@ def test_folder_permissions_across_viewer_and_hub(tmp_path):
             assert request(path)[0] == 403, path
         assert request(base + "/position", cookie=both)[0] == 200
         assert request(users + "/Bob/access", "PATCH", {"read_public": True})[0] == 403
-        assert request(users + "/Bob/access", "PATCH", {"read_public": True}, both)[0] == 200
+        # An unlocked session alone cannot change a protected folder's privacy (H1).
+        status, _, data = request(users + "/Bob/access", "PATCH", {"read_public": True}, both)
+        assert (status, json.loads(data)["code"]) == (403, "current_password_required")
+        status, _, data = request(users + "/Bob/access", "PATCH", {"read_public": True, "current_password": "x"}, both)
+        assert (status, json.loads(data)["code"]) == (403, "current_password_invalid")
+        assert request(base + "/position")[0] == 403
+        assert request(users + "/Bob/access", "PATCH", {"read_public": True, "current_password": "bob"}, both)[0] == 200
         assert request(base + "/position")[0] == 200
         assert request(users + "/Bob/access", "PATCH", {"new_password": "new"}, both)[0] == 403
         locked = cookie(request(users + "/_all/lock", "POST", {}, both))
@@ -1521,8 +1542,10 @@ def test_fork_selection_viewers_and_worker(tmp_path, monkeypatch):
         (out / "onboarding_manifest.json").write_text('{"fork":true}')
 
     monkeypatch.setattr(experiment_types, "_run_subprocess", run)
-    assert experiment_types._run_microscopy_job(dict(code_root=str(fork), raw_dir=str(cache),
-                                                     out_dir=str(out), use_omnipose=False)) == {"fork": True}
+    result = experiment_types._run_microscopy_job(dict(code_root=str(fork), raw_dir=str(cache),
+                                                       out_dir=str(out), use_omnipose=False))
+    assert result == {"fork": True, "executed_code_root": str(fork), "executed_branch": "", "executed_commit": ""}
+    assert json.loads((out / "onboarding_manifest.json").read_text())["executed_code_root"] == str(fork)
 
 def test_existing_folder_migration_and_session_restart(tmp_path):
     import sqlite3
@@ -1537,15 +1560,548 @@ def test_existing_folder_migration_and_session_restart(tmp_path):
                                       body=dict(new_password="pw", read_public=False))
         assert status == 200
         grant = headers["Set-Cookie"].split(";")[0]
+        port = srv.server_port
+        assert grant.startswith(f"hub_unlocked_{port}=")
         with srv.hub.connect() as db:
             algorithm, iterations, salt, digest = db.execute(
                 "SELECT password_hash FROM users WHERE name='Orit'").fetchone()[0].split("$")
             assert algorithm == "pbkdf2_sha256" and int(iterations) >= 200_000
             assert len(bytes.fromhex(salt)) == 16 and len(bytes.fromhex(digest)) == 32
-    with listening(hub_dir=hub_dir, no_auth=True) as srv:
+    with listening(hub_dir=hub_dir, port=port, no_auth=True) as srv:
         _, _, data = http_req(srv.server_port, "/hub-api/users", headers={"Cookie": grant})
         assert json.loads(data)["unlocked_folders"] == ["orit"]
         with pytest.raises(ValueError, match="private folder"):
             srv.hub.update_user_access("Orit", current_password="pw", clear_password=True)
         srv.hub.update_user_access("Orit", current_password="pw", clear_password=True, read_public=True)
         assert not srv.hub.get_user_access("Orit")["has_password"]
+
+
+# ---------------- Regression tests for the review of 23f5dd3..fd90c38 ----------------
+
+def _fake_git_checkout(root, *, branch="feature/x", sha="0123456789abcdef0123456789abcdef01234567",
+                       packed=False, detached=False):
+    """Create a checkout whose .git/config would run a command if anyone ran git in it."""
+    (root / "microscopy/position_viewer").mkdir(parents=True, exist_ok=True)
+    git = root / ".git"
+    (git / "refs/heads").mkdir(parents=True, exist_ok=True)
+    if detached:
+        (git / "HEAD").write_text(sha + "\n")
+    else:
+        (git / "HEAD").write_text(f"ref: refs/heads/{branch}\n")
+        if packed:
+            (git / "packed-refs").write_text(
+                f"# pack-refs with: peeled fully-peeled sorted\n{sha} refs/heads/{branch}\n^{'f' * 40}\n")
+        else:
+            ref = git / "refs/heads" / branch
+            ref.parent.mkdir(parents=True, exist_ok=True)
+            ref.write_text(sha + "\n")
+    (git / "config").write_text(f"[core]\n\tfsmonitor = cmd /c echo pwned > {root / 'PWNED'}\n")
+    return root
+
+
+def test_code_sources_read_git_files_without_running_git(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+    from microscopy.position_viewer import hub as hub_module
+    from microscopy.position_viewer._gitinfo import git_head_info
+
+    def no_process(*args, **kwargs):
+        raise AssertionError("code-source discovery must not start processes")
+
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    monkeypatch.setattr(subprocess, "run", no_process)
+    forks = tmp_path / "forks"
+    loose = _fake_git_checkout(forks / "alice")
+    packed = _fake_git_checkout(forks / "bob", branch="dev", sha="ab" * 20, packed=True)
+    detached = _fake_git_checkout(forks / "carol", sha="cd" * 20, detached=True)
+    assert git_head_info(loose) == {"branch": "feature/x", "commit": "0123456"}
+    assert git_head_info(packed) == {"branch": "dev", "commit": "abababa"}
+    assert git_head_info(detached) == {"branch": "HEAD", "commit": "cdcdcdc"}
+    assert git_head_info(tmp_path) == {"branch": "", "commit": ""}
+
+    # A linked worktree: the .git file points at a gitdir whose refs live in commondir.
+    root = tmp_path / "microscopy_root"
+    worktree = root / "worktrees" / "main"
+    (worktree / "microscopy/position_viewer").mkdir(parents=True)
+    gitdir = loose / ".git" / "worktrees" / "main"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/feature/x\n")
+    (gitdir / "commondir").write_text("../..\n")
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert git_head_info(worktree) == {"branch": "feature/x", "commit": "0123456"}
+    traversal = _fake_git_checkout(forks / "dave")
+    (traversal / ".git" / "HEAD").write_text("ref: refs/../../../../secret\n")
+    assert git_head_info(traversal) == {"branch": "", "commit": ""}
+
+    monkeypatch.setenv("MICROSCOPY_CODE_ROOTS", str(forks))
+    monkeypatch.delenv(hub_module.ALLOWED_CODE_SOURCES_ENV, raising=False)
+    sources = hub_module.discover_code_sources(roots=[root])
+    by_path = {Path(s["path"]): s for s in sources}
+    assert sources[0]["id"] == "main" and sources[0]["is_default"] and sources[0]["label"] == "main"
+    fork = by_path[worktree.resolve()]
+    # A worktree folder named "main" must never look like production main.
+    assert (fork["id"], fork["label"], fork["owner_hint"]) != ("main", "main", "")
+    assert fork["label"] == "worktrees/main" and fork["owner_hint"] == "shared worktree"
+    assert fork["display"] == f"worktrees/main (feature/x @ 0123456) — {worktree.resolve()}"
+    assert by_path[loose.resolve()]["label"] == "forks/alice"
+    assert by_path[loose.resolve()]["id"].startswith("alice-")  # IDs stay stable for saved jobs
+    assert all(s["label"] != "main" for s in sources if not s["is_default"])
+    assert not any(p.exists() for p in forks.glob("*/PWNED"))
+
+    allowed = f"{by_path[packed.resolve()]['id']}; {loose}"
+    monkeypatch.setenv(hub_module.ALLOWED_CODE_SOURCES_ENV, allowed)
+    listed = {Path(s["path"]) for s in hub_module.discover_code_sources(roots=[root])}
+    assert listed == {Path(sources[0]["path"]), packed.resolve(), loose.resolve()}
+
+
+def test_access_changes_need_current_password_and_names_are_normalized(tmp_path):
+    from microscopy.position_viewer import hub as hub_module
+
+    hub = hub_module.HubManager(tmp_path / "hub")
+    try:
+        hub.create_user("Bob", "pw", read_public=False)
+        for change in ({"read_public": True}, {"new_password": "x"}, {"clear_password": True, "read_public": True}):
+            with pytest.raises(PermissionError, match="current password"):
+                hub.update_user_access("Bob", **change)
+            with pytest.raises(PermissionError, match="incorrect"):
+                hub.update_user_access("Bob", current_password="nope", **change)
+        assert hub.get_user_access("bob") == dict(name="Bob", has_password=True, read_public=False)
+        assert hub.update_user_access("Bob", current_password="pw", read_public=True)["read_public"]
+        hub.create_user("Open")
+        assert hub.update_user_access("Open", new_password="z")["has_password"]
+
+        # Hashing happens before the lock; the write refuses a password that changed meanwhile.
+        events = []
+        real_hash = hub_module._password_hash
+
+        def recording_hash(*args, **kwargs):
+            events.append("hash")
+            return real_hash(*args, **kwargs)
+
+        class Lock:
+            def __init__(self, action=None):
+                self.action = action
+
+            def __enter__(self):
+                events.append("lock")
+                if self.action:
+                    self.action()
+
+            def __exit__(self, *exc):
+                return False
+
+        hub_module._password_hash = recording_hash
+        try:
+            hub.update_user_access("Bob", current_password="pw", new_password="pw2", mutation_lock=Lock())
+            assert events == ["hash", "hash", "lock"]
+
+            def concurrent_change():
+                with hub.connect() as db:
+                    db.execute("UPDATE users SET password_hash=? WHERE name='Bob'", (real_hash("other"),))
+
+            with pytest.raises(PermissionError, match="changed while saving"):
+                hub.update_user_access("Bob", current_password="pw2", read_public=False,
+                                       mutation_lock=Lock(concurrent_change))
+        finally:
+            hub_module._password_hash = real_hash
+        assert hub.verify_user_password("Bob", "other")
+
+        # Look-alike names normalize to the existing folder instead of creating a bypass.
+        for lookalike in ("Ha​gai", "‮Hagai", "Hagai\x00", " Hagai\t", "﻿HAGAI"):
+            assert hub.owner_name(lookalike).lower() == "hagai"
+            with pytest.raises(ValueError, match="already exists"):
+                hub.create_user(lookalike)
+        for collision in ("hagai!", "hagai?", "HAGAI."):
+            with pytest.raises(ValueError, match="too similar"):
+                hub.create_user(collision)
+            with pytest.raises(ValueError, match="too similar"), hub.connect(immediate=True) as db:
+                hub._ensure_user_in_db(db, collision)
+        with pytest.raises(ValueError, match="Enter a folder name"):
+            hub.create_user("​‌⁠")
+        assert hub.create_user("Zoë‍")["name"] == "Zoë"
+        assert sorted(u["name"] for u in hub.list_users()) == ["Bob", "Hagai", "Open", "Zoë"]
+        assert sorted(p.name for p in hub.users_dir.iterdir()) == ["bob", "hagai", "open", "zo"]
+    finally:
+        hub.close()
+
+
+def test_unlock_grants_are_port_scoped_expiring_and_rate_limited(tmp_path):
+    import base64
+
+    with listening(hub_dir=tmp_path / "hub", no_auth=True) as srv:
+        port = srv.server_port
+        srv.hub.create_user("Bob", "pw", read_public=False)
+        srv.hub.create_user("Carol", "c", read_public=False)
+
+        def post(path, body, cookie=""):
+            return http_req(port, path, method="POST", body=body, headers={"Cookie": cookie})
+
+        def unlocked(cookie):
+            return json.loads(http_req(port, "/hub-api/users", headers={"Cookie": cookie})[2])["unlocked_folders"]
+
+        status, headers, _ = post("/hub-api/users/Bob/unlock", {"password": "pw"})
+        set_cookie = headers["Set-Cookie"]
+        assert status == 200 and set_cookie.startswith(f"hub_unlocked_{port}=")
+        for attribute in ("HttpOnly", "SameSite=Lax", "Path=/", f"Max-Age={viewer.UNLOCK_COOKIE_TTL_S}"):
+            assert attribute in set_cookie
+        name, value = set_cookie.split(";")[0].split("=", 1)
+        payload = value.split(".")[0]
+        grant = json.loads(base64.urlsafe_b64decode(payload))
+        assert (grant["v"], grant["port"], grant["folders"]) == (2, port, ["bob"])
+        assert 0 < grant["exp"] - time.time() <= viewer.UNLOCK_COOKIE_TTL_S
+        assert unlocked(f"{name}={value}") == ["bob"]
+        assert unlocked(f"hub_unlocked={value}") == []  # Unscoped name from older releases.
+        assert unlocked(f"hub_unlocked_{port + 1}={value}") == []
+
+        handler = viewer.Handler.__new__(viewer.Handler)
+        handler.server = srv
+
+        def forged(**changes):
+            claims = dict(grant, **changes)
+            data = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+            return f"{name}={data}.{handler._signature(data, claims['folders'])}"
+
+        assert unlocked(forged()) == ["bob"]  # The forging helper signs like the server.
+        assert unlocked(forged(exp=int(time.time()) - 1)) == []
+        assert unlocked(forged(port=port + 1)) == []
+        assert unlocked(forged(v=1)) == []
+        assert unlocked(forged(exp="never")) == []
+
+        locked = post(f"/hub-api/users/_all/lock", {}, f"{name}={value}")[1]["Set-Cookie"]
+        assert locked.startswith(f"hub_unlocked_{port}=;") and "Max-Age=0" in locked
+        source = post("/hub-api/code-sources/select", {"id": "main"})[1]["Set-Cookie"]
+        assert source.startswith(f"hub_code_source_{port}=main;")
+
+        # Wrong passwords are limited per client and folder; success clears the count.
+        for _ in range(viewer.UNLOCK_MAX_FAILURES - 1):
+            assert post("/hub-api/users/Bob/unlock", {"password": "bad"})[0] == 403
+        assert post("/hub-api/users/Bob/unlock", {"password": "pw"})[0] == 200
+        for _ in range(viewer.UNLOCK_MAX_FAILURES):
+            assert post("/hub-api/users/Bob/unlock", {"password": "bad"})[0] == 403
+        status, headers, data = post("/hub-api/users/Bob/unlock", {"password": "pw"})
+        assert status == 429 and 1 <= int(headers["Retry-After"]) <= viewer.UNLOCK_FAILURE_WINDOW_S
+        body = json.loads(data)
+        assert body["code"] == "too_many_attempts" and "try again" in body["error"]
+        assert post("/hub-api/users/Carol/unlock", {"password": "c"})[0] == 200
+        with srv._unlock_failures_lock:
+            for key, stamps in srv._unlock_failures.items():
+                srv._unlock_failures[key] = [t - viewer.UNLOCK_FAILURE_WINDOW_S - 1 for t in stamps]
+        assert post("/hub-api/users/Bob/unlock", {"password": "pw"})[0] == 200
+
+
+def test_slow_hub_work_runs_outside_folder_locks(tmp_path, monkeypatch):
+    import threading
+
+    cache = tmp_path / "cache"
+    _make_cache(cache)
+    with listening(cache, hub_dir=tmp_path / "hub", default_name="Trial", no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        assert not hasattr(srv, "folder_write_lock")
+        entered, release = threading.Event(), threading.Event()
+        real_scan = srv.hub.scan_raw
+
+        def slow_scan(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return {"ok": True}
+
+        monkeypatch.setattr(srv.hub, "scan_raw", slow_scan)
+        result = {}
+        scan = Thread(target=lambda: result.setdefault("scan", http_req(
+            port, "/hub-api/scan", method="POST", body={"raw_dir": str(tmp_path)})))
+        scan.start()
+        try:
+            assert entered.wait(5)
+            started = time.monotonic()
+            assert http_req(port, "/hub-api/experiments/trial", method="PATCH", body={"name": "Renamed"})[0] == 200
+            assert http_req(port, "/hub-api/users", method="POST", body={"name": "Dana"})[0] == 201
+            assert time.monotonic() - started < 5
+        finally:
+            release.set()
+            scan.join(10)
+        assert result["scan"][0] == 200
+
+        # The permission check repeats inside the insert transaction, after the slow scan.
+        raw = _make_raw_experiment(tmp_path / "raw")
+
+        def scan_then_protect(*args, **kwargs):
+            srv.hub.update_user_access("Dana", new_password="late")
+            return real_scan(*args, **kwargs)
+
+        monkeypatch.setattr(srv.hub, "scan_raw", scan_then_protect)
+        monkeypatch.setattr(srv.hub._queue, "put", lambda item: None)
+        status, _, data = http_req(port, "/hub-api/experiments", method="POST",
+                                   body=dict(name="Race", owner="Dana", raw_dir=str(raw), frame_interval_s=300))
+        assert status == 403 and "Dana" in json.loads(data)["error"]
+        assert not [e for e in srv.hub.list_experiments() if e["name"] == "Race"]
+
+
+def test_fork_explorer_validates_mode_reuses_focus_and_bounds_processes(tmp_path, monkeypatch):
+    import subprocess
+    import threading
+    from pathlib import Path
+
+    fork = tmp_path / "forks" / "alice"
+    module = fork / "microscopy/position_viewer"
+    module.mkdir(parents=True)
+    (module / "helper.py").write_text("VERSION = 1\n")
+    (module / "explorer.py").write_text(
+        "from pathlib import Path\n"
+        "def build_explorer_bundle(**kw):\n"
+        "    return dict(mode=kw['review_mode'], version=Path(__file__).with_name('helper.py').read_text(),\n"
+        "                focus={p: [t.get('defocused_frames'), t.get('focus_scores')]\n"
+        "                       for p, t in kw['tracking_by_pos'].items()})\n")
+    monkeypatch.setenv("MICROSCOPY_CODE_ROOTS", str(tmp_path / "forks"))
+    cache = tmp_path / "cache"
+    _make_cache(cache)
+    sharp = np.random.default_rng(3).integers(100, 200, (32, 32), dtype=np.uint16)
+    np.save(cache / "0" / "Phase-512.npy", np.stack([sharp, np.full_like(sharp, 150)]))
+
+    calls = []
+    active = {"now": 0, "max": 0}
+    guard = threading.Lock()
+    real_run = subprocess.run
+
+    def counting_run(*args, **kwargs):
+        with guard:
+            calls.append(1)
+            active["now"] += 1
+            active["max"] = max(active["max"], active["now"])
+        try:
+            time.sleep(0.2)
+            return real_run(*args, **kwargs)
+        finally:
+            with guard:
+                active["now"] -= 1
+
+    monkeypatch.setattr(subprocess, "run", counting_run)
+    with listening(cache, hub_dir=tmp_path / "hub", default_name="Trial", no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        sources = json.loads(http_req(port, "/hub-api/code-sources?refresh=1")[2])["sources"]
+        source = next(s for s in sources if Path(s["path"]) == fork.resolve())
+        cookie = http_req(port, "/hub-api/code-sources/select", method="POST",
+                          body={"id": source["id"]})[1]["Set-Cookie"].split(";")[0]
+        url = "/exp/trial/position-data/explorer?mode="
+        status, _, data = http_req(port, url + "bogus", headers={"Cookie": cookie})
+        assert status == 400 and b"mode" in data and not calls
+        bundle = json.loads(http_req(port, url + "raw", headers={"Cookie": cookie})[2])
+        frames, scores = bundle["focus"]["0"]
+        assert frames == [1] and len(scores) == 2  # Injected from the parent's cached focus QC.
+        assert bundle["version"] == "VERSION = 1\n" and len(calls) == 1
+        assert json.loads(http_req(port, url + "raw", headers={"Cookie": cookie})[2]) == bundle
+        assert len(calls) == 1
+        (module / "helper.py").write_text("VERSION = 22\n")  # Editing any viewer module invalidates.
+        assert json.loads(http_req(port, url + "raw", headers={"Cookie": cookie})[2])["version"] == "VERSION = 22\n"
+        assert len(calls) == 2
+
+        dataset = srv.get_dataset("trial")
+        errors = []
+
+        def load(i):
+            try:
+                dataset.fork_explorer(dict(source, id=f"parallel-{i}"), "raw", exp_id="trial")
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        workers = [Thread(target=load, args=(i,)) for i in range(5)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(60)
+        assert not errors and len(calls) == 7 and active["max"] <= 2
+
+
+def test_public_tiles_stay_cacheable_and_private_tiles_do_not(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    _make_cache(cache)
+    with listening(cache, hub_dir=tmp_path / "hub", default_name="Trial", no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        tile = "/exp/trial/position-data/zoom?pos=0&f=0&x=0&y=0&n=2"
+        status, headers, _ = http_req(port, tile)
+        assert status == 200 and headers["Cache-Control"] == "private, max-age=86400"
+        assert http_req(port, "/exp/trial/position-data/meta?pos=0")[1]["Cache-Control"] == "no-store"
+
+        connections = []
+        real_connect = srv.hub.connect
+
+        def counting_connect(*args, **kwargs):
+            connections.append(1)
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(srv.hub, "connect", counting_connect)
+        srv.hub.invalidate_access_cache()
+        for _ in range(6):
+            assert http_req(port, tile)[0] == 200
+        assert len(connections) <= 1  # One snapshot serves every tile inside the TTL.
+        monkeypatch.setattr(srv.hub, "connect", real_connect)
+
+        status, headers, _ = http_req(port, "/hub-api/users/Hagai/access", method="PATCH",
+                                      body={"new_password": "pw", "read_public": False})
+        cookie = headers["Set-Cookie"].split(";")[0]
+        assert http_req(port, tile)[0] == 403  # Invalidated at once, not after the TTL.
+        status, headers, _ = http_req(port, tile, headers={"Cookie": cookie})
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        status, headers, _ = http_req(port, "/hub-api/users/Hagai/access", method="PATCH", headers={"Cookie": cookie},
+                                      body={"current_password": "pw", "read_public": True})
+        assert status == 200
+        assert http_req(port, tile)[1]["Cache-Control"] == "private, max-age=86400"
+
+
+def test_browse_and_inputs_cannot_reach_private_hub_folders(tmp_path, monkeypatch):
+    from urllib.parse import quote
+
+    hub_dir = tmp_path / "hub"
+    with listening(hub_dir=hub_dir, no_auth=True) as srv:
+        port = srv.server_port
+        srv.hub.create_user("Bob", "pw", read_public=False)
+        bob_raw = _make_raw_experiment(srv.hub.users_dir / "bob" / "raw")
+
+        def browse(path, cookie=""):
+            return http_req(port, "/hub-api/browse?path=" + quote(str(path)), headers={"Cookie": cookie})
+
+        status, _, data = browse(hub_dir)
+        listing = json.loads(data)
+        assert status == 200 and "users" not in {d["name"] for d in listing["dirs"]}
+        assert "experiments" in {d["name"] for d in listing["dirs"]}
+        assert not {"hub.sqlite", ".hub_session_secret"} & {f["name"] for f in listing["files"]}
+        for path in (srv.hub.users_dir, srv.hub.users_dir / "bob", bob_raw, srv.hub.users_dir / "hagai"):
+            assert browse(path)[0] == 403, path
+        assert browse(tmp_path)[0] == 200
+
+        monkeypatch.setattr(srv.hub._queue, "put", lambda item: None)
+        steal = dict(name="Steal", owner="Eve", raw_dir=str(bob_raw), frame_interval_s=300)
+        status, _, data = http_req(port, "/hub-api/experiments", method="POST", body=steal)
+        assert status == 403 and "private Hub folder" in json.loads(data)["error"]
+        masks = srv.hub.users_dir / "bob" / "masks"
+        masks.mkdir()
+        outside = _make_raw_experiment(tmp_path / "raw")
+        status, _, data = http_req(port, "/hub-api/experiments", method="POST",
+                                   body=dict(steal, raw_dir=str(outside), masks_dir=str(masks)))
+        assert status == 403 and "private Hub folder" in json.loads(data)["error"]
+        assert http_req(port, "/hub-api/scan", method="POST", body={"raw_dir": str(bob_raw)})[0] == 403
+
+        cookie = http_req(port, "/hub-api/users/Bob/unlock", method="POST",
+                          body={"password": "pw"})[1]["Set-Cookie"].split(";")[0]
+        session = {"Cookie": cookie}
+        assert http_req(port, "/hub-api/scan", method="POST", body={"raw_dir": str(bob_raw)}, headers=session)[0] == 200
+        status, _, data = http_req(port, "/hub-api/experiments", method="POST", headers=session,
+                                   body=dict(steal, owner="Bob"))
+        assert status == 201, data
+
+        # Registered results of private folders are protected wherever they live.
+        bob_cache = tmp_path / "bob_cache"
+        _make_cache(bob_cache)
+        srv.hub.register_existing("bob-old", name="Old", owner="Bob", cache_dirs=[bob_cache])
+        assert bob_cache.resolve() in srv.hub.private_roots()
+        assert srv.hub.private_roots(["bob"]) == []
+        status, _, _ = http_req(port, "/hub-api/experiments", method="POST",
+                                body=dict(steal, raw_dir=str(bob_cache)))
+        assert status == 403
+
+
+def test_retry_keeps_original_code_source_and_records_executed_commit(tmp_path, monkeypatch):
+    from pathlib import Path
+    from microscopy.position_viewer import experiment_types
+
+    sha = "fe" * 20
+    fork = _fake_git_checkout(tmp_path / "forks" / "alice", branch="exp", sha=sha)
+    monkeypatch.setenv("MICROSCOPY_CODE_ROOTS", str(tmp_path / "forks"))
+
+    def run(cmd, *, cwd, env, **kwargs):
+        assert Path(cwd) == fork.resolve()
+        out = Path(cmd[cmd.index("--out-dir") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "onboarding_manifest.json").write_text(json.dumps(
+            {"primary_cache_dir": str(out / "cache"), "reviews_db": str(out / "reviews.sqlite"), "results": {}}))
+
+    monkeypatch.setattr(experiment_types, "_run_subprocess", run)
+    with listening(hub_dir=tmp_path / "hub", no_auth=True) as srv:
+        port = srv.server_port
+        hub = srv.hub
+        monkeypatch.setattr(hub._queue, "put", lambda item: None)
+        ident = next(s["id"] for s in hub.code_sources(refresh=True) if Path(s["path"]) == fork.resolve())
+        exp = hub.create_experiment(dict(name="Fork", raw_dir=str(_make_raw_experiment(tmp_path / "raw")),
+                                         frame_interval_s=300, use_omnipose=False, code_source=ident))
+
+        def failed():
+            with hub.connect() as db:
+                db.execute("UPDATE experiments SET status='failed' WHERE id=?", (exp["id"],))
+
+        retry = f"/hub-api/experiments/{exp['id']}/retry"
+        failed()
+        # No body and no fork cookie: the original fork is kept (it used to switch to the active main).
+        status, _, data = http_req(port, retry, method="POST")
+        assert status == 200 and json.loads(data)["code_source"] == ident
+        failed()
+        assert json.loads(http_req(port, retry, method="POST", body={})[2])["code_source"] == ident
+        failed()
+        assert json.loads(http_req(port, retry, method="POST", body={"code_source": "main"})[2])["code_source"] == "main"
+        failed()
+        assert hub.retry_experiment(exp["id"])["code_source"] == "main"
+        failed()
+        assert hub.retry_experiment(exp["id"], ident)["code_source"] == ident
+
+        # The job records the checkout it actually ran, read when it starts.
+        with hub.connect() as db:
+            row = db.execute("SELECT run_id, job_config FROM experiments WHERE id=?", (exp["id"],)).fetchone()
+        assert json.loads(row["job_config"])["code_commit"] == sha[:7]
+        (fork / ".git/refs/heads/exp").write_text("ba" * 20 + "\n")  # The fork moved after queueing.
+        hub._run_job(exp["id"], row["run_id"])
+        done = hub.get_experiment(exp["id"])
+        assert done["status"] == "ready", done["error"]
+        assert done["summary"]["executed_branch"] == "exp"
+        assert done["summary"]["executed_commit"] == "bababab"
+        assert done["summary"]["executed_code_root"] == str(fork.resolve())
+        manifest = json.loads((Path(done["out_dir"]) / "onboarding_manifest.json").read_text())
+        assert manifest["executed_commit"] == "bababab"
+
+        with hub.connect() as db:
+            cfg = dict(json.loads(row["job_config"]), code_source="vanished-1234")
+            db.execute("UPDATE experiments SET job_config=? WHERE id=?", (json.dumps(cfg), exp["id"]))
+        failed()
+        status, _, data = http_req(port, retry, method="POST")
+        assert status == 400 and "no longer available" in json.loads(data)["error"]
+
+
+def test_scanlag_code_dir_override_only_for_forks(tmp_path, monkeypatch):
+    import re
+    import sys
+    from microscopy.position_viewer import experiment_types as et
+
+    env_dir = tmp_path / "env_scanlag"
+    (env_dir / "scripts").mkdir(parents=True)
+    monkeypatch.setenv("SCANLAG_CODE_DIR", str(env_dir))
+    fork = _fake_git_checkout(tmp_path / "fork", branch="scan", sha="12" * 20)
+    (fork / "scanlag").mkdir()
+    cfg = dict(code_root=str(fork), raw_dir=str(tmp_path), out_dir=str(tmp_path / "out"))
+    for main_cfg in (dict(cfg, code_source="main"), cfg):
+        with pytest.raises(FileNotFoundError, match=re.escape(str(env_dir.resolve()))):
+            et.run_scanlag_job(main_cfg)
+    with pytest.raises(FileNotFoundError, match=re.escape(str(fork / "scanlag"))):
+        et.run_scanlag_job(dict(cfg, code_source="alice-1234"))
+
+    (fork / "scanlag" / "scripts").mkdir()
+    (fork / "scanlag" / "scripts" / "scanlag_pipeline.py").write_text("")
+    monkeypatch.setattr(et, "find_scanlag_python", lambda: sys.executable)
+    monkeypatch.setattr(et, "_run_subprocess", lambda cmd, **kwargs: None)
+    monkeypatch.setattr(et, "_write_density_index_html", lambda *args: None)
+    monkeypatch.setattr(et, "_collect_scanlag_summary", lambda out, is_density_only: {"n_plates": 1})
+    summary = et.run_scanlag_job(dict(cfg, code_source="alice-1234", presets=["scanlag_density_only"]))
+    assert summary == {"n_plates": 1, "executed_code_root": str(fork.resolve()),
+                       "executed_branch": "scan", "executed_commit": "1212121"}
+
+
+def test_explorer_labels_without_condition_or_strain():
+    from microscopy.position_viewer.explorer import UNLABELED, build_explorer_bundle
+
+    tracking = {p: {"records": [{"founder_id": "3"}]} for p in ("1", "2")}
+    blank = build_explorer_bundle([dict(pos="1"), dict(pos="2")], tracking)
+    assert blank["data"]["_label"] == ["Pos 1 · #3", "Pos 2 · #3"]
+    assert not {"condition", "strain"} & set(blank["spec"]["columns"])
+    assert all("" not in column.get("order", []) for column in blank["spec"]["columns"].values())
+
+    mixed = build_explorer_bundle([dict(pos="1", condition="LB"), dict(pos="2")], tracking)
+    column = mixed["spec"]["columns"]["condition"]
+    assert column["order"] == ["LB", UNLABELED] and "" not in column["colors"]
+    assert mixed["data"]["condition"] == ["LB", UNLABELED]
+    assert mixed["data"]["_label"] == ["LB · Pos 1 · #3", "Pos 2 · #3"]

@@ -21,6 +21,8 @@ OUTCOME_MAP = {
     "not_assessed": "not assessed",
 }
 
+UNLABELED = "Unlabeled"
+
 OUTCOME_ORDER = [
     "division",
     "probably dead (PI)",
@@ -407,7 +409,7 @@ def build_explorer_bundle(
             ev_frame = record_event_frame(active, outcome)
             founder_id = str(rec.get("founder_id") if rec.get("founder_id") is not None else idx)
             row_id = f"{pos}:{idx}"
-            label_text = f"{strain or condition} · {pos_short} · #{founder_id}"
+            label_text = " · ".join(part for part in (strain or condition, pos_short, f"#{founder_id}") if part)
 
             div_frame = _int_or_none(active.get("division_frame"))
             last_single = _int_or_none(active.get("last_single_frame"))
@@ -537,9 +539,13 @@ def build_explorer_bundle(
     for key in ("condition", "strain"):
         if key == "strain" and not distinct_strain:
             continue
-        values = _order_values([r[key] for r in rows])
-        if not any(values):
+        if not any(r[key] for r in rows):
             continue
+        # Positions without this label join an explicit category instead of a blank "" one.
+        for r in rows:
+            if not r[key]:
+                r[key] = UNLABELED
+        values = _order_values([r[key] for r in rows])
         columns[key] = {
             "kind": "category", "label": key.title(), "short": key, "order": values,
             "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(values)},

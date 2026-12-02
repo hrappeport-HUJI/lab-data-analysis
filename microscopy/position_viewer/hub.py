@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 import ctypes
 import hashlib
 import hmac
-from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 import io
 import json
 import os
@@ -20,11 +19,13 @@ import string
 import threading
 import time
 from typing import Any
+import unicodedata
 
 from ..onboarding import list_presets
 from ..review_report import compute_review_report, _collect_from_cache, render_markdown_report
 from ..storage import utc
 from ._format import natural_key
+from ._gitinfo import git_head_info
 from .experiment_types import (
     _collect_scanlag_summary,
     get_experiment_type,
@@ -51,6 +52,27 @@ def _slugify(text: str) -> str:
     return "experiment"
 
 
+_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+_ASCII_FOLD = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+ACCESS_CACHE_TTL_S = 2.0
+
+
+def fold_name(name: str) -> str:
+    """Case-fold a folder name like SQLite's NOCASE collation and lower() (ASCII only)."""
+    return str(name).translate(_ASCII_FOLD)
+
+
+def _normalize_user_name(name) -> str:
+    """Normalize a folder name and strip zero-width, bidi and control characters.
+
+    Without this, ``"Ha\\u200bgai"`` would look like ``Hagai`` but be a separate, unprotected folder.
+    """
+    text = unicodedata.normalize("NFKC", str(name or ""))
+    kept = (" " if ch.isspace() else ch for ch in text
+            if ch.isspace() or unicodedata.category(ch) not in _INVISIBLE_CATEGORIES)
+    return " ".join("".join(kept).split())[:64].strip()
+
+
 def _password_hash(password, salt=None, iterations=240_000):
     if not isinstance(password, str):
         raise ValueError("Password must be text")
@@ -68,52 +90,89 @@ def _matches(encoded, password):
     )
 
 
-def _git_info(path, *args):
-    try:
-        command = ["git", "-c", f"safe.directory={path.as_posix()}", "-C", str(path), *args]
-        with Popen(command, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
-                   text=True, errors="replace") as proc:
-            try:
-                output, _ = proc.communicate(timeout=2)
-            except TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                return ""
-            return output.strip() if proc.returncode == 0 else ""
-    except OSError:
-        return ""
+CODE_SOURCE_ROOTS = ("D:/microscopy", "E:/microscopy")
+ALLOWED_CODE_SOURCES_ENV = "MICROSCOPY_ALLOWED_CODE_SOURCES"
 
 
-def discover_code_sources():
+def _split_env_list(value):
+    return [item.strip() for item in re.split(r"[;,]", value or "") if item.strip()]
+
+
+def _code_source_id(path):
+    # Keep IDs stable across releases: saved job configs refer to them.
+    name = path.parent.name if path.name == "lab-data-analysis" else path.name
+    return _slugify(name) + "-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:8]
+
+
+def _code_source_label(path):
+    """Label a fork as ``<parent>/<folder>`` so it can never read as production ``main``."""
+    return f"{path.parent.name or path.drive or '?'}/{path.name}"
+
+
+def _code_source_owner_hint(path):
+    if path.name == "lab-data-analysis" and path.parent.parent.name == "users":
+        return path.parent.name
+    if path.parent.name == "worktrees":
+        return "shared worktree"
+    return path.parent.name
+
+
+def discover_code_sources(*, roots=CODE_SOURCE_ROOTS):
+    """List the production checkout and discovered fork checkouts.
+
+    Branch and commit come from ``.git`` files read in Python. Running ``git`` in a fork would
+    execute that fork's ``.git/config`` (for example ``core.fsmonitor``) as the Hub account.
+    When ``MICROSCOPY_ALLOWED_CODE_SOURCES`` lists paths or IDs, only those forks are offered.
+    """
     main = Path(__file__).resolve().parents[2]
+    allowed = _split_env_list(os.environ.get(ALLOWED_CODE_SOURCES_ENV))
     candidates = [main]
-    for drive in ("D:/microscopy", "E:/microscopy"):
-        candidates.extend(Path(drive).glob("users/*/lab-data-analysis"))
-        candidates.extend(Path(drive).glob("worktrees/*"))
+    for drive in roots:
+        candidates.extend(sorted(Path(drive).glob("users/*/lab-data-analysis")))
+        candidates.extend(sorted(Path(drive).glob("worktrees/*")))
     for item in os.environ.get("MICROSCOPY_CODE_ROOTS", "").split(os.pathsep):
-        if item:
-            root = Path(item)
+        if item.strip():
+            root = Path(item.strip())
             candidates.append(root)
-            candidates.extend(root.glob("*"))
-            candidates.extend(root.glob("*/lab-data-analysis"))
+            candidates.extend(sorted(root.glob("*")))
+            candidates.extend(sorted(root.glob("*/lab-data-analysis")))
+    allowed_paths = set()
+    for item in allowed:
+        path = Path(item)
+        if path.is_absolute():
+            candidates.append(path)
+            try:
+                allowed_paths.add(path.resolve())
+            except OSError:
+                continue
     sources = []
     seen = set()
     for path in candidates:
-        if not (path / "microscopy/position_viewer").is_dir():
+        try:
+            if not (path / "microscopy/position_viewer").is_dir():
+                continue
+            path = path.resolve()
+        except OSError:
             continue
-        path = path.resolve()
         if path in seen:
             continue
         seen.add(path)
-        label = path.parent.name if path.name == "lab-data-analysis" else path.name
-        ident = "main" if path == main else _slugify(label) + "-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:8]
-
+        is_main = path == main
+        ident = "main" if is_main else _code_source_id(path)
+        if allowed and not is_main and path not in allowed_paths and ident not in allowed:
+            continue
+        label = "main" if is_main else _code_source_label(path)
+        head = git_head_info(path)
+        branch, commit = head["branch"], head["commit"]
         sources.append({
-            "id": ident, "label": "main" if path == main else label, "path": str(path),
-            "branch": _git_info(path, "rev-parse", "--abbrev-ref", "HEAD"),
-            "commit": _git_info(path, "rev-parse", "--short", "HEAD"),
-            "dirty": bool(_git_info(path, "status", "--porcelain")),
-            "is_default": path == main,
+            "id": ident,
+            "label": label,
+            "path": str(path),
+            "owner_hint": "" if is_main else _code_source_owner_hint(path),
+            "branch": branch,
+            "commit": commit,
+            "display": f"{label} ({branch or 'unknown branch'} @ {commit or 'unknown commit'}) — {path}",
+            "is_default": is_main,
         })
     return sources
 
@@ -231,8 +290,40 @@ def _build_breadcrumbs(target: Path) -> list[dict[str, str]]:
     return crumbs
 
 
-def browse_directories(path_str: str | None = None, *, refresh: bool = False) -> dict[str, Any]:
-    """Read-only file browser for selecting a raw acquisition or masks directory."""
+def _inside_any(path: Path, roots) -> bool:
+    for root in roots:
+        try:
+            if path == root or path.is_relative_to(root):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def browse_directories(
+    path_str: str | None = None,
+    *,
+    refresh: bool = False,
+    blocked_roots=(),
+    hidden_files=None,
+) -> dict[str, Any]:
+    """Read-only file browser for selecting a raw acquisition or masks directory.
+
+    ``blocked_roots`` are hidden from listings and refused as browse targets (the Hub passes its
+    ``users`` folder). ``hidden_files`` maps a folder to file names to leave out of its listing.
+    """
+    blocked = []
+    for root in blocked_roots or ():
+        try:
+            blocked.append(Path(root).resolve())
+        except OSError:
+            continue
+    hidden = {}
+    for folder, names in (hidden_files or {}).items():
+        try:
+            hidden[Path(folder).resolve()] = {fold_name(n) for n in names}
+        except OSError:
+            continue
     raw = (path_str or "").strip()
     drives = _list_windows_drives(refresh=refresh)
     shortcuts = _quick_shortcuts()
@@ -253,8 +344,11 @@ def browse_directories(path_str: str | None = None, *, refresh: bool = False) ->
             "has_metadata": False,
         }
     target = _validate_local_path(raw)
+    if _inside_any(target, blocked):
+        raise PermissionError("Hub user folders cannot be browsed; open experiments from the Hub instead")
     if not target.exists() or not target.is_dir():
         raise FileNotFoundError(f"Folder not found: {target}")
+    hidden_here = hidden.get(target, set())
 
     dirs = []
     files = []
@@ -272,8 +366,12 @@ def browse_directories(path_str: str | None = None, *, refresh: bool = False) ->
             name = child.name
             if name in {"$RECYCLE.BIN", "System Volume Information", "Recovery"}:
                 continue
+            if fold_name(name) in hidden_here:
+                continue
             if child.is_dir():
                 if name.startswith("."):
+                    continue
+                if blocked and _inside_any(child.resolve(), blocked):
                     continue
                 is_pos = bool(re.fullmatch(r"Pos\d+", name, flags=re.IGNORECASE))
                 if is_pos:
@@ -408,6 +506,10 @@ class HubManager:
         self._closed = False
         self._sources = (0, [])
         self._sources_lock = threading.Lock()
+        # Image tiles check folder access on every request; cache owners and access briefly.
+        self._access_lock = threading.Lock()
+        self._access_cache = None
+        self._access_generation = 0
         self._init_db()
         if auto_recover:
             self.recover_interrupted_jobs()
@@ -576,8 +678,18 @@ class HubManager:
         except Exception:
             pass
 
+    def _check_slug_free(self, db: sqlite3.Connection, clean: str) -> None:
+        """Refuse names whose folder slug collides with another folder (``Hagai!`` vs ``Hagai``)."""
+        slug = _slugify(clean)
+        for row in db.execute("SELECT name FROM users").fetchall():
+            other = str(row["name"])
+            if fold_name(other) != fold_name(clean) and _slugify(other) == slug:
+                raise ValueError(
+                    f"Folder name '{clean}' is too similar to the existing folder '{other}'; choose another name"
+                )
+
     def _ensure_user_in_db(self, db: sqlite3.Connection, name: str) -> str:
-        clean = str(name or "").strip()[:64]
+        clean = _normalize_user_name(name)
         if not clean:
             clean = self._default_users[0] if self._default_users else "Hagai"
         if any(ch in clean for ch in ("/", "\\", "\x00")):
@@ -585,8 +697,10 @@ class HubManager:
         existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
         if existing is not None:
             return str(existing["name"])
+        self._check_slug_free(db, clean)
         db.execute("INSERT OR IGNORE INTO users (name, created_at) VALUES (?, ?)", (clean, utc()))
         (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
+        self.invalidate_access_cache()
         return clean
 
     def code_sources(self, refresh=False):
@@ -608,21 +722,47 @@ class HubManager:
                     code_branch=source["branch"], code_commit=source["commit"])
 
     def owner_name(self, owner):
-        return str(owner or "").strip()[:64] or next(iter(self._default_users), "Hagai")
+        return _normalize_user_name(owner) or next(iter(self._default_users), "Hagai")
+
+    # ---------------- Folder access (cached for per-tile permission checks) ----------------
+    def invalidate_access_cache(self):
+        with self._access_lock:
+            self._access_generation += 1
+            self._access_cache = None
+
+    def _access_state(self):
+        """Return ``(owner_by_exp_id, access_by_folded_name)``, at most ACCESS_CACHE_TTL_S old."""
+        with self._access_lock:
+            cached = self._access_cache
+            if cached is not None and time.monotonic() < cached[0]:
+                return cached[1], cached[2]
+            generation = self._access_generation
+        with self.connect() as db:
+            owners = {str(r[0]): str(r[1]) for r in db.execute("SELECT id, owner FROM experiments")}
+            users = {
+                fold_name(r[0]): {"name": str(r[0]), "password_hash": str(r[1] or ""), "read_public": bool(r[2])}
+                for r in db.execute("SELECT name, password_hash, read_public FROM users")
+            }
+        with self._access_lock:
+            # An invalidation during the read means this snapshot may be stale; use it once only.
+            if generation == self._access_generation:
+                self._access_cache = (time.monotonic() + ACCESS_CACHE_TTL_S, owners, users)
+        return owners, users
 
     def experiment_owner(self, exp_id):
-        with self.connect() as db:
-            row = db.execute("SELECT owner FROM experiments WHERE id=?", (exp_id,)).fetchone()
-        return row[0] if row else None
+        return self._access_state()[0].get(str(exp_id))
 
     def get_user_access(self, name):
         name = str(name or "").strip()[:64]
-        with self.connect() as db:
-            row = db.execute("SELECT name, password_hash != '' AS protected, read_public FROM users WHERE name=?",
-                             (name,)).fetchone()
-        if row is None:
+        entry = self._access_state()[1].get(fold_name(name))
+        if entry is None:
             raise KeyError(f"Unknown folder: {name}")
-        return dict(name=row["name"], has_password=bool(row["protected"]), read_public=bool(row["read_public"]))
+        return dict(name=entry["name"], has_password=bool(entry["password_hash"]), read_public=entry["read_public"])
+
+    def password_generations(self, folded_names):
+        """Return ``[(folded_name, password_hash)]`` used to bind unlock grants to passwords."""
+        users = self._access_state()[1]
+        return [(key, users[key]["password_hash"]) for key in sorted(set(folded_names)) if key in users]
 
     def verify_user_password(self, name, password):
         name = str(name or "").strip()[:64]
@@ -631,28 +771,50 @@ class HubManager:
         return bool(row and _matches(row[0], password))
 
     def update_user_access(self, name, *, current_password=None, new_password=None, read_public=None,
-                           clear_password=False, unlocked=False):
+                           clear_password=False, mutation_lock=None):
+        """Change a folder's password and/or public-read flag.
+
+        A password-protected folder always requires its current password, so an unlocked browser
+        session alone can never flip a private folder to public or replace its password.
+        Password hashing runs before any lock; the write then checks the password did not change.
+        """
         name = str(name or "").strip()[:64]
-        with self.connect(immediate=True) as db:
-            row = db.execute("SELECT password_hash, read_public FROM users WHERE name=?", (name,)).fetchone()
-            if row is None:
-                raise KeyError(f"Unknown folder: {name}")
-            encoded, public = row
-            changing = clear_password or new_password is not None
-            if encoded and (changing or not unlocked) and not _matches(encoded, current_password):
-                raise PermissionError("Current folder password required")
-            if changing:
-                if not clear_password and not new_password:
-                    raise ValueError("Enter a new password or select clear password")
-                encoded = "" if clear_password else _password_hash(new_password)
-            if read_public is not None:
-                if not isinstance(read_public, bool):
-                    raise ValueError("Public read must be true or false")
-                public = read_public
-            if not public and not encoded:
-                raise ValueError("A private folder requires a password")
-            db.execute("UPDATE users SET password_hash=?, read_public=? WHERE name=?", (encoded, public, name))
-        return self.get_user_access(name)
+        with self.connect() as db:
+            row = db.execute("SELECT name, password_hash, read_public FROM users WHERE name=?", (name,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown folder: {name}")
+        actual, encoded, public = str(row["name"]), str(row["password_hash"] or ""), bool(row["read_public"])
+        if read_public is not None and not isinstance(read_public, bool):
+            raise ValueError("Public read must be true or false")
+        if new_password is not None and not isinstance(new_password, str):
+            raise ValueError("Password must be text")
+        if encoded:
+            if not isinstance(current_password, str) or current_password == "":
+                raise PermissionError(
+                    f"Enter the current password of '{actual}' to change its privacy or password"
+                )
+            if not _matches(encoded, current_password):
+                raise PermissionError(f"The current password of '{actual}' is incorrect")
+        changing = clear_password or new_password is not None
+        new_encoded = encoded
+        if changing:
+            if not clear_password and not new_password:
+                raise ValueError("Enter a new password or select clear password")
+            new_encoded = "" if clear_password else _password_hash(new_password)
+        new_public = public if read_public is None else read_public
+        if not new_public and not new_encoded:
+            raise ValueError("A private folder requires a password")
+        with mutation_lock if mutation_lock is not None else nullcontext():
+            with self.connect(immediate=True) as db:
+                current = db.execute("SELECT password_hash FROM users WHERE name=?", (actual,)).fetchone()
+                if current is None:
+                    raise KeyError(f"Unknown folder: {actual}")
+                if str(current[0] or "") != encoded:
+                    raise PermissionError("The folder password changed while saving; reload and try again")
+                db.execute("UPDATE users SET password_hash=?, read_public=? WHERE name=?",
+                           (new_encoded, int(new_public), actual))
+        self.invalidate_access_cache()
+        return self.get_user_access(actual)
 
     def list_users(self) -> list[dict[str, Any]]:
         with self.connect() as db:
@@ -678,20 +840,27 @@ class HubManager:
         ]
 
     def create_user(self, name: str, password="", read_public=True) -> dict[str, Any]:
-        clean = str(name or "").strip()[:64]
+        clean = _normalize_user_name(name)
         if not clean:
             raise ValueError("Enter a folder name (e.g. Bob)")
         if any(ch in clean for ch in ("/", "\\", "\x00")):
             raise ValueError("Folder name cannot contain slashes")
+        if password is None:
+            password = ""
+        if not isinstance(password, str):
+            raise ValueError("Password must be text")
+        if not isinstance(read_public, bool) or (not read_public and not password):
+            raise ValueError("A private folder requires a password")
+        encoded = _password_hash(password) if password else ""  # Slow; keep outside the transaction.
         now = utc()
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
             if existing is not None:
                 raise ValueError(f"User folder '{existing['name']}' already exists")
-            if not isinstance(read_public, bool) or (not read_public and not password):
-                raise ValueError("A private folder requires a password")
+            self._check_slug_free(db, clean)
             db.execute("INSERT INTO users (name, created_at, password_hash, read_public) VALUES (?, ?, ?, ?)",
-                       (clean, now, _password_hash(password) if password else "", read_public))
+                       (clean, now, encoded, int(read_public)))
+        self.invalidate_access_cache()
         (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
         return {
             "name": clean,
@@ -719,7 +888,9 @@ class HubManager:
                     f"Folder '{actual}' still contains {count} experiment(s). Move or remove them first."
                 )
             cur = db.execute("DELETE FROM users WHERE name=?", (actual,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        self.invalidate_access_cache()
+        return deleted
 
     def _row_to_dict(self, row: sqlite3.Row, *, include_live_reviews: bool = True) -> dict[str, Any]:
         exp_type = str(row["experiment_type"] or "microscopy")
@@ -855,6 +1026,7 @@ class HubManager:
             vals.append(utc())
             vals.append(str(exp_id))
             db.execute(f"UPDATE experiments SET {', '.join(updates)} WHERE id=?", vals)
+        self.invalidate_access_cache()
         return self.get_experiment(exp_id)
 
     def register_existing(
@@ -965,6 +1137,7 @@ class HubManager:
                     now,
                 ),
             )
+        self.invalidate_access_cache()
         return self.get_experiment(slug)
 
     def delete_experiment(self, exp_id: str) -> bool:
@@ -982,7 +1155,47 @@ class HubManager:
                     pass
         with self.connect() as db:
             cur = db.execute("DELETE FROM experiments WHERE id=?", (key,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        self.invalidate_access_cache()
+        return deleted
+
+    def private_roots(self, readable=()):
+        """Return folders of private Hub users not in ``readable``, including their experiment outputs.
+
+        Experiment inputs must not point into these, or a new job would copy another user's
+        private data into a folder the submitter can read.
+        """
+        readable = {fold_name(name) for name in readable}
+        _, users = self._access_state()
+        private = {key for key, user in users.items() if not user["read_public"] and key not in readable}
+        if not private:
+            return []
+        roots = [self.users_dir / _slugify(users[key]["name"]) for key in sorted(private)]
+        with self.connect() as db:
+            rows = db.execute("SELECT owner, out_dir, cache_dirs FROM experiments").fetchall()
+        for row in rows:
+            if fold_name(row["owner"]) not in private:
+                continue
+            if row["out_dir"]:
+                roots.append(Path(row["out_dir"]))
+            try:
+                roots.extend(Path(d) for d in json.loads(row["cache_dirs"] or "[]") if d)
+            except (TypeError, ValueError):
+                pass
+        resolved = []
+        for root in roots:
+            try:
+                resolved.append(root.resolve())
+            except OSError:
+                continue
+        return resolved
+
+    @staticmethod
+    def _check_input_path(path: Path, blocked_roots) -> None:
+        if blocked_roots and _inside_any(path, blocked_roots):
+            raise PermissionError(
+                f"{path} is inside a private Hub folder; unlock that folder before using it as input"
+            )
 
     def scan_raw(
         self,
@@ -993,8 +1206,10 @@ class HubManager:
         structure_channel: str | None = None,
         frame_interval_s: float | None = None,
         plates_per_scanner: int | None = None,
+        blocked_roots=(),
     ) -> dict[str, Any]:
         raw_path = _validate_local_path(raw_dir)
+        self._check_input_path(raw_path, blocked_roots)
         spec = get_experiment_type(experiment_type)
         assert spec.scan_fn is not None
         return spec.scan_fn(
@@ -1005,8 +1220,13 @@ class HubManager:
             plates_per_scanner=plates_per_scanner or 6,
         )
 
-    def create_experiment(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Validate a Hub submission, atomically reserve its slug/folder, and enqueue the background job."""
+    def create_experiment(self, payload: dict[str, Any], *, blocked_roots=(), authorize=None) -> dict[str, Any]:
+        """Validate a Hub submission, atomically reserve its slug/folder, and enqueue the background job.
+
+        ``blocked_roots`` refuses raw/masks folders inside them (other users' private folders).
+        ``authorize(owner)`` runs inside the write transaction after the slow folder scan, so a
+        permission check and the insert cannot be separated by a concurrent access change.
+        """
         source_cfg = self.source_config(payload.get("code_source", "main"))
         spec = get_experiment_type(payload.get("experiment_type") or "microscopy")
         name = str(payload.get("name") or "").strip()[:120]
@@ -1019,6 +1239,7 @@ class HubManager:
         if not raw_dir:
             raise ValueError("Select a raw data folder")
         raw_path = _validate_local_path(raw_dir)
+        self._check_input_path(raw_path, blocked_roots)
         if not raw_path.is_dir():
             raise ValueError(f"Raw folder does not exist: {raw_path}")
 
@@ -1064,6 +1285,7 @@ class HubManager:
             raw_masks = (payload.get("masks_dir") or "").strip()
             if raw_masks:
                 masks_path = _validate_local_path(raw_masks)
+                self._check_input_path(masks_path, blocked_roots)
                 if not masks_path.is_dir():
                     raise ValueError(f"Masks folder does not exist: {masks_path}")
                 masks_path_str = str(masks_path)
@@ -1091,6 +1313,8 @@ class HubManager:
         # Atomically reserve a unique slug (checking both DB and on-disk folder) and insert row
         with self.connect(immediate=True) as db:
             owner = self._ensure_user_in_db(db, raw_owner)
+            if authorize is not None and not authorize(owner):
+                raise PermissionError(f"Unlock {owner}'s folder in the Hub")
             owner_root = self.users_dir / _slugify(owner)
             owner_root.mkdir(parents=True, exist_ok=True)
             slug = base_slug
@@ -1226,11 +1450,15 @@ class HubManager:
                     now,
                 ),
             )
+        self.invalidate_access_cache()
         self._queue.put((slug, run_id))
         return self.get_experiment(slug)
 
-    def retry_experiment(self, exp_id: str, code_source="main") -> dict[str, Any]:
-        """Re-enqueue a failed experiment using its saved job configuration."""
+    def retry_experiment(self, exp_id: str, code_source: str | None = None) -> dict[str, Any]:
+        """Re-enqueue a failed experiment using its saved job configuration.
+
+        Keeps the experiment's original code source unless ``code_source`` names another one.
+        """
         key = str(exp_id)
         new_run_id = secrets.token_hex(6)
         now = utc()
@@ -1246,7 +1474,17 @@ class HubManager:
             cfg = json.loads(row["job_config"] or "{}")
             if not cfg or not cfg.get("raw_dir"):
                 raise ValueError("This experiment cannot be retried (no saved job configuration)")
-            cfg.update(self.source_config(code_source))
+            requested = code_source if code_source is not None else cfg.get("code_source") or "main"
+            try:
+                source_cfg = self.source_config(requested)
+            except ValueError:
+                if code_source is not None:
+                    raise
+                raise ValueError(
+                    f"The original code source '{requested}' is no longer available; "
+                    "choose a code source to retry with"
+                ) from None
+            cfg.update(source_cfg)
             db.execute(
                 "UPDATE experiments SET job_config=?, status='queued', progress='Queued for retry — waiting for worker', error='', run_id=?, updated_at=? WHERE id=?",
                 (json.dumps(cfg), new_run_id, now, key),
@@ -1382,7 +1620,11 @@ class HubManager:
             cache_dir = manifest["primary_cache_dir"]
             reviews_db = manifest["reviews_db"]
             metrics_csv = None
-            micro_summary: dict[str, Any] = {}
+            micro_summary: dict[str, Any] = {
+                key: manifest[key]
+                for key in ("executed_code_root", "executed_branch", "executed_commit")
+                if key in manifest
+            }
             for res in manifest.get("results", {}).values():
                 if isinstance(res, dict):
                     if res.get("metrics_csv"):
