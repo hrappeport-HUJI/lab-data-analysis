@@ -6,6 +6,8 @@ from contextlib import contextmanager
 import csv
 import ctypes
 import hashlib
+import hmac
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 import io
 import json
 import os
@@ -47,6 +49,73 @@ def _slugify(text: str) -> str:
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
         return f"exp-{digest}"
     return "experiment"
+
+
+def _password_hash(password, salt=None, iterations=240_000):
+    if not isinstance(password, str):
+        raise ValueError("Password must be text")
+    salt = secrets.token_bytes(16) if salt is None else salt
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
+
+
+def _matches(encoded, password):
+    if not encoded:
+        return password == ""
+    _, iterations, salt, _ = encoded.split("$")
+    return isinstance(password, str) and hmac.compare_digest(
+        encoded, _password_hash(password, bytes.fromhex(salt), int(iterations))
+    )
+
+
+def _git_info(path, *args):
+    try:
+        command = ["git", "-c", f"safe.directory={path.as_posix()}", "-C", str(path), *args]
+        with Popen(command, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
+                   text=True, errors="replace") as proc:
+            try:
+                output, _ = proc.communicate(timeout=2)
+            except TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return ""
+            return output.strip() if proc.returncode == 0 else ""
+    except OSError:
+        return ""
+
+
+def discover_code_sources():
+    main = Path(__file__).resolve().parents[2]
+    candidates = [main]
+    for drive in ("D:/microscopy", "E:/microscopy"):
+        candidates.extend(Path(drive).glob("users/*/lab-data-analysis"))
+        candidates.extend(Path(drive).glob("worktrees/*"))
+    for item in os.environ.get("MICROSCOPY_CODE_ROOTS", "").split(os.pathsep):
+        if item:
+            root = Path(item)
+            candidates.append(root)
+            candidates.extend(root.glob("*"))
+            candidates.extend(root.glob("*/lab-data-analysis"))
+    sources = []
+    seen = set()
+    for path in candidates:
+        if not (path / "microscopy/position_viewer").is_dir():
+            continue
+        path = path.resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        label = path.parent.name if path.name == "lab-data-analysis" else path.name
+        ident = "main" if path == main else _slugify(label) + "-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:8]
+
+        sources.append({
+            "id": ident, "label": "main" if path == main else label, "path": str(path),
+            "branch": _git_info(path, "rev-parse", "--abbrev-ref", "HEAD"),
+            "commit": _git_info(path, "rev-parse", "--short", "HEAD"),
+            "dirty": bool(_git_info(path, "status", "--porcelain")),
+            "is_default": path == main,
+        })
+    return sources
 
 
 def _validate_local_path(raw: str) -> Path:
@@ -337,6 +406,8 @@ class HubManager:
         self._active_lock = threading.Lock()
         self._active_jobs: dict[str, dict[str, Any]] = {}
         self._closed = False
+        self._sources = (0, [])
+        self._sources_lock = threading.Lock()
         self._init_db()
         if auto_recover:
             self.recover_interrupted_jobs()
@@ -429,6 +500,11 @@ class HubManager:
                 )
                 """
             )
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+            if "password_hash" not in columns:
+                db.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
+            if "read_public" not in columns:
+                db.execute("ALTER TABLE users ADD COLUMN read_public INTEGER NOT NULL DEFAULT 1")
             # Safe schema migration for existing hub.sqlite databases
             existing_cols = {
                 r["name"] for r in db.execute("PRAGMA table_info(experiments)").fetchall()
@@ -513,11 +589,76 @@ class HubManager:
         (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
         return clean
 
+    def code_sources(self, refresh=False):
+        with self._sources_lock:
+            if refresh or time.monotonic() >= self._sources[0]:
+                sources = discover_code_sources()
+                self._sources = (time.monotonic() + 5, sources)
+            return self._sources[1]
+
+    def resolve_source(self, ident):
+        for source in self.code_sources():
+            if source["id"] == ident:
+                return source
+        raise ValueError("Unknown code source")
+
+    def source_config(self, ident):
+        source = self.resolve_source(ident)
+        return dict(code_source=source["id"], code_root=source["path"],
+                    code_branch=source["branch"], code_commit=source["commit"])
+
+    def owner_name(self, owner):
+        return str(owner or "").strip()[:64] or next(iter(self._default_users), "Hagai")
+
+    def experiment_owner(self, exp_id):
+        with self.connect() as db:
+            row = db.execute("SELECT owner FROM experiments WHERE id=?", (exp_id,)).fetchone()
+        return row[0] if row else None
+
+    def get_user_access(self, name):
+        name = str(name or "").strip()[:64]
+        with self.connect() as db:
+            row = db.execute("SELECT name, password_hash != '' AS protected, read_public FROM users WHERE name=?",
+                             (name,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown folder: {name}")
+        return dict(name=row["name"], has_password=bool(row["protected"]), read_public=bool(row["read_public"]))
+
+    def verify_user_password(self, name, password):
+        name = str(name or "").strip()[:64]
+        with self.connect() as db:
+            row = db.execute("SELECT password_hash FROM users WHERE name=?", (name,)).fetchone()
+        return bool(row and _matches(row[0], password))
+
+    def update_user_access(self, name, *, current_password=None, new_password=None, read_public=None,
+                           clear_password=False, unlocked=False):
+        name = str(name or "").strip()[:64]
+        with self.connect(immediate=True) as db:
+            row = db.execute("SELECT password_hash, read_public FROM users WHERE name=?", (name,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown folder: {name}")
+            encoded, public = row
+            changing = clear_password or new_password is not None
+            if encoded and (changing or not unlocked) and not _matches(encoded, current_password):
+                raise PermissionError("Current folder password required")
+            if changing:
+                if not clear_password and not new_password:
+                    raise ValueError("Enter a new password or select clear password")
+                encoded = "" if clear_password else _password_hash(new_password)
+            if read_public is not None:
+                if not isinstance(read_public, bool):
+                    raise ValueError("Public read must be true or false")
+                public = read_public
+            if not public and not encoded:
+                raise ValueError("A private folder requires a password")
+            db.execute("UPDATE users SET password_hash=?, read_public=? WHERE name=?", (encoded, public, name))
+        return self.get_user_access(name)
+
     def list_users(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute(
                 """
-                SELECT u.name, u.created_at, COUNT(e.id) AS exp_count
+                SELECT u.name, u.created_at, u.password_hash != '' AS protected, u.read_public, COUNT(e.id) AS exp_count
                 FROM users u
                 LEFT JOIN experiments e ON LOWER(e.owner) = LOWER(u.name)
                 GROUP BY u.name
@@ -528,13 +669,15 @@ class HubManager:
             {
                 "name": row["name"],
                 "slug": _slugify(row["name"]),
+                "has_password": bool(row["protected"]),
+                "read_public": bool(row["read_public"]),
                 "experiment_count": int(row["exp_count"] or 0),
                 "created_at": row["created_at"],
             }
             for row in rows
         ]
 
-    def create_user(self, name: str) -> dict[str, Any]:
+    def create_user(self, name: str, password="", read_public=True) -> dict[str, Any]:
         clean = str(name or "").strip()[:64]
         if not clean:
             raise ValueError("Enter a folder name (e.g. Bob)")
@@ -545,10 +688,15 @@ class HubManager:
             existing = db.execute("SELECT name FROM users WHERE name=?", (clean,)).fetchone()
             if existing is not None:
                 raise ValueError(f"User folder '{existing['name']}' already exists")
-            db.execute("INSERT INTO users (name, created_at) VALUES (?, ?)", (clean, now))
+            if not isinstance(read_public, bool) or (not read_public and not password):
+                raise ValueError("A private folder requires a password")
+            db.execute("INSERT INTO users (name, created_at, password_hash, read_public) VALUES (?, ?, ?, ?)",
+                       (clean, now, _password_hash(password) if password else "", read_public))
         (self.users_dir / _slugify(clean)).mkdir(parents=True, exist_ok=True)
         return {
             "name": clean,
+            "has_password": bool(password),
+            "read_public": read_public,
             "slug": _slugify(clean),
             "experiment_count": 0,
             "created_at": now,
@@ -631,6 +779,7 @@ class HubManager:
             "name": row["name"],
             "owner": row["owner"],
             "experiment_type": exp_type,
+            "code_source": json.loads(row["job_config"] or "{}").get("code_source", "main"),
             "type_info": type_info,
             "status": row["status"],
             "progress": row["progress"],
@@ -653,11 +802,15 @@ class HubManager:
             "artifact_urls": artifact_urls,
         }
 
-    def list_experiments(self) -> list[dict[str, Any]]:
+    def list_experiments(self, *, unlocked_folders=None) -> list[dict[str, Any]]:
+        sql = "SELECT e.* FROM experiments e"
+        params = tuple(unlocked_folders or ())
+        if unlocked_folders is not None:
+            sql += " JOIN users u ON u.name=e.owner WHERE u.read_public=1 OR u.password_hash=''"
+            if params:
+                sql += " OR lower(u.name) IN (" + ",".join("?" for _ in params) + ")"
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT * FROM experiments ORDER BY created_at DESC, id ASC"
-            ).fetchall()
+            rows = db.execute(sql + " ORDER BY e.created_at DESC, e.id ASC", params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
     def get_experiment(self, exp_id: str, *, include_live_reviews: bool = True) -> dict[str, Any] | None:
@@ -854,13 +1007,12 @@ class HubManager:
 
     def create_experiment(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate a Hub submission, atomically reserve its slug/folder, and enqueue the background job."""
+        source_cfg = self.source_config(payload.get("code_source", "main"))
         spec = get_experiment_type(payload.get("experiment_type") or "microscopy")
         name = str(payload.get("name") or "").strip()[:120]
         if not name:
             raise ValueError("Give the experiment a short name")
-        raw_owner = str(payload.get("owner") or "").strip()[:64] or (
-            self._default_users[0] if self._default_users else "Hagai"
-        )
+        raw_owner = self.owner_name(payload.get("owner"))
         if any(ch in raw_owner for ch in ("/", "\\", "\x00")):
             raise ValueError("Folder name cannot contain slashes")
         raw_dir = str(payload.get("raw_dir") or "").strip()
@@ -1040,6 +1192,7 @@ class HubManager:
                 }
                 reviews_db_path = str(run_out / "reviews.sqlite")
 
+            job_cfg.update(source_cfg)
             db.execute(
                 """
                 INSERT INTO experiments (
@@ -1076,7 +1229,7 @@ class HubManager:
         self._queue.put((slug, run_id))
         return self.get_experiment(slug)
 
-    def retry_experiment(self, exp_id: str) -> dict[str, Any]:
+    def retry_experiment(self, exp_id: str, code_source="main") -> dict[str, Any]:
         """Re-enqueue a failed experiment using its saved job configuration."""
         key = str(exp_id)
         new_run_id = secrets.token_hex(6)
@@ -1093,9 +1246,10 @@ class HubManager:
             cfg = json.loads(row["job_config"] or "{}")
             if not cfg or not cfg.get("raw_dir"):
                 raise ValueError("This experiment cannot be retried (no saved job configuration)")
+            cfg.update(self.source_config(code_source))
             db.execute(
-                "UPDATE experiments SET status='queued', progress='Queued for retry — waiting for worker', error='', run_id=?, updated_at=? WHERE id=?",
-                (new_run_id, now, key),
+                "UPDATE experiments SET job_config=?, status='queued', progress='Queued for retry — waiting for worker', error='', run_id=?, updated_at=? WHERE id=?",
+                (json.dumps(cfg), new_run_id, now, key),
             )
         self._queue.put((key, new_run_id))
         return self.get_experiment(key)
@@ -1376,6 +1530,17 @@ class HubManager:
                     tmp.unlink()
                 except OSError:
                     pass
+
+    def private_experiment_ids(self, unlocked):
+        with self.connect() as db:
+            rows = db.execute("SELECT e.id, lower(u.name) FROM experiments e JOIN users u ON u.name=e.owner "
+                              "WHERE u.read_public=0")
+            return {exp_id for exp_id, name in rows if name not in unlocked}
+
+    def feedback_experiment_id(self, feedback_id):
+        with self.connect() as db:
+            row = db.execute("SELECT exp_id FROM feedback WHERE id=?", (feedback_id,)).fetchone()
+        return row[0] if row else ""
 
     def list_feedback(self, status: str | None = None) -> dict[str, Any]:
         with self.connect() as db:

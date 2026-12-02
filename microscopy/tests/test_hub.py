@@ -1397,3 +1397,155 @@ def test_wizard_position_ids_and_optional_metadata(tmp_path):
         tmp_path / "layout.csv",
     )
     assert layout.read_text(encoding="utf-8").splitlines() == ["condition,scanner,plates,dose", "control,S1,1,low"]
+
+
+def test_folder_permissions_across_viewer_and_hub(tmp_path):
+    cache = tmp_path / "cache"
+    _make_cache(cache)
+    with listening(cache, hub_dir=tmp_path / "hub", default_name="Trial", no_auth=True,
+                   reviews_db=tmp_path / "reviews.sqlite", preload_ram=False) as srv:
+        def request(path, method="GET", body=None, cookie=""):
+            return http_req(srv.server_port, path, method=method, body=body, headers={"Cookie": cookie})
+
+        def cookie(response):
+            assert response[0] == 200, response[2]
+            return response[1]["Set-Cookie"].split(";")[0]
+
+        users = "/hub-api/users"
+        exps = "/hub-api/experiments"
+        exp = exps + "/trial"
+        base = "/exp/trial"
+        assert request(users, "POST", {"name": "Bad", "read_public": False})[0] == 400
+        assert request(users, "POST", {"name": "Bob", "password": "bob", "read_public": False})[0] == 201
+        grant = cookie(request(users + "/hagai/access", "PATCH", {"new_password": "pw"}))
+        assert srv.hub.verify_user_password("HAGAI", "pw")
+        assert b"password_hash" not in request(users)[2]
+        assert request(users + "/Hagai/unlock", "POST", {"password": "wrong"})[0] == 403
+        for path, method, body in [(exps, "POST", {"name": "new"}), (exp, "PATCH", {"name": "X"}),
+                                   (exp, "DELETE", None), (exp + "/retry", "POST", None),
+                                   (base + "/position-data/review", "POST", {}), ("/position-data/review", "POST", {})]:
+            status, _, data = request(path, method, body)
+            assert (status, json.loads(data)["code"]) == (403, "folder_locked")
+        meta = json.loads(request(base + "/position-data/meta?pos=0")[2])
+        assert not meta["review_enabled"] and meta["review_locked_owner"] == "Hagai"
+        assert request(exp, "PATCH", {"owner": "Bob"}, grant)[0] == 403
+        bob = cookie(request(users + "/bob/unlock", "POST", {"password": "bob"}))
+        assert request(exp, "PATCH", {"owner": "Bob"}, bob)[0] == 403
+        both = cookie(request(users + "/bob/unlock", "POST", {"password": "bob"}, grant))
+        status, _, data = request("/hub-api/feedback", "POST", {"exp_id": "trial", "message": "Trial observation"})
+        assert status == 201
+        item_url = "/hub-api/feedback/" + str(json.loads(data)["id"])
+        assert request(exp, "PATCH", {"owner": "Bob"}, both)[0] == 200
+        assert not json.loads(request("/hub-api/feedback")[2])["items"]
+        assert request(item_url, "PATCH", {"status": "resolved"})[0] == 403
+        assert json.loads(request("/hub-api/feedback", cookie=both)[2])["total_count"] == 1
+        assert not json.loads(request(exps)[2])["experiments"]
+        assert json.loads(request(exps, cookie=both)[2])["experiments"]
+        for path in (base + "/position", base + "/position-data/list", base + "/data-explorer",
+                     base + "/files/sample.csv", exp, exp + "/report", "/position", "/position-data/export.csv"):
+            assert request(path)[0] == 403, path
+        assert request(base + "/position", cookie=both)[0] == 200
+        assert request(users + "/Bob/access", "PATCH", {"read_public": True})[0] == 403
+        assert request(users + "/Bob/access", "PATCH", {"read_public": True}, both)[0] == 200
+        assert request(base + "/position")[0] == 200
+        assert request(users + "/Bob/access", "PATCH", {"new_password": "new"}, both)[0] == 403
+        locked = cookie(request(users + "/_all/lock", "POST", {}, both))
+        assert request(exp, "DELETE", cookie=locked)[0] == 403
+        assert request(exp, "DELETE", cookie=both + "x")[0] == 403
+        assert request(users + "/Bob/access", "PATCH", {"current_password": "bob", "new_password": "new"}, both)[0] == 200
+        assert request(exp, "DELETE", cookie=both)[0] == 403
+
+
+def test_fork_selection_viewers_and_worker(tmp_path, monkeypatch):
+    import os
+    import sys
+    from pathlib import Path
+    from microscopy.position_viewer import experiment_types
+
+    fork = tmp_path / "alice"
+    module = fork / "microscopy/position_viewer"
+    web = module / "web"
+    web.mkdir(parents=True)
+    for filename in ("position.html", "position.js", "explorer.html"):
+        (web / filename).write_text("alice-" + filename)
+    explorer = module / "explorer.py"
+    explorer.write_text("def build_explorer_bundle(**kw): return dict(marker='alice', mode=kw['review_mode'])")
+    monkeypatch.setenv("MICROSCOPY_CODE_ROOTS", str(tmp_path))
+    cache = tmp_path / "cache"
+    _make_cache(cache)
+    with listening(cache, hub_dir=tmp_path / "hub", default_name="Trial", no_auth=True, preload_ram=False) as srv:
+        port = srv.server_port
+        registry = json.loads(http_req(port, "/hub-api/code-sources?refresh=1")[2])
+        assert registry["active"] == registry["sources"][0]["id"] == "main"
+        ident = next(s["id"] for s in registry["sources"] if Path(s["path"]) == fork)
+        select = "/hub-api/code-sources/select"
+        assert http_req(port, select, method="POST", body={"id": str(fork)})[0] == 400
+        status, headers, _ = http_req(port, select, method="POST", body={"id": ident})
+        assert status == 200
+        session = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        # Inspect queued provenance without launching an actual analysis.
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.hub._queue, "put", lambda item: None)
+            status, _, data = http_req(port, "/hub-api/experiments", method="POST", headers=session,
+                                       body=dict(name="Fork job", raw_dir=str(_make_raw_experiment(tmp_path / "raw")),
+                                                 frame_interval_s=300, code_root="unregistered"))
+            assert status == 201, data
+            job = json.loads(data)
+            assert job["code_source"] == ident
+            with srv.hub.connect() as db:
+                cfg = json.loads(db.execute("SELECT job_config FROM experiments WHERE id=?", (job["id"],)).fetchone()[0])
+                assert Path(cfg["code_root"]) == fork and "code_commit" in cfg and "code_branch" in cfg
+                db.execute("UPDATE experiments SET status='failed' WHERE id=?", (job["id"],))
+            retry_url = "/hub-api/experiments/" + job["id"] + "/retry"
+            status, _, data = http_req(port, retry_url, method="POST", headers=session, body={"code_source": "main"})
+            assert status == 200 and json.loads(data)["code_source"] == "main"
+        for prefix in ("", "/exp/trial"):
+            for route, filename in (("/position", "position.html"), ("/position.js", "position.js"),
+                                    ("/data-explorer", "explorer.html")):
+                status, headers, data = http_req(port, prefix + route, headers=session)
+                assert (status, headers["Cache-Control"], data.decode()) == (200, "no-store", "alice-" + filename)
+                assert http_req(port, prefix + route)[2] != data
+        url = "/exp/trial/position-data/explorer?mode=raw"
+        data = json.loads(http_req(port, url, headers=session)[2])
+        assert data["marker"] == "alice" and data["mode"] == "raw" and data["code_source"]["id"] == ident
+        explorer.write_text("raise RuntimeError('fork debug message')")
+        status, _, data = http_req(port, url, headers=session)
+        assert status == 500 and "fork debug message" in json.loads(data)["error"]
+
+    out = tmp_path / "out"
+
+    def run(cmd, *, cwd, env, **kwargs):
+        assert cwd == fork and env["PYTHONPATH"].split(os.pathsep)[0] == str(fork)
+        assert cmd[0] == sys.executable
+        assert "--no-omnipose" in cmd and "--allow-threshold-fallback" in cmd
+        (out / "onboarding_manifest.json").write_text('{"fork":true}')
+
+    monkeypatch.setattr(experiment_types, "_run_subprocess", run)
+    assert experiment_types._run_microscopy_job(dict(code_root=str(fork), raw_dir=str(cache),
+                                                     out_dir=str(out), use_omnipose=False)) == {"fork": True}
+
+def test_existing_folder_migration_and_session_restart(tmp_path):
+    import sqlite3
+    hub_dir = tmp_path / "legacy"
+    hub_dir.mkdir()
+    with sqlite3.connect(hub_dir / "hub.sqlite") as db:
+        db.execute("CREATE TABLE users (name TEXT PRIMARY KEY COLLATE NOCASE, created_at TEXT NOT NULL)")
+        db.execute("INSERT INTO users VALUES ('Orit', '2026-01-01')")
+    with listening(hub_dir=hub_dir, no_auth=True) as srv:
+        assert srv.hub.get_user_access("orit") == dict(name="Orit", has_password=False, read_public=True)
+        status, headers, _ = http_req(srv.server_port, "/hub-api/users/Orit/access", method="PATCH",
+                                      body=dict(new_password="pw", read_public=False))
+        assert status == 200
+        grant = headers["Set-Cookie"].split(";")[0]
+        with srv.hub.connect() as db:
+            algorithm, iterations, salt, digest = db.execute(
+                "SELECT password_hash FROM users WHERE name='Orit'").fetchone()[0].split("$")
+            assert algorithm == "pbkdf2_sha256" and int(iterations) >= 200_000
+            assert len(bytes.fromhex(salt)) == 16 and len(bytes.fromhex(digest)) == 32
+    with listening(hub_dir=hub_dir, no_auth=True) as srv:
+        _, _, data = http_req(srv.server_port, "/hub-api/users", headers={"Cookie": grant})
+        assert json.loads(data)["unlocked_folders"] == ["orit"]
+        with pytest.raises(ValueError, match="private folder"):
+            srv.hub.update_user_access("Orit", current_password="pw", clear_password=True)
+        srv.hub.update_user_access("Orit", current_password="pw", clear_password=True, read_public=True)
+        assert not srv.hub.get_user_access("Orit")["has_password"]

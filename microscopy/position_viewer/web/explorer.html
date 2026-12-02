@@ -102,6 +102,7 @@ td.name { font-family: var(--sans); font-size: 12px; }
 <body>
 
 <header>
+  <small id="fork-source"></small>
   <div>
     <h1 id="title">Founder Data Explorer</h1>
     <div class="sub" id="subtitle">Loading founder data…</div>
@@ -1227,8 +1228,9 @@ async function loadExplorer(mode = currentReviewMode, { preserveState = false } 
   const qs = new URLSearchParams({ mode: currentReviewMode });
   try {
     const r = await fetch(BASE_PREFIX + "/position-data/explorer?" + qs.toString(), { cache: "no-store" });
-    if (!r.ok) throw new Error("explorer returned " + r.status);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Explorer returned " + r.status);
     const data = await r.json();
+    document.getElementById("fork-source").textContent = data.code_source ? "Fork: " + data.code_source.label + " (" + data.code_source.branch + ")" : "";
     if (seq !== explorerLoadSeq) return;
     bootViewer(data, { initialView: savedView, initialPickId: savedPickId });
   } catch (err) {

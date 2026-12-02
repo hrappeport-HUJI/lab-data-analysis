@@ -545,6 +545,12 @@ def run_scanlag_job(
 ) -> dict[str, Any]:
     """Execute a ScanLag analysis job via ``scanlag_analyser`` scripts."""
     code_dir = scanlag_code_dir()
+    if cfg.get("code_root"):
+        root = Path(cfg["code_root"])
+        if (root / "scanlag").is_dir():
+            code_dir = root / "scanlag"
+        elif root.resolve() != Path(__file__).resolve().parents[2]:
+            code_dir = root / "scanlag_analyser"
     if not (code_dir / "scripts" / "scanlag_pipeline.py").is_file():
         raise FileNotFoundError(f"scanlag_analyser scripts not found at {code_dir}")
 
@@ -753,12 +759,14 @@ def _run_microscopy_job(
     has_local_omni = importlib.util.find_spec("cellpose_omni") is not None
     gpu_py = find_gpu_python() if needs_gpu_env else None
 
-    if needs_gpu_env and gpu_py and (not has_local_omni or os.environ.get("MICROSCOPY_GPU_PYTHON")):
+    main_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(cfg.get("code_root") or main_root).resolve()
+    use_gpu_worker = needs_gpu_env and gpu_py and (not has_local_omni or os.environ.get("MICROSCOPY_GPU_PYTHON"))
+    if repo_root != main_root or use_gpu_worker:
         out_dir = Path(cfg["out_dir"]).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
-        repo_root = Path(__file__).resolve().parents[2]
         cmd = [
-            gpu_py,
+            gpu_py or sys.executable,
             "-u",
             "-m",
             "microscopy.onboarding",
@@ -785,6 +793,8 @@ def _run_microscopy_job(
             cmd.extend(["--min-cell-area-px", str(min_area)])
         if cfg.get("masks_dir"):
             cmd.extend(["--masks-dir", str(cfg["masks_dir"])])
+        if not use_omnipose:
+            cmd.append("--no-omnipose")
         if allow_fallback:
             cmd.append("--allow-threshold-fallback")
 
@@ -794,13 +804,14 @@ def _run_microscopy_job(
         env["PYTHONUTF8"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
 
+        worker_label = "Omnipose GPU" if needs_gpu_env and gpu_py else "Microscopy"
         if progress_cb is not None:
-            progress_cb(f"Starting Omnipose GPU worker ({', '.join(presets)})…")
+            progress_cb(f"Starting {worker_label} worker ({', '.join(presets)})…")
         _run_subprocess(
             cmd,
             cwd=repo_root,
             env=env,
-            step_label="Omnipose GPU",
+            step_label=worker_label,
             log_path=out_dir / "job.log",
             progress_cb=progress_cb,
             cancel_event=cancel_event,
@@ -808,7 +819,7 @@ def _run_microscopy_job(
         )
         manifest_path = out_dir / "onboarding_manifest.json"
         if not manifest_path.is_file():
-            raise RuntimeError(f"Omnipose GPU worker finished without writing {manifest_path}")
+            raise RuntimeError(f"{worker_label} worker finished without writing {manifest_path}")
         return json.loads(manifest_path.read_text(encoding="utf-8"))
 
     if progress_cb is not None:

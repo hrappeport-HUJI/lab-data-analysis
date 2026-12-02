@@ -1,5 +1,10 @@
 """Serve Position Viewer caches and optional multi-experiment Lab Hub over HTTP/1.1."""
 
+import base64
+import binascii
+import subprocess
+import sys
+from html import escape
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -642,8 +647,35 @@ class PositionDataset:
         revision = self._current_review_revision() if self.review_enabled else 0
         return self._explorer_cache.get_or_load(
             (review_mode, revision),
-            lambda: self._build_explorer_bundle(review_mode, revision),
+            lambda: build_explorer_bundle(**self._explorer_arguments(review_mode, revision)),
         )
+
+    def fork_explorer(self, source, mode):
+        root = Path(source["path"])
+        module = root / "microscopy/position_viewer/explorer.py"
+        revision = self._current_review_revision() if self.review_enabled else 0
+
+        def load():
+            args = self._explorer_arguments(mode, revision)
+            # run_path reads source on every cache miss, including edits within the same second.
+            program = """import contextlib, json, runpy, sys
+with contextlib.redirect_stdout(sys.stderr):
+    module = runpy.run_path('microscopy/position_viewer/explorer.py', run_name='microscopy.position_viewer.explorer')
+    result = module['build_explorer_bundle'](**json.load(sys.stdin))
+json.dump(result, sys.stdout, allow_nan=False)
+"""
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
+                       PYTHONIOENCODING="utf-8")
+            proc = subprocess.run([sys.executable, "-c", program], cwd=root, env=env, input=json.dumps(args),
+                                  capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+            if proc.returncode:
+                raise RuntimeError(f"Fork explorer failed in {root}: {proc.stderr[-4000:]}")
+            bundle = json.loads(proc.stdout)
+            if not isinstance(bundle, dict):
+                raise ValueError("Fork explorer returned a non-object bundle")
+            return bundle
+
+        return self._explorer_cache.get_or_load((source["id"], module.stat().st_mtime_ns, mode, revision), load)
 
     def _collect_tracking_by_pos(self):
         tracking_by_pos = {}
@@ -662,13 +694,12 @@ class PositionDataset:
                 tracking_by_pos[pos] = raw_tracking
         return tracking_by_pos
 
-    def _build_explorer_bundle(self, review_mode, revision):
-        tracking_by_pos = self._collect_tracking_by_pos()
-        return build_explorer_bundle(
-            self.positions,
-            tracking_by_pos,
-            metrics_csv=self.metrics_csv,
-            cache_dirs=self.cache_roots,
+    def _explorer_arguments(self, review_mode, revision):
+        return dict(
+            positions=self.positions,
+            tracking_by_pos=self._collect_tracking_by_pos(),
+            metrics_csv=str(self.metrics_csv) if self.metrics_csv else None,
+            cache_dirs=list(map(str, self.cache_roots)),
             title=f"{self.experiment_name} — Founder Data Explorer" if self.experiment_name else None,
             review_mode=review_mode,
             review_meta={
@@ -918,6 +949,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                 hub_enabled=hub_dir is not None,
             )
 
+        self.folder_write_lock = threading.RLock()
         self._exp_lock = threading.Lock()
         self._exp_datasets: OrderedDict[str, PositionDataset] = OrderedDict()
         self._default_exp_id = None
@@ -956,6 +988,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
                     on_experiment_ready=self._invalidate_exp_dataset,
                     auto_recover=False,
                 )
+                self.session_secret = _session_secret(self.hub.root)
                 self.hub.recover_interrupted_jobs()
                 if self.default_dataset is not None:
                     reg_name = default_name or self.default_dataset.cache_roots[0].name
@@ -1137,6 +1170,26 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
             self.hub.close()
 
 
+def _session_secret(root):
+    path = root / ".hub_session_secret"
+    try:
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as handle:
+            secret = secrets.token_bytes(32)
+            handle.write(secret)
+            return secret
+    except FileExistsError:
+        try:
+            existing = path.read_bytes()
+            if len(existing) == 32:
+                return existing
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return secrets.token_bytes(32)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -1160,7 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(sum(map(len, chunks))))
-        self.send_header("Cache-Control", cache_control)
+        self.send_header("Cache-Control", "no-store" if getattr(self, "folder_owner", None) else cache_control)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         for name, value in (headers or {}).items():
@@ -1177,7 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", cache_control)
+        self.send_header("Cache-Control", "no-store" if getattr(self, "folder_owner", None) else cache_control)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         for name, value in (headers or {}).items():
@@ -1191,9 +1244,9 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(buf)
 
-    def json_reply(self, value, status=200):
+    def json_reply(self, value, status=200, headers=None):
         data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
-        self.reply(status, "application/json", data)
+        self.reply(status, "application/json", data, headers=headers)
 
     def _safe_error(self, status, message, *, as_json=False):
         if self._headers_sent:
@@ -1205,6 +1258,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(status, data=message.encode("utf-8"))
 
     def do_GET(self):
+        self.folder_owner = None
         self._headers_sent = False
         as_json = self.path.startswith("/hub-api/")
         try:
@@ -1225,7 +1279,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._headers_sent = False
         try:
-            self.dispatch_post()
+            with self.server.folder_write_lock:
+                self.dispatch_post()
         except FileNotFoundError as exc:
             self._safe_error(404, str(exc), as_json=True)
         except PermissionError as exc:
@@ -1240,7 +1295,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self._headers_sent = False
         try:
-            self.dispatch_patch()
+            with self.server.folder_write_lock:
+                self.dispatch_patch()
         except FileNotFoundError as exc:
             self._safe_error(404, str(exc), as_json=True)
         except KeyError as exc:
@@ -1257,7 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._headers_sent = False
         try:
-            self.dispatch_delete()
+            with self.server.folder_write_lock:
+                self.dispatch_delete()
         except PermissionError as exc:
             self._safe_error(403, str(exc), as_json=True)
         except (ValueError, KeyError) as exc:
@@ -1266,6 +1323,109 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except OSError as exc:
             self._safe_error(500, str(exc), as_json=True)
+
+    def _cookie(self, name):
+        try:
+            item = SimpleCookie(self.headers.get("Cookie", "")).get(name)
+            return item.value if item else ""
+        except CookieError:
+            return ""
+
+    def _signature(self, payload, names):
+        # Bind grants to password generations, so rotation and folder recreation revoke old cookies.
+        with self.server.hub.connect() as db:
+            generations = [(r[0], r[1]) for r in db.execute(
+                "SELECT lower(name), password_hash FROM users ORDER BY name"
+            ) if r[0] in names]
+        msg = json.dumps([payload, generations]).encode()
+        return hmac.digest(self.server.session_secret, msg, "sha256").hex()
+
+    def _unlocked(self):
+        try:
+            payload, signature = self._cookie("hub_unlocked").split(".")
+            names = json.loads(base64.urlsafe_b64decode(payload))
+            if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                if hmac.compare_digest(signature, self._signature(payload, names)):
+                    return set(names)
+        except (ValueError, TypeError, binascii.Error):
+            pass
+        return set()
+
+    def _grant_reply(self, result, names, status=200):
+        names = sorted(names)
+        payload = base64.urlsafe_b64encode(json.dumps(names).encode()).decode()
+        cookie = payload + "." + self._signature(payload, names)
+        return self.json_reply(dict(result, unlocked_folders=names), status, headers={
+            "Set-Cookie": f"hub_unlocked={cookie}; Path=/; HttpOnly; SameSite=Lax"
+        })
+
+    def _access(self, owner):
+        try:
+            return self.server.hub.get_user_access(self.server.hub.owner_name(owner))
+        except KeyError:
+            return None  # Creating or moving into a new folder is supported.
+
+    @staticmethod
+    def _grant_name(name):
+        # Match the SQLite NOCASE collation used by users.name.
+        return name.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+
+    def _can_write_folder(self, owner):
+        access = self._access(owner)
+        return not access or not access["has_password"] or self._grant_name(access["name"]) in self._unlocked()
+
+    def _can_read_folder(self, owner):
+        access = self._access(owner)
+        return not access or access["read_public"] or self._can_write_folder(owner)
+
+    def _denied(self, owner, *, write=False, page=False):
+        self.close_connection = True  # A rejected write may still have an unread request body.
+        message = f"Unlock {owner}'s folder in the Hub"
+        if page:
+            return self.reply(403, "text/html; charset=utf-8",
+                              f'<h1>Private folder</h1><p>{escape(message)}</p><a href="/hub">Open Hub</a>'.encode())
+        return self.json_reply(dict(error=message, owner=owner, code="folder_locked" if write else "folder_private"), 403)
+
+    def _guard_experiment(self, exp_id, *, write=False, page=False):
+        if self.server.hub is None or exp_id is None:
+            return True
+        owner = self.server.hub.experiment_owner(exp_id)
+        if owner is None:
+            self.json_reply({"error": "Unknown experiment"}, 404)
+            return False
+        self.folder_owner = owner
+        allowed = self._can_write_folder(owner) if write else self._can_read_folder(owner)
+        if allowed:
+            return True
+        self._denied(owner, write=write, page=page)
+        return False
+
+    def _guard_feedback(self, exp_id):
+        owner = self.server.hub.experiment_owner(exp_id) if exp_id else None
+        if owner and not self._can_read_folder(owner):
+            self._denied(owner)
+            return False
+        return True
+
+    def _source_id(self):
+        return self._cookie("hub_code_source") or "main"
+
+    def _active_source(self):
+        hub = self.server.hub
+        if hub is None:
+            return None
+        try:
+            return hub.resolve_source(self._source_id())
+        except ValueError:
+            return hub.resolve_source("main")
+
+    def _viewer_file(self, filename):
+        source = self._active_source()
+        if source and not source["is_default"]:
+            path = Path(source["path"]) / "microscopy/position_viewer/web" / filename
+            if path.is_file():
+                return path
+        return WEB / filename
 
     def _authorized(self):
         try:
@@ -1324,7 +1484,10 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0 or length > max_bytes:
             raise ValueError("Invalid request payload size")
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
+        return payload
 
     def _parse_exp_path(self, path):
         """Parse /exp/<exp_id>/<subpath> -> (exp_id, subpath) or None."""
@@ -1369,7 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_explorer_html(self):
         plotly_src = "/plotly.min.js" if _find_plotly_js() is not None else PLOTLY_CDN
-        html = (WEB / "explorer.html").read_text(encoding="utf-8").replace(
+        html = self._viewer_file("explorer.html").read_text(encoding="utf-8").replace(
             "<!--PLOTLY-->",
             f'<script src="{plotly_src}"></script>',
         )
@@ -1378,6 +1541,10 @@ class Handler(BaseHTTPRequestHandler):
     def _update_experiment_route(self, exp_id):
         s = self.server
         payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+        if not self._guard_experiment(exp_id, write=True):
+            return
+        if payload.get("owner") is not None and not self._can_write_folder(payload["owner"]):
+            return self._denied(s.hub.owner_name(payload["owner"]), write=True)
         updated = s.hub.update_experiment(
             exp_id,
             name=payload.get("name"),
@@ -1396,12 +1563,34 @@ class Handler(BaseHTTPRequestHandler):
         if s.hub is None:
             return self.reply(404)
         url = urlsplit(self.path)
+        match = re.fullmatch(r"/hub-api/users/([^/]+)/access", url.path)
+        if match:
+            name = unquote(match[1])
+            payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            before = s.hub.get_user_access(name)
+            names = self._unlocked()
+            canonical = self._grant_name(before["name"])
+            try:
+                updated = s.hub.update_user_access(
+                    name, current_password=payload.get("current_password"), new_password=payload.get("new_password"),
+                    clear_password=payload.get("clear_password") is True, read_public=payload.get("read_public"),
+                    unlocked=canonical in names,
+                )
+            except PermissionError:
+                return self._denied(before["name"], write=True)
+            if updated["has_password"]:
+                names.add(canonical)
+            else:
+                names.discard(canonical)
+            return self._grant_reply(updated, names)
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
         if m_exp:
             return self._update_experiment_route(unquote(m_exp.group(1)))
         m_fb = re.fullmatch(r"/hub-api/feedback/(\d+)", url.path)
         if m_fb:
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
+            if not self._guard_feedback(s.hub.feedback_experiment_id(int(m_fb[1]))):
+                return
             updated = s.hub.update_feedback(
                 int(m_fb.group(1)),
                 status=payload.get("status", ""),
@@ -1416,6 +1605,30 @@ class Handler(BaseHTTPRequestHandler):
         if s.key is not None and not self._authorized():
             return self._safe_error(403, "Open the viewer using the access link printed at startup.", as_json=True)
         url = urlsplit(self.path)
+
+        if s.hub and url.path == "/hub-api/code-sources/select":
+            source = s.hub.resolve_source(self._read_json_body(MAX_REVIEW_BODY_BYTES).get("id"))
+            return self.json_reply(dict(active=source["id"], source=source), headers={
+                "Set-Cookie": f"hub_code_source={source['id']}; Path=/; HttpOnly; SameSite=Lax"
+            })
+        match = re.fullmatch(r"/hub-api/users/([^/]+)/(unlock|lock)", url.path)
+        if s.hub and match:
+            name, action = unquote(match[1]), match[2]
+            names = self._unlocked()
+            body = self._read_json_body(MAX_REVIEW_BODY_BYTES) if int(self.headers.get("Content-Length", 0)) else {}
+            if action == "lock" and name == "_all":
+                names.clear()
+            else:
+                access = s.hub.get_user_access(name)
+                canonical = self._grant_name(access["name"])
+                if action == "unlock":
+                    if not s.hub.verify_user_password(name, body.get("password", "")):
+                        return self._denied(access["name"], write=True)
+                    if access["has_password"]:
+                        names.add(canonical)
+                else:
+                    names.discard(canonical)
+            return self._grant_reply(dict(unlocked=action == "unlock"), names)
 
         if url.path == "/hub-api/scan":
             if s.hub is None:
@@ -1435,7 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
             if s.hub is None:
                 return self.reply(404)
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
-            created = s.hub.create_user(payload.get("name", ""))
+            created = s.hub.create_user(payload.get("name", ""), payload.get("password", ""), payload.get("read_public", True))
             return self.json_reply(created, status=201)
 
         if url.path == "/hub-api/feedback":
@@ -1444,6 +1657,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json_body(MAX_REVIEW_BODY_BYTES)
             if not isinstance(payload, dict):
                 raise ValueError("Feedback payload must be a JSON object")
+            if not self._guard_feedback(str(payload.get("exp_id") or "").strip()[:120]):
+                return
             created = s.hub.create_feedback(
                 author=payload.get("author", ""),
                 category=payload.get("category", "feature"),
@@ -1458,12 +1673,20 @@ class Handler(BaseHTTPRequestHandler):
             if s.hub is None:
                 return self.reply(404)
             payload = self._read_json_body(MAX_HUB_BODY_BYTES)
+            if not self._can_write_folder(payload.get("owner")):
+                return self._denied(s.hub.owner_name(payload.get("owner")), write=True)
+            if "code_source" not in payload:
+                payload["code_source"] = self._active_source()["id"]
             created = s.hub.create_experiment(payload)
             return self.json_reply(created, status=201)
 
         m_retry = re.fullmatch(r"/hub-api/experiments/([^/]+)/retry", url.path)
         if m_retry and s.hub is not None:
-            retried = s.hub.retry_experiment(unquote(m_retry.group(1)))
+            exp_id = unquote(m_retry[1])
+            if not self._guard_experiment(exp_id, write=True):
+                return
+            body = self._read_json_body(MAX_REVIEW_BODY_BYTES) if int(self.headers.get("Content-Length", 0)) else {}
+            retried = s.hub.retry_experiment(exp_id, body["code_source"] if "code_source" in body else self._active_source()["id"])
             return self.json_reply(retried)
 
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", url.path)
@@ -1471,6 +1694,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._update_experiment_route(unquote(m_exp.group(1)))
 
         if url.path == DATA_PREFIX + "review":
+            if not self._guard_experiment(s._default_exp_id, write=self.command == "POST"):
+                return
             ds = s.get_dataset(None)
             if ds is None:
                 return self.reply(404)
@@ -1482,6 +1707,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed is not None:
             exp_id, sub = parsed
             if sub == DATA_PREFIX + "review":
+                if not self._guard_experiment(exp_id, write=True):
+                    return
                 ds = s.get_dataset(exp_id)
                 if ds is None:
                     return self.reply(404)
@@ -1504,6 +1731,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith(exp_prefix):
             exp_id = unquote(url.path[len(exp_prefix):]).strip("/")
             if exp_id and "/" not in exp_id:
+                if not self._guard_experiment(exp_id, write=True):
+                    return
                 deleted = s.hub.delete_experiment(exp_id)
                 s._invalidate_exp_dataset(exp_id)
                 if not deleted:
@@ -1513,6 +1742,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith(user_prefix):
             uname = unquote(url.path[len(user_prefix):]).strip("/")
             if uname and "/" not in uname:
+                if not self._can_write_folder(uname):
+                    return self._denied(uname, write=True)
                 deleted = s.hub.delete_user(uname)
                 if not deleted:
                     return self._safe_error(404, f"Unknown user folder: {uname}", as_json=True)
@@ -1520,6 +1751,8 @@ class Handler(BaseHTTPRequestHandler):
         m_fb = re.fullmatch(r"/hub-api/feedback/(\d+)", url.path)
         if m_fb:
             fid = int(m_fb.group(1))
+            if not self._guard_feedback(s.hub.feedback_experiment_id(fid)):
+                return
             deleted = s.hub.delete_feedback(fid)
             if not deleted:
                 return self._safe_error(404, f"Unknown feedback item: {fid}", as_json=True)
@@ -1589,7 +1822,9 @@ button:hover{{background:rgba(137,222,203,.26)}}
         parsed = self._parse_exp_path(url.path)
         if parsed is not None:
             exp_id, sub = parsed
-            # Fast path: mounted position datasets skip hub.sqlite on every frame/tile GET
+            if not self._guard_experiment(exp_id, page=sub in {"", "/", "/position", "/data-explorer"}):
+                return
+            # Mounted datasets only need the access lookup above.
             if not s.is_mounted_position_dataset(exp_id):
                 exp = s.hub.get_experiment(exp_id, include_live_reviews=False) if s.hub is not None else None
                 if exp is not None and exp.get("type_info", {}).get("viewer_kind") == "static_artifacts":
@@ -1599,8 +1834,8 @@ button:hover{{background:rgba(137,222,203,.26)}}
                         if exp["status"] == "ready" and exp.get("viewer_url"):
                             return self.reply(303, headers={"Location": exp["viewer_url"]})
                         return self.reply(404, data=b"No viewer generated for this experiment")
-                    if sub.startswith("/files/"):
-                        return self._serve_experiment_artifact(exp, unquote(sub[len("/files/"):]))
+                    if sub.startswith(("/files/", "/artifacts/")):
+                        return self._serve_experiment_artifact(exp, unquote(sub.split("/", 2)[2]))
                     return self.reply(404)
 
             ds = s.get_dataset(exp_id)
@@ -1608,8 +1843,9 @@ button:hover{{background:rgba(137,222,203,.26)}}
                 return self.reply(404, data=b"Experiment not found or not ready")
             if sub in {"", "/"}:
                 return self.reply(303, headers={"Location": f"/exp/{exp_id}/position"})
-            if sub == "/position":
-                return self.reply(200, "text/html; charset=utf-8", (WEB / "position.html").read_bytes())
+            if sub in STATIC:
+                name, mime = STATIC[sub]
+                return self.reply(200, mime + "; charset=utf-8", self._viewer_file(name).read_bytes())
             if sub == "/data-explorer":
                 return self._serve_explorer_html()
             if sub.startswith(DATA_PREFIX):
@@ -1618,12 +1854,15 @@ button:hover{{background:rgba(137,222,203,.26)}}
                     return self.position(ds, route, query)
             return self.reply(404)
 
+        if url.path in {"/", "/position", "/data-explorer"} or url.path.startswith(DATA_PREFIX):
+            if not self._guard_experiment(s._default_exp_id, page=not url.path.startswith(DATA_PREFIX)):
+                return
         # Static assets and default dataset routes
         if url.path in STATIC:
             if url.path in {"/", "/position"} and s.default_dataset is None:
                 return self.reply(404)
             name, mime = STATIC[url.path]
-            return self.reply(200, mime + "; charset=utf-8", (WEB / name).read_bytes())
+            return self.reply(200, mime + "; charset=utf-8", self._viewer_file(name).read_bytes())
         if url.path == "/data-explorer":
             if s.default_dataset is None:
                 return self.reply(404)
@@ -1730,9 +1969,20 @@ button:hover{{background:rgba(137,222,203,.26)}}
     def _dispatch_hub_api(self, path, query):
         s = self.server
         if path == "/hub-api/experiments":
-            return self.json_reply({"experiments": s.hub.list_experiments()})
+            names = self._unlocked()
+            return self.json_reply({"experiments": s.hub.list_experiments(unlocked_folders=names),
+                                    "unlocked_folders": sorted(names)})
         if path == "/hub-api/users":
-            return self.json_reply({"users": s.hub.list_users()})
+            users, names = s.hub.list_users(), self._unlocked()
+            for user in users:
+                user["unlocked"] = self._grant_name(user["name"]) in names
+                user["is_locked_private"] = not user["read_public"] and not user["unlocked"]
+                if user["is_locked_private"]:
+                    user["experiment_count"] = 0
+            return self.json_reply(dict(users=users, unlocked_folders=sorted(names)))
+        if path == "/hub-api/code-sources":
+            sources = s.hub.code_sources(refresh=query.get("refresh") == "1")
+            return self.json_reply(dict(sources=sources, active=self._active_source()["id"]))
         if path == "/hub-api/types":
             return self.json_reply({"types": s.hub.experiment_types()})
         if path == "/hub-api/presets":
@@ -1742,10 +1992,21 @@ button:hover{{background:rgba(137,222,203,.26)}}
             return self.json_reply(browse_directories(query.get("path"), refresh=refresh))
         if path == "/hub-api/feedback":
             status_filter = (query.get("status") or "").strip().lower() or None
-            return self.json_reply(s.hub.list_feedback(status=status_filter))
+            hidden = s.hub.private_experiment_ids(self._unlocked())
+            if not hidden:
+                return self.json_reply(s.hub.list_feedback(status=status_filter))
+            visible = [item for item in s.hub.list_feedback()["items"] if item["exp_id"] not in hidden]
+            return self.json_reply({
+                "items": [item for item in visible if status_filter not in {"open", "resolved"}
+                          or item["status"] == status_filter],
+                "open_count": sum(item["status"] == "open" for item in visible),
+                "total_count": len(visible),
+            })
         m = re.fullmatch(r"/hub-api/experiments/([^/]+)/report", path)
         if m:
             exp_id = unquote(m.group(1))
+            if not self._guard_experiment(exp_id):
+                return
             data = s.hub.review_report(exp_id)
             fmt = (query.get("format") or "json").lower()
             if fmt == "md":
@@ -1766,6 +2027,8 @@ button:hover{{background:rgba(137,222,203,.26)}}
         m_exp = re.fullmatch(r"/hub-api/experiments/([^/]+)", path)
         if m_exp:
             exp_id = unquote(m_exp.group(1))
+            if not self._guard_experiment(exp_id):
+                return
             exp = s.hub.get_experiment(exp_id)
             if exp is None:
                 return self._safe_error(404, f"Unknown experiment: {exp_id}", as_json=True)
@@ -1777,6 +2040,13 @@ button:hover{{background:rgba(137,222,203,.26)}}
             return self.json_reply(ds.positions)
         if route == "explorer":
             mode = query.get("mode", "adjudicated")
+            source = self._active_source()
+            if source and not source["is_default"]:
+                try:
+                    bundle = ds.fork_explorer(source, mode)
+                except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                    return self.json_reply({"error": str(exc)}, 500)
+                return self.json_reply(dict(bundle, code_source=source))
             return self.json_reply(ds.explorer_bundle(review_mode=mode))
         if route == "export.csv":
             mode = query.get("mode", "adjudicated")
@@ -1795,6 +2065,14 @@ button:hover{{background:rgba(137,222,203,.26)}}
             raise ValueError("Unknown position")
         meta, acquired = ds.position_data(pos)
         if route == "meta":
+            meta = dict(meta)
+            owner = getattr(self, "folder_owner", None)
+            if owner and not self._can_write_folder(owner):
+                meta.update(review_enabled=False, review_locked_owner=owner,
+                            review_locked_reason=f"Unlock {owner}'s folder in the Hub to save reviews")
+            source = self._active_source()
+            if source and not source["is_default"]:
+                meta["code_source"] = source
             return self.json_reply(meta)
         frame = int(query["f"])
         if not 0 <= frame < len(meta["times"]):

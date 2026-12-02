@@ -890,7 +890,20 @@ function updateReviewHint() {
     document.title = meta.experiment_name + " — Position viewer";
   }
   const hint = $("review-mode-hint");
+  const badge = $("fork-source");
+  if (badge) badge.textContent = meta?.code_source ? "Fork: " + meta.code_source.label + " (" + meta.code_source.branch + ")" : "";
   if (!hint) return;
+  if (meta?.review_locked_owner) {
+    hint.replaceChildren();
+    const link = document.createElement("a");
+    link.href = "/hub#folder=" + encodeURIComponent(meta.review_locked_owner);
+    link.textContent = "Read-only. " + meta.review_locked_reason;
+    hint.append(link);
+    $("review").checked = false;
+    $("review").disabled = true;
+    return;
+  }
+  $("review").disabled = false;
   if (meta?.review_enabled) {
     hint.textContent = "Saved to SQLite · rev " + (meta.review_revision ?? 0);
     hint.title = "Reviews save to SQLite and persist across restarts";

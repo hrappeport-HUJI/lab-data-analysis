@@ -89,7 +89,8 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .topbar h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
 .topbar .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 .topbar .spacer { flex: 1; }
-.topbar .actions { display: flex; gap: 8px; align-items: center; }
+.topbar .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+@media (max-width: 900px) { .topbar { flex-wrap: wrap; } }
 
 .hub-wrap {
   max-width: 1280px;
@@ -339,6 +340,9 @@ input[type="checkbox"] { accent-color: var(--accent); }
   flex-direction: column;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
 }
+dialog.modal:not([open]) { display: none; }
+dialog.modal { color: inherit; }
+dialog.modal::backdrop { background: rgba(5, 9, 13, 0.78); }
 .modal.small { width: min(460px, 100%); }
 .modal.file-browser-modal { width: min(980px, 96vw); height: min(720px, 88vh); }
 .modal-head {
@@ -802,6 +806,8 @@ button.review-done-btn.is-done {
   </div>
   <div class="spacer"></div>
   <div class="actions">
+    <label>Code <select id="code-source" title="Checkout used for analyses and viewers in this browser. Forks in D:\microscopy\users\&lt;name&gt;\lab-data-analysis and E:\microscopy\users\&lt;name&gt;\lab-data-analysis appear automatically."><option>main</option></select></label>
+    <span id="fork-mode" class="preset-tag" style="color:var(--warn)" hidden></span>
     <button type="button" id="btn-feedback" title="Send a bug report, analysis request, or system suggestion">💬 Feedback</button>
     <button type="button" id="btn-inbox" title="Open the Lab Feedback &amp; Suggestions Inbox">📥 Inbox<span id="inbox-badge" class="inbox-badge" hidden>0</span></button>
     <button type="button" id="btn-refresh">Refresh</button>
@@ -828,6 +834,9 @@ button.review-done-btn.is-done {
       <span class="crumb-sep">/</span>
       <h2 id="active-folder-heading">📁 Folder</h2>
       <span class="folder-count-pill" id="active-folder-count">0</span>
+      <span class="preset-tag" id="folder-state"></span>
+      <button id="folder-lock" type="button">Unlock</button>
+      <button id="folder-access" type="button">Folder Access</button>
       <input type="search" id="search-input" class="search-box" placeholder="Search experiments in this folder…" />
     </div>
     <div id="type-filter-bar" class="type-filter-bar" hidden></div>
@@ -1083,6 +1092,10 @@ button.review-done-btn.is-done {
       <div class="field">
         <label for="user-name-input">User / folder name *</label>
         <input type="text" id="user-name-input" placeholder="e.g. Bob" maxlength="64" />
+        <label for="user-password">Password (optional)</label>
+        <input id="user-password" type="password" autocomplete="new-password" />
+        <small>Leave blank for open write access, or set a password to protect writes and reviews.</small>
+        <label><input id="user-public" type="checkbox" checked /> Allow anyone on the Hub to view this folder (read-only)</label>
       </div>
     </div>
     <div class="modal-foot">
@@ -1093,6 +1106,21 @@ button.review-done-btn.is-done {
   </div>
 </div>
 
+<dialog id="access-dialog" class="modal small">
+  <form id="access-form">
+    <div class="modal-head"><h2 id="access-title"></h2></div>
+    <div class="modal-body field">
+      <label id="current-field">Current password <input id="access-current" type="password" autocomplete="current-password"></label>
+      <div id="access-settings" class="field">
+        <label>New password <input id="access-new" type="password" autocomplete="new-password"></label>
+        <label><input id="access-clear" type="checkbox"> Remove password</label>
+        <label><input id="access-public" type="checkbox"> Allow public read-only access</label>
+      </div>
+      <div id="access-error" role="alert"></div>
+    </div>
+    <div class="modal-foot"><button type="button" id="access-cancel">Cancel</button><button class="primary" id="access-submit">Save</button></div>
+  </form>
+</dialog>
 <!-- Rename / Move Experiment Modal -->
 <div class="modal-backdrop top-layer" id="edit-backdrop" hidden>
   <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
@@ -1372,6 +1400,55 @@ function populateUserSelect(selectEl, selectedName = "") {
 }
 
 // ---------------- Front Page: User Folders Grid ----------------
+const locked = u => u?.has_password && !u.unlocked;
+const folderState = u => !u.has_password ? "Open (no password)" : u.unlocked ? "Unlocked" :
+  u.read_public ? "Read-only (unlock to edit)" : "Private (password required)";
+const selectedFolder = () => userFolders.find(u => u.name === activeFolder);
+function openAccess(u, settings = false) {
+  const dlg = $("access-dialog");
+  $("access-form").reset();
+  $("access-settings").hidden = !settings;
+  $("current-field").hidden = !u.has_password;
+  $("access-title").textContent = (settings ? "Folder access for " : "Unlock ") + u.name;
+  $("access-public").checked = u.read_public;
+  $("access-error").textContent = "";
+  $("access-submit").textContent = settings ? "Save" : "Unlock";
+  $("access-cancel").onclick = () => dlg.close();
+  $("access-form").onsubmit = async ev => {
+    ev.preventDefault();
+    const password = $("access-current").value;
+    const payload = settings ? {current_password: password, read_public: $("access-public").checked,
+      clear_password: $("access-clear").checked} : {password};
+    if (settings && $("access-new").value) payload.new_password = $("access-new").value;
+    try {
+      await apiJson('/hub-api/users/' + encodeURIComponent(u.name) + (settings ? '/access' : '/unlock'),
+        {method: settings ? 'PATCH' : 'POST', headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+      dlg.close();
+      await loadHubData();
+    } catch (err) { $("access-error").textContent = err.message; }
+  };
+  dlg.showModal();
+}
+
+async function loadSources() {
+  try {
+    const {active, sources} = await apiJson("/hub-api/code-sources");
+    const selector = $("code-source");
+    selector.replaceChildren(...sources.map(s => new Option(s.label, s.id)));
+    selector.value = active;
+    const source = sources.find(s => s.id === active);
+    $("fork-mode").hidden = source.is_default;
+    $("fork-mode").textContent = "Fork mode: " + source.label + " (" + source.branch + " @ " + source.commit + ") - Analyses & viewers";
+    selector.onchange = async () => {
+      try {
+        await apiJson("/hub-api/code-sources/select", {method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({id: selector.value})});
+        await loadSources();
+      } catch (err) { selector.value = active; showHubError(err.message); }
+    };
+  } catch (err) { showHubError(err.message); }
+}
+
 function renderFolderGrid() {
   const grid = $("folder-grid");
   grid.replaceChildren();
@@ -1395,23 +1472,23 @@ function renderFolderGrid() {
         <div class="folder-card-icon">📁</div>
         <div class="folder-card-info">
           <h3 class="folder-card-name">${escapeHtml(u.name)}</h3>
-          <div class="folder-card-count">${count} experiment${count === 1 ? "" : "s"}${running ? ` · <span style="color:var(--warn);">${running} processing…</span>` : ""}</div>
+          <span class="preset-tag">${folderState(u)}</span><div class="folder-card-count">${count} experiment${count === 1 ? "" : "s"}${running ? ` · <span style="color:var(--warn);">${running} processing…</span>` : ""}</div>
         </div>
       </div>
       <div class="folder-card-foot">
-        <span>${latest ? `Updated ${escapeHtml(fmtDate(latest))}` : "Empty folder"}</span>
+        <span>${latest ? `Updated ${escapeHtml(fmtDate(latest))}` : u.is_locked_private ? "Unlock to view experiments" : "Empty folder"}</span>
         <span class="folder-card-open">Open →</span>
       </div>
     `;
-    card.onclick = () => setActiveFolder(u.name);
+    card.onclick = () => { setActiveFolder(u.name); if (u.is_locked_private) openAccess(u); };
     card.onkeydown = (ev) => {
       if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
-        setActiveFolder(u.name);
+        card.click();
       }
     };
 
-    if (count === 0 && userFolders.length > 1) {
+    if (!locked(u) && count === 0 && userFolders.length > 1) {
       const del = document.createElement("button");
       del.type = "button";
       del.className = "folder-card-del";
@@ -1551,6 +1628,24 @@ function renderHub() {
     `${experiments.length} experiment${experiments.length === 1 ? "" : "s"}` +
     (runningCount ? ` · ${runningCount} processing…` : "");
 
+  const folder = selectedFolder();
+  $("btn-new").textContent = locked(folder) ? "Unlock to add experiment" : "+ New Experiment";
+  $("btn-empty-new").textContent = $("btn-new").textContent;
+  if (folder) {
+    $("folder-state").textContent = folderState(folder);
+    $("exp-empty").querySelector("p").hidden = !!folder.is_locked_private;
+    $("folder-lock").hidden = !folder.has_password;
+    $("folder-lock").textContent = folder.unlocked ? "Lock" : "Unlock";
+    $("folder-lock").onclick = async () => {
+      if (!folder.unlocked) return openAccess(folder);
+      try {
+        await apiJson("/hub-api/users/" + encodeURIComponent(folder.name) + "/lock", {method:"POST"});
+        await loadHubData();
+      } catch (err) { showHubError(err.message); }
+    };
+    $("folder-access").onclick = () => openAccess(folder, true);
+  }
+
   // Front Page: ONLY user folders (no experiment dump on front page)
   if (activeFolder === null) {
     $("folders-view").hidden = false;
@@ -1582,7 +1677,7 @@ function renderHub() {
   const grid = $("exp-grid");
   grid.replaceChildren();
   $("exp-empty").hidden = filtered.length > 0;
-  $("empty-title").textContent = q
+  $("empty-title").textContent = folder?.is_locked_private ? "Unlock this folder to view its experiments" : q
     ? `No experiments matching "${q}" in ${activeFolder}'s folder`
     : `No experiments in ${activeFolder}'s folder yet`;
 
@@ -1595,6 +1690,7 @@ function renderHub() {
     let presetHtml = (exp.presets || [])
       .map((p) => `<span class="preset-tag">${escapeHtml(p)}</span>`)
       .join("");
+    if (exp.code_source && exp.code_source !== "main") presetHtml += '<span class="preset-tag">Fork: ' + escapeHtml(exp.code_source) + '</span>';
     if (expType === "microscopy" && exp.summary && exp.summary.used_threshold_fallback) {
       presetHtml += `<span class="preset-tag" style="color:var(--warn);border-color:rgba(240,198,138,0.45);" title="Omnipose was unavailable or failed on one or more fields; threshold fallback was used">⚠ Threshold fallback</span>`;
     }
@@ -1755,6 +1851,13 @@ function renderHub() {
       }
     };
     actions.append(delBtn);
+    if (locked(folder)) {
+      for (const btn of [card.querySelector(".btn-rename"), renBtn, delBtn, ...actions.querySelectorAll("button.primary, .review-done-btn")]) {
+        btn.title = "Unlock this folder to edit";
+        btn.style.opacity = "0.65";
+        btn.onclick = () => openAccess(folder);
+      }
+    }
 
     grid.append(card);
   }
@@ -1818,6 +1921,8 @@ function openAddUserModal(onCreated = null) {
   onUserCreatedCallback = onCreated;
   $("user-error").hidden = true;
   $("user-name-input").value = "";
+  $("user-password").value = "";
+  $("user-public").checked = true;
   $("user-backdrop").hidden = false;
   $("user-name-input").focus();
 }
@@ -1836,10 +1941,11 @@ async function saveNewUser() {
   }
   $("user-save").disabled = true;
   try {
+    if (!$("user-public").checked && !$("user-password").value) throw new Error("A private folder requires a password.");
     const created = await apiJson("/hub-api/users", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({name, password: $("user-password").value, read_public: $("user-public").checked}),
     });
     const cb = onUserCreatedCallback;
     closeAddUserModal();
@@ -2211,6 +2317,7 @@ function setWizStep(step) {
 }
 
 function openWizard() {
+  if (locked(selectedFolder())) return openAccess(selectedFolder());
   scanResult = null;
   lastScanSignature = "";
   savedPresetSelection = null;
@@ -2888,6 +2995,7 @@ async function openReportModal(exp) {
   }
 }
 
+loadSources();
 // ---------------- Bindings ----------------
 $("btn-new").onclick = openWizard;
 $("btn-empty-new").onclick = openWizard;
