@@ -1,260 +1,331 @@
-# Shared Windows lab PC onboarding
+# Shared Windows Lab PC & Hub Onboarding Guide
 
-## Prerequisites & Architecture Overview
+## Overview & Architecture
 
-The lab PC has a 10-core/20-thread Intel Core i9-9900X, 128 GB RAM, and one NVIDIA RTX 2080 Ti with 11 GB VRAM. You need a lab administrator, your own T3 and GitHub accounts, and your own login for at least one AI provider. The PC must stay powered on and awake for remote access. The `main` branch of `lab-data-analysis` includes the integrated v2.2 pipeline, cross-process GPU lock, and Position Viewer v2.
+The lab PC runs Windows with a 10-core/20-thread Intel Core i9-9900X, 128 GB RAM, and one NVIDIA RTX 2080 Ti (11 GB VRAM). All active work and data live on the 4 TB NVMe SSD (`D:\`), while shared read-only Python environments and deep archives remain on `E:\`.
 
-The owner keeps the Windows account `t3`, Scheduled Task `T3 Code Server`, and `C:\T3\run-t3.ps1` as configured. Each additional lab member gets a **Standard Windows account** (`t3-<name>`), a separate password-backed Scheduled Task and loopback port, and a T3 Connect tunnel paired to their own T3 account. Windows keeps the profiles, credentials and workspaces separate. The outbound Connect tunnel reaches the member's T3 server without opening its port to the LAN. T3, GitHub and provider sign-ins are separate. If `C:` is tight on disk space, set `$env:T3CODE_HOME` (or pass `--base-dir`) inside the user's startup script and pairing command so `.t3` runtime state (~2–3 GB per user) lives on the data SSD instead of `C:\Users\t3-<name>\.t3`. [T3 Connect setup](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)
+### How lab members work together
 
-| Resource | Where it lives |
-| --- | --- |
-| Shared read-only Python and models | `E:\microscopy\python`, `E:\microscopy\env-gpu` (CUDA/PyTorch/Omnipose), `E:\microscopy\env` (CPU/analysis), and `E:\microscopy\models` |
-| Personal workspace | `E:\microscopy\users\<name>\` or the assigned directory on the multi-TB SSD |
-| Personal workspace contents | `lab-data-analysis\` (clone), `data\` (acquisitions), `work\` (projects, results and caches), and `logs\` |
-| Ports | One T3 port, e.g. `3774`, and one disjoint viewer range, e.g. `8900–8909`. The next member could use `3775` and `8910–8919`. |
+1. **Shared Lab Experiment Hub (`:8896`, started via `D:\microscopy\start-hub.ps1`):**
+   - Everyone opens the same Hub to browse, run, review, and explore Microscopy and ScanLag experiments.
+   - Experiments are organized into **User Folders**. Each folder can be **password-protected** for writes/reviews and set to either **Public read-only** (anyone on the Hub can view/explore) or **Private** (password required even to view or export).
+2. **Independent Fork Development (T3 Code + GitHub Fork + Shared Hub):**
+   - Each developer gets a **Standard Windows account** (`t3-<name>`), a separate password-backed Scheduled Task + T3 Connect tunnel on a dedicated loopback port (`3774`, `3775`, …), and their own GitHub fork cloned at `D:\microscopy\users\<name>\lab-data-analysis`.
+   - The shared Hub auto-discovers valid checkouts in `D:\microscopy\users\*\lab-data-analysis` (and `D:\microscopy\worktrees\*`) without running `git` inside them.
+   - Switching the **Code** dropdown in the Hub header affects **only your browser tab** (`hub_code_source_<port>` cookie): analyses you launch run in a subprocess from your fork's `PYTHONPATH`, and **Position Viewer** / **Data Explorer** load live from your fork on every refresh — while everyone else stays on `main`.
+   - When your feature works on real data, push to your fork and open a pull request to `hrappeport-HUJI/lab-data-analysis:main`.
 
-## Part 1 — Admin Setup on the Lab PC (once per new person, ~5–10 min)
+### Storage & Port Layout
 
-1. Reserve ports in the lab's allocation list. Run the blocks below in the same **elevated 64-bit Windows PowerShell** session. Edit the first four values for the member. For the dedicated SSD, set `$workspace` to an unused directory on that NTFS volume.
+| Resource | Where it lives | Access |
+| --- | --- | --- |
+| Active Hub database & user experiment folders | `D:\microscopy\hub\` (`hub.sqlite`, `users\`, `.hub_session_secret`) | Hub account (`t3`), SYSTEM, Administrators only |
+| Active raw acquisitions (read-only during analysis) | `D:\microscopy\raw\` | Read-only during runs |
+| Shared models (Omnipose, DeLTA, fine-tuned weights) | `D:\microscopy\models\` (includes `bact_phase_omnitorch_0`, `delta\`) | Read & Execute for all lab accounts |
+| Personal workspace per member | `D:\microscopy\users\<name>\` (`lab-data-analysis\`, `data\`, `work\`, `logs\`, `.t3\`) | Member = Modify; `t3` = Read & Execute on `lab-data-analysis\` only |
+| Optional shared branch worktrees | `D:\microscopy\worktrees\` | Admin-managed; `t3` = Read & Execute |
+| Shared caches & Hub logs | `D:\microscopy\caches\`, `D:\microscopy\logs\` | Hub account (`t3`) & Admins |
+| Shared Python runtimes (read-only) | `E:\microscopy\python`, `E:\microscopy\env`, `E:\microscopy\env-gpu`, `E:\microscopy\env-scanlag` | Read & Execute for all lab accounts |
+| Deep archive | `E:\microscopy\raw\`, `E:\microscopy\work\` | Archive only; keep new work on `D:\` |
+| Ports | Hub: `8896` · Owner T3 (`t3`): default · New members: T3 port `3774`, `3775`, … and optional standalone dev viewer range `8900–8909`, `8910–8919`, … | Disjoint per member |
 
+> **Why `.t3` lives on `D:\`:** `C:\` is a 500 GB OS drive with limited headroom. Setting `T3CODE_HOME=D:\microscopy\users\<name>\.t3` keeps each member's ~2–3 GB of T3 runtime state off `C:\`.
+
+---
+
+## Part 0 — One-Time Lab PC ACL Hardening (Admin, once)
+
+Before onboarding the first additional Windows user, lock down shared directories in an **elevated 64-bit PowerShell** so standard accounts cannot read `.hub_session_secret` / `hub.sqlite`, tamper with shared Python environments, or drop untrusted checkouts into discovery roots:
+
+```powershell
+$hubSid = '*' + (Get-LocalUser -Name 't3').SID.Value
+function Set-LabAcl {
+    & icacls.exe @args | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'icacls failed. Check the path and ACL before proceeding.' }
+}
+
+# 1. Lock D:\microscopy\hub (hub.sqlite + .hub_session_secret) to t3, SYSTEM, and Administrators
+Set-LabAcl 'D:\microscopy\hub' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${hubSid}:(OI)(CI)M"
+
+# 2. Shared Python runtimes & models: Read & Execute only for standard users
+foreach ($p in 'E:\microscopy\python', 'E:\microscopy\env', 'E:\microscopy\env-gpu', 'E:\microscopy\env-scanlag', 'D:\microscopy\models') {
+    if (Test-Path -LiteralPath $p) {
+        Set-LabAcl $p /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${hubSid}:(OI)(CI)RX" '*S-1-5-32-545:(OI)(CI)RX'
+    }
+}
+
+# 3. Lock users\ and worktrees\ roots so only admins can create new top-level member folders
+foreach ($p in 'D:\microscopy\users', 'D:\microscopy\worktrees') {
+    if (Test-Path -LiteralPath $p) {
+        Set-LabAcl $p /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${hubSid}:(OI)(CI)RX" '*S-1-5-32-545:(X)'
+    }
+}
+```
+
+- Confirm `D:\microscopy\models\bact_phase_omnitorch_0` exists (used by `env-gpu` so no account needs access to `C:\Users\t3\.cellpose`).
+- Optional: set `MICROSCOPY_ALLOWED_CODE_SOURCES` in the Hub launcher environment to a `;`- or `,`-separated list of checkout paths or Hub IDs if you want an explicit allowlist of forks (`main` always stays listed).
+
+---
+
+## Part 1 — Admin Setup per New Member (~5 min)
+
+### 1. GitHub access
+If `hrappeport-HUJI/lab-data-analysis` is private, invite the member under **Settings → Collaborators** (or via `gh api --method PUT "repos/hrappeport-HUJI/lab-data-analysis/collaborators/<githubUser>"`) so they can fork the repo and open PRs. Have them click **Fork** on GitHub to create `https://github.com/<githubUser>/lab-data-analysis`.
+
+### 2. Create Windows account, `D:\` workspace, ACLs & T3 Scheduled Task
+Reserve an unused T3 port (e.g. `3774` for the first member, `3775` for the next) and run this block in an **elevated 64-bit PowerShell**, editing `$name` and `$t3Port`:
+
+```powershell
+$name      = 'alice'
+$t3Port    = 3774
+
+if ($name -notmatch '^[a-z][a-z0-9-]{0,16}$') { throw 'Use a short lowercase account name.' }
+$account   = "t3-$name"
+$principal = "$env:COMPUTERNAME\$account"
+$workspace = "D:\microscopy\users\$name"
+$t3Home    = Join-Path $workspace '.t3'
+$repoDir   = Join-Path $workspace 'lab-data-analysis'
+$script    = "C:\T3\run-t3-$name.ps1"
+$task      = "T3 Code Server - $name"
+
+if ((Get-LocalUser -Name $account -ErrorAction SilentlyContinue) -or
+    (Test-Path -LiteralPath $workspace) -or (Test-Path -LiteralPath $script) -or
+    (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
+    throw 'An account, workspace, script or task already exists. Check the allocation.'
+}
+if (Get-NetTCPConnection -LocalPort $t3Port -State Listen -ErrorAction SilentlyContinue) {
+    throw "Port $t3Port is already in use. Choose another T3 port."
+}
+
+$password = Read-Host "Windows password for $principal" -AsSecureString
+$member = New-LocalUser -Name $account -Password $password -Description "Lab T3 Code member ($name)" -ErrorAction Stop
+$usersGroup = Get-LocalGroup -SID 'S-1-5-32-545'
+if ($member.SID.Value -notin (Get-LocalGroupMember -Group $usersGroup).SID.Value) {
+    Add-LocalGroupMember -Group $usersGroup -Member $member -ErrorAction Stop
+}
+$memberSid = '*' + $member.SID.Value
+$hubSid    = '*' + (Get-LocalUser -Name 't3').SID.Value
+
+function Set-LabAcl {
+    & icacls.exe @args | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'icacls failed. Check the path and ACL before proceeding.' }
+}
+
+# Workspace on D:\ (member = Modify; Admins/SYSTEM = Full; Hub account 't3' = RX on repo ONLY)
+New-Item -ItemType Directory -Path $workspace -Force -ErrorAction Stop | Out-Null
+Set-LabAcl $workspace /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${memberSid}:(OI)(CI)M"
+foreach ($sub in 'data', 'work', 'logs', '.t3', 'lab-data-analysis') {
+    New-Item -ItemType Directory -Path (Join-Path $workspace $sub) -Force -ErrorAction Stop | Out-Null
+}
+# Allow the shared Hub ('t3') to traverse $workspace and read ONLY their fork checkout
+Set-LabAcl $workspace /grant "${hubSid}:(X)"
+Set-LabAcl $repoDir   /grant "${hubSid}:(OI)(CI)RX"
+
+# Ensure member has RX on shared Python runtimes and models
+foreach ($p in 'E:\microscopy\python', 'E:\microscopy\env', 'E:\microscopy\env-gpu', 'E:\microscopy\env-scanlag', 'D:\microscopy\models') {
+    if (Test-Path -LiteralPath $p) {
+        Set-LabAcl $p /grant "${memberSid}:(OI)(CI)RX"
+    }
+}
+
+# Password-backed startup script & Scheduled Task (T3 state kept on D:\)
+$scriptBody = @'
+$env:Path = "$env:USERPROFILE\.local\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;" + $env:Path
+$env:T3CODE_PORT = '__PORT__'
+$env:T3CODE_HOME = '__T3HOME__'
+$root = '__WORKSPACE__'
+$log  = Join-Path $root 'logs\t3-serve.log'
+Set-Location -LiteralPath $root
+while ($true) {
+    if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 20MB)) {
+        Move-Item -LiteralPath $log -Destination "$log.old" -Force
+    }
+    $cli = Join-Path $env:APPDATA 'npm\t3.cmd'
+    if (Test-Path -LiteralPath $cli) {
+        Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] Starting T3 Code on port $env:T3CODE_PORT"
+        & $cli serve --no-browser --host 127.0.0.1 --port $env:T3CODE_PORT 2>&1 |
+            Out-File -LiteralPath $log -Append -Encoding UTF8
+        Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] T3 Code exited with $LASTEXITCODE"
+    } else {
+        Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] Waiting for $cli"
+    }
+    Start-Sleep -Seconds 15
+}
+'@
+$scriptBody.Replace('__PORT__', "$t3Port").Replace('__T3HOME__', $t3Home.Replace("'", "''")).Replace('__WORKSPACE__', $workspace.Replace("'", "''")) |
+    Set-Content -LiteralPath $script -Encoding UTF8 -ErrorAction Stop
+Set-LabAcl $script /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${memberSid}:RX"
+
+$action   = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script) `
+    -WorkingDirectory $workspace
+$trigger  = New-ScheduledTaskTrigger -AtStartup
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+try {
+    Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings `
+        -User $principal -RunLevel Limited `
+        -Password ([pscredential]::new($principal, $password).GetNetworkCredential().Password) -ErrorAction Stop | Out-Null
+} finally {
+    Remove-Variable password
+}
+(Get-ScheduledTask -TaskName $task).Principal | Select-Object UserId, LogonType, RunLevel
+```
+
+Verify `LogonType` is `Password` and `RunLevel` is `Limited`. Start the task **after** the member finishes Part 2.
+
+---
+
+## Part 2 — New Member First-Time Setup (~5 min)
+
+### 1. Open a shell as `t3-<name>`
+Sign in to Windows once as `t3-<name>`, or from an existing session on the lab PC run:
+
+```powershell
+runas.exe /profile /user:".\t3-alice" powershell.exe
+```
+
+### 2. Install T3 CLI, pair T3 Connect, and clone your fork
+Run in that **non-elevated** `t3-<name>` PowerShell (replacing the first five values):
+
+```powershell
+whoami
+$name        = 'alice'
+$t3Port      = 3774
+$githubUser  = 'REPLACE_WITH_GITHUB_USERNAME'
+$gitName     = 'Alice'
+$gitEmail    = 'REPLACE_WITH_GITHUB_EMAIL'
+
+$workspace       = "D:\microscopy\users\$name"
+$env:Path        = "$env:USERPROFILE\.local\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;" + $env:Path
+$env:T3CODE_PORT = "$t3Port"
+$env:T3CODE_HOST = '127.0.0.1'
+$env:T3CODE_HOME = Join-Path $workspace '.t3'
+
+# 1. Install the lab-approved T3 CLI version and link to your own T3 account
+npm.cmd install --global --prefix "$env:APPDATA\npm" t3@0.1.8
+t3.cmd --version
+
+$serviceEnv = Join-Path $env:T3CODE_HOME 'service.env'
+if (Test-Path -LiteralPath $serviceEnv) { throw 'Existing T3 configuration found.' }
+@("T3CODE_PORT=$t3Port", 'T3CODE_HOST=127.0.0.1') | Set-Content -LiteralPath $serviceEnv -Encoding Ascii
+t3.cmd connect link --headless
+# Open the printed URL on any device (your laptop is fine), sign in with YOUR T3 account, and enter the code.
+
+# 2. Sign in to YOUR GitHub account and clone YOUR fork
+gh auth login --hostname github.com --git-protocol https --web
+gh auth setup-git
+git config --global user.name  $gitName
+git config --global user.email $gitEmail
+
+$repo = Join-Path $workspace 'lab-data-analysis'
+git clone "https://github.com/$githubUser/lab-data-analysis.git" $repo
+git -C $repo remote add upstream https://github.com/hrappeport-HUJI/lab-data-analysis.git
+git -C $repo checkout -b "$name/dev"
+git -C $repo status --short --branch
+```
+
+### 3. Sign in to your AI provider & verify shared Python environments
+In the same `t3-<name>` PowerShell:
+
+```powershell
+# Install/sign in to whichever provider(s) you use in T3 Code (use your own subscription/billing):
+#   Claude Code:  irm https://claude.ai/install.ps1 | iex; claude auth login
+#   Codex:        codex login
+
+# Verify shared CPU/GPU Python & models work with your clone (no need to duplicate ~15 GB envs)
+$repo = "D:\microscopy\users\$name\lab-data-analysis"
+$env:PYTHONPATH = $repo
+$env:CELLPOSE_LOCAL_MODELS_PATH = 'D:\microscopy\models'
+$cpu = 'E:\microscopy\env\Scripts\python.exe'
+$gpu = 'E:\microscopy\env-gpu\Scripts\python.exe'
+
+& $cpu -B -c "import microscopy; print(microscopy.__file__)"
+& $gpu -B -c "import importlib.util; assert importlib.util.find_spec('microscopy.gpu_lock'), 'Missing GPU lock'; print('GPU env OK')"
+```
+
+Confirm `microscopy.__file__` points inside `D:\microscopy\users\<name>\lab-data-analysis`.
+
+### 4. Start the Scheduled Task & connect from your laptop
+1. Admin runs in elevated PowerShell:
    ```powershell
-   $name = 'maya'
-   $t3Port = 3774
-   $viewerPorts = 8900..8909
-   $githubUser = 'REPLACE_WITH_GITHUB_LOGIN'
-
-   if ($name -notmatch '^[a-z][a-z0-9-]{0,16}$') { throw 'Use a short lowercase account name.' }
-   $account = "t3-$name"
-   $principal = "$env:COMPUTERNAME\$account"
-   $workspace = "E:\microscopy\users\$name"
-   $script = "C:\T3\run-t3-$name.ps1"
-   $task = "T3 Code Server - $name"
-   if ((Get-LocalUser -Name $account -ErrorAction SilentlyContinue) -or
-       (Test-Path -LiteralPath $workspace) -or (Test-Path -LiteralPath $script) -or
-       (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
-       throw 'An account, workspace, script or task already exists. Check the allocation.'
-   }
-   $busy = Get-NetTCPConnection -State Listen |
-       Where-Object { $_.LocalPort -in (@($t3Port) + $viewerPorts) }
-   if ($busy -or $t3Port -in $viewerPorts) { throw 'Choose another port allocation.' }
-
-   $password = Read-Host "Windows password for $principal" -AsSecureString
-   $member = New-LocalUser -Name $account -Password $password -Description 'Lab T3 Code member' -ErrorAction Stop
-   $usersGroup = Get-LocalGroup -SID 'S-1-5-32-545'
-   if ($member.SID.Value -notin (Get-LocalGroupMember -Group $usersGroup).SID.Value) {
-       Add-LocalGroupMember -Group $usersGroup -Member $member -ErrorAction Stop
-   }
-   $memberSid = '*' + $member.SID.Value
-
-   function Set-LabAcl {
-       & icacls.exe @args | Out-Host
-       if ($LASTEXITCODE -ne 0) { throw 'icacls failed. Check the path and ACL before proceeding.' }
-   }
-   New-Item -ItemType Directory -Path $workspace -Force -ErrorAction Stop | Out-Null
-   Set-LabAcl $workspace /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${memberSid}:(OI)(CI)M"
-   foreach ($folder in 'data', 'work', 'logs') {
-       New-Item -ItemType Directory -Path (Join-Path $workspace $folder) -ErrorAction Stop | Out-Null
-   }
-   foreach ($folder in 'python', 'env-gpu', 'env', 'models') {
-       Set-LabAcl "E:\microscopy\$folder" /grant:r "${memberSid}:(OI)(CI)RX"
-   }
+   Start-ScheduledTask -TaskName 'T3 Code Server - alice'
    ```
+2. On your laptop, open **T3 Code**, connect to your new lab-PC environment, and add **`D:\microscopy\users\alice\lab-data-analysis`** as a project.
 
-   The workspace ACL grants Modify to the member and Full Control to Administrators and SYSTEM. Check effective access on the shared directories, including inherited group permissions and any protected descendants. The member needs read/execute on the shared Python and models and write access to their own workspace. Grant access to a separate raw archive explicitly for the authorized acquisition.
+---
 
-2. Check for `E:\microscopy\models\bact_phase_omnitorch_0`, the weight for the GPU environment's `bact_phase_omni` model. If it is missing, the administrator can stage a verified copy from the existing cache at `C:\Users\t3\.cellpose\models\bact_phase_omnitorch_0` without granting access to the owner's profile. Use the shared model directory in all new accounts.
+## Part 3 — Day-to-Day Workflow
 
-3. Create the startup script and password-backed task. The script uses the member's own T3 CLI, binds to their assigned loopback port, and writes logs in their workspace. Start the task after the member pairs their account in Part 2.
+### A. Using the Shared Lab Hub (`:8896`)
 
-   ```powershell
-   $scriptBody = @'
-   $env:Path = "$env:USERPROFILE\.local\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;" + $env:Path
-   $env:T3CODE_PORT = '__PORT__'
-   $root = '__WORKSPACE__'
-   $log = Join-Path $root 'logs\t3-serve.log'
-   Set-Location -LiteralPath $root
-   while ($true) {
-       if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 20MB)) {
-           Move-Item -LiteralPath $log -Destination "$log.old" -Force
-       }
-       $cli = Join-Path $env:APPDATA 'npm\t3.cmd'
-       if (Test-Path -LiteralPath $cli) {
-           Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] Starting T3 Code on port $env:T3CODE_PORT"
-           & $cli serve --no-browser --host 127.0.0.1 --port $env:T3CODE_PORT 2>&1 |
-               Out-File -LiteralPath $log -Append -Encoding UTF8
-           Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] T3 Code exited with $LASTEXITCODE"
-       } else {
-           Add-Content -LiteralPath $log -Encoding UTF8 "[$(Get-Date -Format o)] Waiting for $cli"
-       }
-       Start-Sleep -Seconds 15
-   }
-   '@
-   $scriptBody.Replace('__PORT__', "$t3Port").Replace('__WORKSPACE__', $workspace.Replace("'", "''")) |
-       Set-Content -LiteralPath $script -Encoding UTF8 -ErrorAction Stop
-   Set-LabAcl $script /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${memberSid}:RX"
-   $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-   $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script
-   $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $workspace
-   $trigger = New-ScheduledTaskTrigger -AtStartup
-   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-   $registration = @{
-       TaskName = $task
-       Action = $action
-       Trigger = $trigger
-       Settings = $settings
-       User = $principal
-       RunLevel = 'Limited'
-   }
-   try {
-       Register-ScheduledTask @registration -Password ([pscredential]::new($principal, $password).GetNetworkCredential().Password) -ErrorAction Stop | Out-Null
-   } finally {
-       Remove-Variable password
-   }
-   (Get-ScheduledTask -TaskName $task).Principal | Select-Object UserId, LogonType, RunLevel
-   ```
+1. **Create & protect your User Folder:**
+   - Click **+ Add User Folder**, enter your name, set a **password**, and choose:
+     - **Public read-only (default):** everyone on the Hub can view your experiments in Position Viewer and Data Explorer, but cannot create, rename, delete, move, retry, or save reviews.
+     - **Private:** hides your experiments from listings and blocks Position Viewer, Data Explorer, exports, and reports until unlocked with your password.
+   - Open any existing folder and click **⚙ Folder Access** to set/change its password or toggle Public vs Private.
+   - **Access rules to know:**
+     - Unlocking lasts **12 hours** per Hub port (scoped to your browser).
+     - Five wrong password attempts within 60 seconds pause further attempts for that folder from your IP (`429 Too Many Requests`).
+     - Changing a protected folder's password or privacy setting **always requires re-entering the current password** (even if unlocked in the browser).
+     - Moving an experiment between folders requires write access to **both** folders.
+     - The Hub file browser hides `D:\microscopy\hub\users`, and new experiments cannot point `raw_dir` / `masks_dir` into another user's private Hub folder.
 
-   Verify `LogonType` is `Password` and `RunLevel` is `Limited`. A password-backed task can run before the member signs in. The administrator must update the task's stored credential when the Windows password changes. Keep passwords and pairing codes out of logs and agent prompts.
+2. **Adding & running an experiment (`+ New Experiment`):**
+   - **Step 1 — Type & Folder:** Choose Microscopy or ScanLag, pick your folder, and browse `D:\microscopy\raw\` (or an attached SSD).
+   - **Step 2 — Position / Plate Map:**
+     - Starts cleanly with `Condition` only. Add optional columns in one click (`+ Strain`, `+ Notes`, `+ Replicate`), add custom field names inline, or click `×` on a header to remove a column.
+     - **Bulk fill:** Type a range such as `0-9` or `0-7, 12-15` (immediately checks and highlights matching rows), or Shift-click checkboxes, then fill any non-empty fields and click **Apply to N selected**. You can also paste directly from Excel/CSV.
+   - **Step 3 — Analyses & Run:**
+     - Pick presets (e.g. `founder_v2` on GPU, `raw_viewer`, or ScanLag).
+     - Optional **Custom Omnipose model weights**: browse to any fine-tuned `bact_phase_omni`-architecture weights file (e.g. under `D:\microscopy\models\`).
+     - Optional **Min cell area (px²)**: defaults to `25 px²` for Omnipose/threshold runs (merges 8-connected small fragments back into touching neighbors to avoid splitting single cells). For pre-computed `masks_dir`, merging is skipped unless you explicitly enter a cutoff. The effective cutoff is recorded in `onboarding_manifest.json`.
+   - **Defocused frames:** Automatically detected during tracking (and computed on demand for older caches) and marked with dashed vertical lines / shaded bands on Explorer time-axis charts and timeline ticks + warning badges in Position Viewer.
 
-4. Invite the member through the GitHub repository's **Settings → Collaborators** or **Collaborators and teams**. A repository admin already signed in with `gh` can send the invitation below. Choose the appropriate access level if the repository is organization-owned. The member must accept the invitation with their own GitHub account. [GitHub collaborator API](https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator)
+### B. Developing & Testing on Your Own Fork via the Shared Hub
 
-   ```powershell
-   gh api --method PUT "repos/hrappeport-HUJI/lab-data-analysis/collaborators/$githubUser"
-   ```
+Once your fork exists at `D:\microscopy\users\<name>\lab-data-analysis`, it automatically appears in the Hub header's **Code** dropdown (showing `label (branch @ commit) — path`):
 
-5. Give the member their Windows account, workspace path, T3 port, viewer range, and the published v2.2 revision. Confirm that all GPU users can access the same integrated default GPU lock. If the lab sets `LAB_MICROSCOPY_GPU_LOCK`, provision one common path with the access required by the lock implementation. Coordinate the same setting for any existing account that uses the GPU.
+1. Select your fork in the **Code** dropdown. Only **your browser** switches to fork mode; the rest of the lab stays on `main`.
+2. **Viewer edits (`microscopy/position_viewer/web/*` and `explorer.py`):**
+   - Edit files in `D:\microscopy\users\<name>\lab-data-analysis` (via T3 Code or your editor) and refresh Position Viewer or Data Explorer — assets serve with `Cache-Control: no-store` and `explorer.py` reloads automatically whenever any `position_viewer/*.py` file changes.
+   - Public image tiles still use browser caching; only fork pages/Explorer and private folders disable caching.
+3. **Analysis pipeline edits (`founder_tracker.py`, `fast_omnipose.py`, `onboarding.py`, ScanLag scripts):**
+   - Launch a new experiment in your Hub folder while your fork is selected. The Hub runs the worker subprocess with `PYTHONPATH` pointed at your fork, shares the global GPU lock, and records `executed_branch` and `executed_commit` in the manifest and Hub summary.
+   - Clicking **Retry** on a failed job reuses its original code source unless you explicitly override it.
+4. **Opening a PR to `main`:**
+   - Sync with upstream (`git fetch upstream && git rebase upstream/main`), push your branch (`git push -u origin <branch>`), and open a GitHub PR to `hrappeport-HUJI/lab-data-analysis:main`.
+5. **When you DO need a separate dev server port (`8900–8909`):**
+   - Only if you are adding new HTTP routes in `server.py` or editing the Hub itself (`hub.py` / `hub.html`). Start a temporary viewer/dev server on your assigned port from your clone without touching port `8896`.
 
-## Part 2 — New User First-Time Setup (~5 min)
+### C. Standalone CLI / Agent Session Prompt Template
 
-1. Sign in to Windows once as `t3-<name>` so Windows creates your profile. Alternatively, from the lab PC use `runas.exe /profile /user:".\t3-maya" powershell.exe` with your assigned name. Run the following in that user's **non-elevated** PowerShell. Use the lab-approved T3 version. The example matches the CLI installed on the lab PC when this guide was written.
-
-   ```powershell
-   whoami
-   $workspace = 'E:\microscopy\users\maya'
-   $t3Port = 3774
-   $env:Path = "$env:USERPROFILE\.local\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;" + $env:Path
-   npm.cmd install --global --prefix "$env:APPDATA\npm" t3@0.1.8
-   t3.cmd --version
-   ```
-
-2. Pair with your own T3 account using the assigned port. Using `t3.cmd connect link --headless` authorizes T3 Connect cleanly without installing a competing background service (the lab's password-backed Scheduled Task stays the sole launcher). Alternatively, `t3.cmd up --connect --no-lan` also works; if `t3.cmd service status` shows `up` installed a per-user service, run `t3.cmd service uninstall` before starting the Scheduled Task.
-
-   ```powershell
-   $env:T3CODE_PORT = "$t3Port"
-   $env:T3CODE_HOST = '127.0.0.1'
-   $t3Home = Join-Path $env:USERPROFILE '.t3'
-   $serviceEnv = Join-Path $t3Home 'service.env'
-   New-Item -ItemType Directory -Path $t3Home -Force | Out-Null
-   if (Test-Path -LiteralPath $serviceEnv) { throw 'Existing T3 configuration. Ask the administrator to check this profile.' }
-   @("T3CODE_PORT=$t3Port", 'T3CODE_HOST=127.0.0.1') |
-       Set-Content -LiteralPath $serviceEnv -Encoding Ascii
-   t3.cmd connect link --headless
-   t3.cmd status
-   ```
-
-   Finish the browser sign-in on any device (e.g., your laptop) using the URL and code printed by `t3.cmd connect link --headless`, then ask the administrator to start your Scheduled Task from Part 1:
-
-   ```powershell
-   Start-ScheduledTask -TaskName $task
-   ```
-
-   Sign in to T3 Code on your own device with the same T3 account and open your connected environment. Check the server log in your workspace if it stays offline. [T3 background service](https://github.com/pingdotgg/t3code/blob/main/docs/user/background-service.md) · [T3 Connect troubleshooting](https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md)
-
-3. Install your chosen provider CLI per account if needed. In T3 Code, open **Settings → Providers** for the connected environment and use your own subscription or approved billing account. For host-side CLI sign-in from the `t3-<name>` profile, use `claude auth login` for Claude Code, `codex login` for Codex, or launch `gemini` and select Google sign-in if Gemini is available in your T3 release. Confirm the provider shows as available and send a short test request. [T3 provider setup](https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md)
-
-4. Accept the GitHub invitation and clone from the same Windows profile. Replace the identity below. For a v2.2 revision outside the default branch, use `git switch --detach REVISION` with the supplied commit, tag or `origin/BRANCH`. Add the clone as a project in your **connected lab PC environment** in T3 Code. Give your agent the separate absolute acquisition and output paths under your workspace.
-
-   ```powershell
-   git --version
-   gh auth login --hostname github.com --git-protocol https --web
-   gh auth setup-git
-   git config --global user.name 'Your Name'
-   git config --global user.email 'YOUR_GITHUB_EMAIL'
-   $repo = Join-Path $workspace 'lab-data-analysis'
-   git clone https://github.com/hrappeport-HUJI/lab-data-analysis.git $repo
-   Set-Location -LiteralPath $repo
-   git status --short --branch
-   git rev-parse HEAD
-   ```
-
-5. Set up each PowerShell process that runs microscopy. Put your clone on `PYTHONPATH` and use the shared interpreters. The `-B` flag suppresses bytecode writes into shared directories. The module entry point `python -m microscopy` is equivalent to `lab-microscopy`. This avoids duplicating a roughly 15 GB environment.
-
-   ```powershell
-   $repo = 'E:\microscopy\users\maya\lab-data-analysis'
-   Set-Location -LiteralPath $repo
-   $env:PYTHONPATH = $repo
-   $env:CELLPOSE_LOCAL_MODELS_PATH = 'E:\microscopy\models'
-   $cpu = 'E:\microscopy\env\Scripts\python.exe'
-   $gpu = 'E:\microscopy\env-gpu\Scripts\python.exe'
-
-   & $cpu -B -c "import microscopy; print(microscopy.__file__)"
-   & $cpu -B -m microscopy mm-metadata --help
-   & $cpu -B -m microscopy.position_viewer build --help
-   & $gpu -B -c "import importlib.util; assert importlib.util.find_spec('microscopy.gpu_lock'), 'Missing integrated GPU lock'"
-   & $gpu -B -m microscopy.fast_omnipose --help
-   ```
-
-   Check that the import path is inside your clone. If the viewer or lock is missing, check the revision with the maintainer before starting GPU analysis. Copy these settings into each agent terminal or your own launcher. Use the default shared lock unless the administrator gave everyone a common override. Keep `LAB_MICROSCOPY_DISABLE_GPU_LOCK` unset.
-
-## Part 3 — Day-to-Day Agent Workflow
-
-Start a thread in your lab PC project. Fill in the paths and assigned viewer ports.
+When running custom scripts or an agent directly in your T3 Code project (`D:\microscopy\users\<name>\lab-data-analysis`):
 
 ```text
 Use AGENTS.md, skills/microscopy-experiment/SKILL.md and its workflow
-reference. My clone is E:\microscopy\users\maya\lab-data-analysis.
-The raw acquisition is E:\microscopy\users\maya\data\EXPERIMENT.
+reference. My fork is D:\microscopy\users\<name>\lab-data-analysis.
+Raw acquisition (read-only): D:\microscopy\raw\<EXPERIMENT> (or D:\microscopy\users\<name>\data\<EXPERIMENT>).
 Write configs, caches, logs and outputs under a new directory in
-E:\microscopy\users\maya\work. Treat the acquisition as read-only.
-Use Position Viewer port 8900 and Review Workbench port 8901.
+D:\microscopy\users\<name>\work.
 
-Use the shared CPU/GPU interpreters and read-only model directory from
-docs/multi_user_onboarding.md. Check the checkout revision, GPU lock,
-free disk and available RAM. Inspect raw TIFFs, fields, channel mapping
-and frame coverage. Extract a Micro-Manager CSV with python -m microscopy
-mm-metadata where applicable. Check elapsed times, exposures and channel
-IDs. Ask me about missing acquisition details or analysis decisions.
-
-Run a bounded GPU pilot with microscopy.fast_omnipose and its online
-founder tracker. Keep the shared GPU lock enabled. Save candidate JSON
-and labels in the pilot folder. Report queued time separately. Once
-inference starts, verify progress and arm a terminal-state and stall
-watcher as described in AGENTS.md. Run heavy work below normal priority.
-Report singlets, tagged frame-0 doublets, excluded founders and their
-reasons, contact/engulfment losses, and PI annotation checks. Leave
-ghost_lysis disabled. Show me representative events before scaling up.
-
-Build a Position Viewer v2 cache with inputs supported by the checkout
-and use python -m microscopy.position_viewer --cache-dir <cache> --port 8900.
-Give me the access URL through the approved local or Tailscale route.
-For saved corrections, use a compatible lab-microscopy project with
-tracking.events set to founder_v2 and open python -m microscopy.workbench
-on port 8901. Use complete segmentation coverage for measurements that
-exclude all detected cells from fluorescence backgrounds. Save
-corrections through the review API and keep the original run.
-
-After review, analyze the explicit run ID with --reviewed-only. Use
-microscopy.founder_plots to generate the requested figures from the
-frozen result directory with verified measurement and eligibility
-choices. Report the commit, run ID, review revision, excluded and missing
-counts, and result path. Check with me before expanding the pilot.
+Use the shared CPU/GPU interpreters (E:\microscopy\env\Scripts\python.exe and
+E:\microscopy\env-gpu\Scripts\python.exe) with PYTHONPATH set to my fork and
+CELLPOSE_LOCAL_MODELS_PATH=D:\microscopy\models. Keep the shared GPU lock
+enabled (do not set LAB_MICROSCOPY_DISABLE_GPU_LOCK). Run heavy work below
+normal priority. For standalone dev servers use port 8900 (leave Hub :8896
+alone).
 ```
 
-For an on-PC browser, use `--host 127.0.0.1 --no-auth` on Position Viewer only when other users on that PC may see the data. Loopback is shared by Windows users. For approved remote review, use key authentication and restrict access to your own client address, for example `--host 0.0.0.0 --allow-client 100.101.102.103/32` with your client's actual Tailscale IP. Have the administrator allow only the assigned viewer port and authorized address through Windows Firewall. Keep access URLs with keys private. The T3 server port and viewer ports are separate. See the [Review Workbench network options](microscopy/README.md#reviewing-from-another-computer).
+---
 
-### Lab Hub folders and code checkouts
-
-- A password-protected Hub folder needs its current password to change its privacy or password, even in a browser that has already unlocked it. Unlocking lasts 12 hours per Hub port. Five wrong passwords within a minute block further tries for that folder from the same address for up to a minute.
-- The Hub's **Code** picker lists `main` and checkouts in `D:\microscopy\users\<name>\lab-data-analysis`, `D:\microscopy\worktrees\<name>`, the same folders on `E:` and the roots in `MICROSCOPY_CODE_ROOTS`. Each entry shows its folder, branch, commit and path. The Hub reads branch and commit from `.git` files and never runs `git` in another user's checkout. An administrator can limit the list by setting `MICROSCOPY_ALLOWED_CODE_SOURCES` on the Hub account to paths or Hub IDs separated by `;` or `,`. `main` stays listed.
-- **Retry** reruns a failed experiment with its original code checkout. Each finished run records the branch and commit it actually ran as `executed_branch` and `executed_commit` in its manifest and Hub summary.
-- The Hub file browser hides the Hub's `users` folder. New experiments cannot read raw or mask folders inside another user's private Hub folder until that folder is unlocked.
-- With precomputed masks (`masks_dir`), founder tracking keeps small mask fragments unless you set a minimum cell area. `onboarding_manifest.json` records the cutoff used as `min_cell_area_px` (with `min_cell_area_px_requested` and `min_cell_area_px_source`).
-
-## Part 4 — Quick Troubleshooting Table
+## Part 4 — Quick Troubleshooting
 
 | Symptom | Check and fix |
 | --- | --- |
-| Scheduled Task or T3 environment offline | The administrator can run `Get-ScheduledTaskInfo -TaskName 'T3 Code Server - maya'` and inspect the member's `logs\t3-serve.log`. Confirm the task principal, stored password and batch logon rights. Check that the member's `%APPDATA%\npm\t3.cmd` exists. If the task is running, check `Test-NetConnection 127.0.0.1 -Port 3774` and the member's `t3.cmd status`. Start or repair only the named member's task. |
-| Port already in use | Check `Get-NetTCPConnection -LocalPort 8900 -State Listen`. Choose another assigned viewer port or use `--port 0` where supported and read the printed URL. For a T3 port conflict, have the administrator update the member's startup script and align the member's `service.env` and Connect setup. Leave the existing listener alone. |
-| Waiting on the GPU lock | Report the job as queued. Keep the shared lock enabled and let the current job release it. If waiting persists after GPU activity ends, ask the administrator to check the common lock path and its permissions. Leave other jobs and the lock file alone. |
-| Too little disk space or RAM | Check the output volume with `Get-PSDrive -Name E` and available RAM with `(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory` (KiB). The project pipeline refuses to run below 3 GB free disk. Budget space for labels, caches, runs, results and backups. Use a smaller pilot or the assigned SSD workspace. |
-| Permission denied on a shared path | Verify `whoami` and have the administrator check the exact path and its ancestors with `icacls`. Shared Python and models need Read & Execute. Your workspace needs Modify. Keep model downloads and generated output out of shared directories. Coordinate any raw archive access with its owner. |
+| Hub unreachable on `:8896` | Check `Get-NetTCPConnection -LocalPort 8896 -State Listen` and read `D:\microscopy\logs\hub-stderr.log`. Restart using `D:\microscopy\start-hub.ps1` (never kill non-python processes). |
+| Fork does not appear in Hub **Code** dropdown | Confirm `D:\microscopy\users\<name>\lab-data-analysis\microscopy\position_viewer` exists and that the Hub account (`t3`) has Read & Execute ACL on `lab-data-analysis\` plus Traverse `(X)` on `D:\microscopy\users\<name>`. If `MICROSCOPY_ALLOWED_CODE_SOURCES` is set, add the checkout there. Click **Refresh** in the Hub. |
+| Locked out of a Hub folder (`403` / `429`) | After 5 wrong passwords in 60 s, wait up to 60 s for the cooldown. If a password is forgotten, an administrator on the lab PC can reset `password_hash = ''` (and `read_public = 1` if needed) for that user in `D:\microscopy\hub\hub.sqlite`. |
+| Scheduled Task or T3 environment offline | Admin runs `Get-ScheduledTaskInfo -TaskName 'T3 Code Server - <name>'` and checks `D:\microscopy\users\<name>\logs\t3-serve.log`. Confirm `LogonType = Password`, `%APPDATA%\npm\t3.cmd` exists, and `T3CODE_HOME` matches `D:\microscopy\users\<name>\.t3`. |
+| Waiting on the GPU lock | Another microscopy or ScanLag GPU job is running — let it finish and release the lock cleanly. Keep `LAB_MICROSCOPY_DISABLE_GPU_LOCK` unset. |
+| Disk space low | Check `Get-PSDrive C, D, E`. Keep all active outputs, caches, and `.t3` state on `D:\` (4 TB NVMe); only use `E:\` for archive and shared read-only Python envs. |
+| Permission denied on shared Python / models | Verify `whoami` and check ACLs with `icacls`. Shared `E:\microscopy\env*` and `D:\microscopy\models` must grant Read & Execute to the member; run Python with `-B` so it never writes `__pycache__` into shared folders. |
