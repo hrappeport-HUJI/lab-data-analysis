@@ -826,6 +826,10 @@ def test_onboarding_focus_timeline_after_tracking_finishes(tmp_path):
         assert data["records"] == []
         assert data["defocused_frames"] == [1]
         assert data["focus_scores"] == [1.0, 0.0, 1.0]
+        assert data["registration"]["1"]["accepted"] is None
+        assert data["registration"]["2"]["reference_frame"] == 0
+        assert data["registration"]["2"]["raw_to_origin_yx"] == [0., 0.]
+        assert np.array_equal(np.load(out / f"cache_{preset}" / "0" / "Phase-2048.npy"), planes)
         assert data["min_cell_area_px"] == 29
 
 @pytest.mark.parametrize(("threshold", "remaining_area"), [(25, 27), (28, 0)])

@@ -1042,7 +1042,8 @@ def test_founder_v2_stop_on_event_and_no_silent_fallback(tmp_path, monkeypatch):
         pdir = raw_dir / pos_name
         pdir.mkdir(parents=True, exist_ok=True)
         for t in range(8):
-            img = np.full((64, 64), 2000, dtype=np.uint16)
+            # Stable field texture distinguishes stage motion from symmetric cell division.
+            img = np.random.default_rng(42).integers(1800, 2200, (64, 64), dtype=np.uint16)
             if t < 2:
                 # Single dark bacterium
                 img[28:36, 26:38] = 800
