@@ -58,7 +58,7 @@ Alternatives tried on the same tags:
 
 ## Contact-rescue validation (2026-11-15)
 
-All project copies and outputs are under `E:/microscopy/work/contact_rescue/`. Each pipeline replay used four workers at below-normal priority. Saved labels were reused with `resume_from`; segmentation settings and manifest digests passed the pipeline validation. All 652 Set A and 936 pilot label planes were checked equal to the copied reference planes. Original projects, raw images, runs and reviews were not modified.
+All project copies and outputs are under `D:/NQBLabHub/work/contact_rescue/`. Each pipeline replay used four workers at below-normal priority. Saved labels were reused with `resume_from`; segmentation settings and manifest digests passed the pipeline validation. All 652 Set A and 936 pilot label planes were checked equal to the copied reference planes. Original projects, raw images, runs and reviews were not modified.
 
 Set A: reference `run-34bebd975c26`; unchanged-code replay `run-ca07b47bb820`; contact-rescue replay `run-f5d8a2804106`. The unchanged-code replay reproduced every supplied reference score. Parameters were evaluated on Set A, not the held-out Set B.
 
@@ -261,7 +261,7 @@ No human reviews were transferred between runs.
 
 Inspected `qc/changes_1.png` through `changes_4.png` and `qc/detail.png`,
 rendered with `RunReviewModel.render(mode="phase", width=128, outlines=True)`
-(detail width 96), under `E:/microscopy/work/cell_lineage/`.
+(detail width 96), under `D:/NQBLabHub/work/cell_lineage/`.
 Each row includes baseline, production loss/contact and the new event frames.
 A review-only `pilot_review/project` projects 5,951 observations through first
 events, retains every segmentation plane for background exclusion, and points
@@ -308,6 +308,6 @@ run assembly/review requires much more memory than a single tracker pair.
 Preserve source catalogs and masks when making first-event review projections.
 
 All configs, scores, matching records, contact sheets, benchmarks and replay
-scripts are retained under `E:/microscopy/work/cell_lineage/`; acquisition and
+scripts are retained under `D:/NQBLabHub/work/cell_lineage/`; acquisition and
 existing production/review projects were read-only. This implementation does
 not satisfy the requested production accuracy threshold.

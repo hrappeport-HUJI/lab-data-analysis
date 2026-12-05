@@ -4,15 +4,16 @@ Lessons from the first day on the lab PC (Windows 10, `DESKTOP-I8INR24`, 2026-11
 
 ## Machine and layout
 
-- **Disks.** C: is a 500 GB NVMe SSD with little free space. E: is a 1 TB **spinning hard disk** (Seagate ST1000DM003) that holds data, environments and outputs under `E:\microscopy\`. D: is a shared USB SSD that new acquisitions arrive on.
-- **Two data-heavy jobs on E: at once thrash the disk.** Indexing 87 GB dropped to 11 MB/s while a benchmark read the same disk. Run one I/O-heavy job at a time, or move the active acquisition to an SSD.
-- **Layout under `E:\microscopy\`:** `raw\` (acquisitions, never written to), `work\<experiment>\` (projects, runs, results, notebooks), `code\` (frozen code exports, see below), `env\` (main Python 3.12 environment), `env-gpu\` (Omnipose and CUDA PyTorch), `logs\`.
+- **Disks.** C: is a 500 GB NVMe SSD with little free space. D: is a 4 TB SSD that holds everything under `D:\NQBLabHub\` since 2026-12-05. E: is a 1 TB **spinning hard disk** (Seagate ST1000DM003); `E:\microscopy\` is the pre-move copy, kept as a backup only.
+- **Two data-heavy jobs on the hard disk at once thrash it.** Indexing 87 GB on E: dropped to 11 MB/s while a benchmark read the same disk. Keep active data on the SSD.
+- **Layout under `D:\NQBLabHub\`:** `hub\` (Hub database and experiments), `users\<name>\` (member workspaces), `raw\` (acquisitions, never written to by analyses), `work\<experiment>\` (pre-Hub projects, runs, results, notebooks), `code\` (frozen code exports, see below), `env\` (main Python 3.12 environment), `env-gpu\` (Omnipose and CUDA PyTorch), `env-scanlag\`, `env-delta3\`, `python\` (uv interpreters), `models\`, `logs\`. Full table: `docs/multi_user_onboarding.md`.
+- **Moving the shared environments.** uv environments store absolute paths in `pyvenv.cfg`, inside `Scripts\python.exe` itself, in every launcher `.exe` in `Scripts\`, and in the editable-install finders in `site-packages`. What worked for the move to `D:\NQBLabHub` (see `logs\migrate\` there): copy the folder, recreate the `python\cpython-3.x-…` junctions, run `uv venv --allow-existing --python <new interpreter> <env>` (rewrites `pyvenv.cfg` and `python.exe`, keeps the packages), then `uv pip install --reinstall --no-deps -r <freeze of the old env>` with the editable lines pointed at the new checkout and `--extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match` for CUDA torch (rewrites the launchers). The uv cache was incomplete, so `--offline` failed. Run Python from outside the repo when checking where `microscopy` is imported from: the current folder comes first on `sys.path`.
 
 ## Python environments
 
 - **Anaconda on this PC is unusable.** `C:\ProgramData\Anaconda3` is conda 22.9 on Python 3.9. Its base is read-only, conda crashes, and its pip fails on a permission error. Use `uv` (installed at `%USERPROFILE%\.local\bin\uv.exe`) with `UV_PYTHON_INSTALL_DIR` and `UV_CACHE_DIR` on E:.
-- **Main environment:** `uv venv --python 3.12 E:\microscopy\env`, then `uv pip install -e <repo>[test] scikit-image jupyterlab`.
-- **GPU environment** (`E:\microscopy\env-gpu`, Python 3.10):
+- **Main environment:** `uv venv --python 3.12 D:\NQBLabHub\env`, then `uv pip install -e <repo>[test] scikit-image jupyterlab`.
+- **GPU environment** (`D:\NQBLabHub\env-gpu`, Python 3.10):
   - Installing `omnipose` replaces CUDA PyTorch with a CPU build. Reinstall `torch` from `https://download.pytorch.org/whl/cu126` afterwards, and check that `torch.cuda.is_available()` returns True.
   - Omnipose 1.1.4 imports `aicsimageio`, which needs `tifffile==2023.2.28`. Newer versions fail with `'_TIFF' object has no attribute 'RESUNIT'`.
   - It also needs `numpy<2`.
@@ -24,8 +25,8 @@ Lessons from the first day on the lab PC (Windows 10, `DESKTOP-I8INR24`, 2026-11
 - **Start servers and multi-hour runs detached.** Use a small `.ps1` launcher started with `Start-Process ... -WindowStyle Hidden`, writing its log and a status file next to the data. Examples: `work\KLYEPEC\review\start_viewer.ps1` and `work\KLYEPEC\rescue_job.ps1`. Agents may still watch them; they should not own them.
 - **Freeze the code a production run uses.** The main environment has the repo checkout installed in editable mode, and agents edit that checkout on their own branches. A run that imports from it mid-edit would mix code versions. Export the exact commit and run from that:
   ```
-  git archive <commit> microscopy | tar -x -C E:\microscopy\code\frozen-<sha>
-  set PYTHONPATH=E:\microscopy\code\frozen-<sha>
+  git archive <commit> microscopy | tar -x -C D:\NQBLabHub\code\frozen-<sha>
+  set PYTHONPATH=D:\NQBLabHub\code\frozen-<sha>
   ```
   Spawned worker processes inherit `PYTHONPATH`.
 - **Resuming from saved labels still re-reads every raw image.** It recomputes quality numbers and the cell list for each frame: about 30 minutes for 5,304 frames from the hard disk. Reusing those per-frame results as well is an open speed-up.

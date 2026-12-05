@@ -21,6 +21,7 @@ import time
 from typing import Any
 import unicodedata
 
+from ..lab_paths import lab_root, lab_roots
 from ..onboarding import list_presets
 from ..review_report import compute_review_report, _collect_from_cache, render_markdown_report
 from ..storage import utc
@@ -90,7 +91,7 @@ def _matches(encoded, password):
     )
 
 
-CODE_SOURCE_ROOTS = ("D:/microscopy", "E:/microscopy")
+CODE_SOURCE_ROOTS = tuple(str(root) for root in lab_roots())
 ALLOWED_CODE_SOURCES_ENV = "MICROSCOPY_ALLOWED_CODE_SOURCES"
 
 
@@ -257,11 +258,12 @@ def _list_windows_drives(*, refresh: bool = False) -> list[dict[str, Any]]:
 def _quick_shortcuts() -> list[dict[str, str]]:
     """Return existing helpful starting folders for the file browser sidebar."""
     candidates: list[tuple[str, Path]] = []
+    root = lab_root()
     for label, p in (
-        ("Microscopy SSD (D:\\microscopy)", Path("D:\\microscopy")),
-        ("Raw Data (D:\\microscopy\\raw)", Path("D:\\microscopy\\raw")),
-        ("Models (D:\\microscopy\\models)", Path("D:\\microscopy\\models")),
-        ("Archive (E:\\microscopy)", Path("E:\\microscopy")),
+        (f"Lab SSD ({root})", root),
+        (f"Raw Data ({root / 'raw'})", root / "raw"),
+        (f"Models ({root / 'models'})", root / "models"),
+        ("Old HDD (E:\\microscopy)", Path("E:\\microscopy")),
     ):
         if p.is_dir():
             candidates.append((label, p))

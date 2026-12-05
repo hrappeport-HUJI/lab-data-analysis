@@ -1,7 +1,7 @@
 # Frame-parallel validation (Windows, 2026-11-15)
 
-Reference: `E:/microscopy/work/pilot3_bench/Pilot_3/runs/run-34bebd975c26`.
-Scratch project: `E:/microscopy/work/frame_parallel/Pilot_3`, initialized by copying only the reference project's `project.json` and `manifest.json`. Fields: 2, 11, 18, 22 (163 frames each). All raw inputs and the existing reference run remained read-only; the editable installation and environment were not changed.
+Reference: `D:/NQBLabHub/work/pilot3_bench/Pilot_3/runs/run-34bebd975c26`.
+Scratch project: `D:/NQBLabHub/work/frame_parallel/Pilot_3`, initialized by copying only the reference project's `project.json` and `manifest.json`. Fields: 2, 11, 18, 22 (163 frames each). All raw inputs and the existing reference run remained read-only; the editable installation and environment were not changed.
 
 ## Exact-equivalence gate
 
@@ -12,11 +12,11 @@ Final fresh run: `run-b8e92181168e`, implementation commit `ed516a684142f0714a0e
 Reproduce with the same Python/environment:
 
 ```powershell
-python microscopy/tools/compare_runs.py E:/microscopy/work/pilot3_bench/Pilot_3/runs/run-34bebd975c26 E:/microscopy/work/frame_parallel/Pilot_3/runs/run-b8e92181168e
-python E:/microscopy/work/frame_parallel/score_against_tags.py run-b8e92181168e
+python microscopy/tools/compare_runs.py D:/NQBLabHub/work/pilot3_bench/Pilot_3/runs/run-34bebd975c26 D:/NQBLabHub/work/frame_parallel/Pilot_3/runs/run-b8e92181168e
+python D:/NQBLabHub/work/frame_parallel/score_against_tags.py run-b8e92181168e
 ```
 
-The copied/adapted scorer uses `E:/microscopy/work/Pilot_3_ground_truth.csv`. Final score: agreement **73/87**, divisions **42/44**, timing exact/within 1/within 2 frames **21/35/42**, not grown **6/6**. Full logs: `compare_final.log` and `score_final.json` in the scratch root.
+The copied/adapted scorer uses `D:/NQBLabHub/work/Pilot_3_ground_truth.csv`. Final score: agreement **73/87**, divisions **42/44**, timing exact/within 1/within 2 frames **21/35/42**, not grown **6/6**. Full logs: `compare_final.log` and `score_final.json` in the scratch root.
 
 An earlier fresh prototype run, `run-ac4972e65d00`, also passed the identical comparison and scores. Independently recalculating baseline PI and PI series for that run and the reference produced **7,388 exactly identical measurement rows** (`compare_pi.py`, `pi_compare.log`, `pi_compare.json` in the scratch root). PI was not recalculated a second time for the final run: its complete canonical measurement inputs are identical to the reference, and measurement code is unchanged. YFP measurements were not independently recalculated.
 
@@ -36,7 +36,7 @@ One intermediate attempt (`run-c338f77cd7d4`) failed on Windows denying atomic r
 
 ## Repository checks
 
-- `python -m pytest microscopy/tests -vv --basetemp=E:/microscopy/work/frame_parallel/pytest_atomic`: **50 passed, 1 skipped**, two upstream scikit-image/NumPy deprecation warnings. The skip is Windows symlink privilege support.
+- `python -m pytest microscopy/tests -vv --basetemp=D:/NQBLabHub/work/frame_parallel/pytest_atomic`: **50 passed, 1 skipped**, two upstream scikit-image/NumPy deprecation warnings. The skip is Windows symlink privilege support.
 - Scheduling coverage includes reverse completion order, bounded outstanding work, round-robin dispatch, worker counts, resume with missing labels and stale sidecars, changed field indices, exclusions and threshold precedence. Existing tests cover stage jitter, static contacts, fusion and Windows unguarded launch failure.
 - `python -m pytest plate_reader/tests -q`: cannot collect three modules because the supplied environment lacks `openpyxl` and `plotly`. The environment was deliberately left unchanged.
 

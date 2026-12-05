@@ -13,7 +13,8 @@ For microscopy use the repo-contained `skills/microscopy-experiment/SKILL.md` an
 ## Shared Multi-User Lab PC
 
 - Use your own clone and write outputs, caches and logs inside your assigned user workspace. Treat raw acquisitions as read-only.
-- Reuse `E:\microscopy\env-gpu`, `E:\microscopy\env` and `E:\microscopy\models` read-only. Put your clone on `PYTHONPATH` and use the shared interpreters directly. Use the preinstalled PyTorch and CUDA stack.
+- Everything on the lab PC lives on the SSD under `D:\NQBLabHub` (layout: `docs/multi_user_onboarding.md`, "Storage Layout"). `E:\microscopy` is a backup from before the move; don't write there.
+- Reuse `D:\NQBLabHub\env-gpu`, `D:\NQBLabHub\env` and `D:\NQBLabHub\models` read-only. Put your clone on `PYTHONPATH` and use the shared interpreters directly. Use the preinstalled PyTorch and CUDA stack.
 - Leave other users' processes, viewers and files alone. Bind viewers to loopback by default and use your assigned viewer ports or `--port 0` where supported.
 - Let the automatic GPU lock queue jobs on the shared GPU. Keep the lock enabled and use the same lock path across accounts. Check free disk and available RAM before large jobs.
 

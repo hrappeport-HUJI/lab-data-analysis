@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable
 
 from ..gpu_lock import gpu_lock, gpu_lock_disabled
+from ..lab_paths import shared_env_python
 from ..onboarding import list_presets as list_microscopy_presets
 from ._gitinfo import git_head_info
 
@@ -111,14 +112,7 @@ def find_scanlag_python() -> str:
     env_py = os.environ.get("SCANLAG_PYTHON")
     if env_py and Path(env_py).is_file():
         return str(Path(env_py).resolve())
-    candidates = [
-        Path(r"E:\microscopy\env-scanlag\Scripts\python.exe"),
-        Path(r"E:\microscopy\env-scanlag\bin\python"),
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return str(cand)
-    return sys.executable
+    return shared_env_python("env-scanlag") or sys.executable
 
 
 def _import_scanlag_scans():
@@ -758,13 +752,7 @@ def find_gpu_python() -> str | None:
     env_py = os.environ.get("MICROSCOPY_GPU_PYTHON")
     if env_py and Path(env_py).is_file():
         return str(Path(env_py).resolve())
-    for cand in (
-        Path(r"E:\microscopy\env-gpu\Scripts\python.exe"),
-        Path(r"E:\microscopy\env-gpu\bin\python"),
-    ):
-        if cand.is_file():
-            return str(cand)
-    return None
+    return shared_env_python("env-gpu")
 
 
 def _run_microscopy_job(
@@ -909,7 +897,7 @@ register_experiment_type(
         icon="🔬",
         description="Micro-Manager / 2D TIFF fields: Position Viewer, Omnipose founder tracking, colony fluorescence, and review workbench.",
         input_label="Raw microscopy images folder (on this PC or external drive)",
-        input_placeholder=r"Click Browse… or paste path (e.g. D:\microscopy\raw\MyExperiment)",
+        input_placeholder=r"Click Browse… or paste path (e.g. D:\NQBLabHub\raw\MyExperiment)",
         map_kind="positions",
         viewer_kind="position_viewer",
         default_presets=("founder_v2",),
