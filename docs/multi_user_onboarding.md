@@ -281,6 +281,7 @@ Everything lives on the SSD under **`D:\NQBLabHub\`**. The old paths still work 
 | **My fork isn't in the Hub's Code dropdown** | Make sure `D:\NQBLabHub\users\<name>\lab-data-analysis` finished cloning (Step 4) and click **Refresh** in the Hub. If still missing, an admin can re-run the two `Set-LabAcl` lines for `$hubSid` from Step 1. |
 | **Locked out of a Hub folder** | After 5 wrong passwords in a minute, wait 60 seconds and try again. If a password is forgotten, an admin can clear `password_hash` for that user in `D:\NQBLabHub\hub\hub.sqlite`. |
 | **Member's T3 environment shows offline on their Mac** | Admin runs `Get-ScheduledTaskInfo -TaskName 'T3 Code Server - <name>'` and checks `D:\NQBLabHub\users\<name>\logs\t3-serve.log`. |
+| **Cannot open GPU lock** | Ask an admin to grant lab accounts Modify access on the parent directory and existing lock file as shown in the appendix. The Windows default is `%ProgramData%\lab-microscopy\gpu.lock`. If `LAB_MICROSCOPY_GPU_LOCK` is configured, check the reported path and ensure every account and the Hub runner use that same file. |
 | **Job says waiting on GPU lock** | Another GPU analysis is currently running — wait for it to finish; your job will start automatically. |
 
 ---
@@ -294,6 +295,11 @@ An admin runs this once after setting up `D:\NQBLabHub`, and again after moving 
 $hubSid = '*' + (Get-LocalUser -Name 't3').SID.Value
 function Set-LabAcl { & icacls.exe @args | Out-Host; if ($LASTEXITCODE -ne 0) { throw 'icacls failed' } }
 $root = 'D:\NQBLabHub'
+# The default GPU lock is outside the hardened data tree. Lab accounts
+# need to create the lock and replace its adjacent holder metadata here.
+$lockDir = Join-Path $env:ProgramData 'lab-microscopy'
+New-Item -ItemType Directory -Force -Path $lockDir | Out-Null
+Set-LabAcl $lockDir /grant '*S-1-5-32-545:(OI)(CI)M' /T
 Set-LabAcl $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${hubSid}:(OI)(CI)M" '*S-1-5-32-545:(OI)(CI)RX'
 Set-LabAcl "$root\hub" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${hubSid}:(OI)(CI)M"
 Set-LabAcl "$root\raw" /grant '*S-1-5-32-545:(OI)(CI)M'

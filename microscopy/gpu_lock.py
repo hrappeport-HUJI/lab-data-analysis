@@ -62,7 +62,10 @@ def default_gpu_lock_path(lock_path: str | Path | None = None) -> Path:
     if configured:
         return Path(configured)
     if os.name == "nt":
-        return Path(os.environ.get("PROGRAMDATA", tempfile.gettempdir())) / "lab-microscopy" / "gpu.lock"
+        programdata = os.environ.get("PROGRAMDATA")
+        if not programdata:
+            raise RuntimeError("Set PROGRAMDATA or configure a shared LAB_MICROSCOPY_GPU_LOCK path")
+        return Path(programdata) / "lab-microscopy" / "gpu.lock"
     return _temp_lock_path()
 
 
@@ -186,12 +189,7 @@ def gpu_lock(
         yield
         return
 
-    path = default_gpu_lock_path(lock_path)
-    fallback = None
-    if os.name == "nt" and lock_path is None and not os.environ.get("LAB_MICROSCOPY_GPU_LOCK"):
-        fallback = _temp_lock_path()
-
-    path = path.resolve()
+    path = default_gpu_lock_path(lock_path).resolve()
     holder_path = path.with_name(path.name + ".holder.json")
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     next_notice = time.monotonic()
@@ -206,13 +204,8 @@ def gpu_lock(
                 break
             try:
                 file = _open_lock_file(path)
-            except OSError:
-                if fallback is None:
-                    raise
-                path = fallback.resolve()
-                holder_path = path.with_name(path.name + ".holder.json")
-                fallback = None
-                continue
+            except OSError as exc:
+                raise OSError(exc.errno, f"Cannot open GPU lock {path}: {exc}") from exc
             try:
                 acquired = _try_lock(file)
                 if acquired:

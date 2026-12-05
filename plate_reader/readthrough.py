@@ -98,10 +98,6 @@ def add_ratios(table, design):
     return table
 
 
-def _relative_variance(mean, se):
-    return (se / mean) ** 2 if mean != 0 else np.nan
-
-
 def readthrough(table, design):
     """Readthrough per test reporter and condition, with errors from biological replicates.
 
@@ -136,11 +132,16 @@ def readthrough(table, design):
             if len(test_ratio) > 1 and len(in_frame_ratio) > 1:
                 test_se = test_ratio.std(ddof=1) / np.sqrt(len(test_ratio))
                 in_frame_se = in_frame_ratio.std(ddof=1) / np.sqrt(len(in_frame_ratio))
-                variance = _relative_variance(row["test_ratio"], test_se) + _relative_variance(row["in_frame_ratio"], in_frame_se)
+                intact_mean = row["in_frame_ratio"]
+                ratio = row["test_ratio"] / intact_mean
+                variance = test_se ** 2 + (ratio * in_frame_se) ** 2
                 if np.isfinite(blank_se):
-                    variance += _relative_variance(row["test_ratio"], blank_se / test["green"].mean())
-                    variance += _relative_variance(row["in_frame_ratio"], blank_se / in_frame["green"].mean())
-                row["se_percent"] = abs(row["readthrough_percent"]) * np.sqrt(variance)
+                    # Both means use the same blank. Each usable well's R:G
+                    # changes by -1/green per unit increase in that blank.
+                    test_slope = (1 / test.loc[test["ratio"].notna(), "green"]).mean()
+                    intact_slope = (1 / in_frame.loc[in_frame["ratio"].notna(), "green"]).mean()
+                    variance += (blank_se * (ratio * intact_slope - test_slope)) ** 2
+                row["se_percent"] = 100 / abs(intact_mean) * np.sqrt(variance)
             else:
                 row["se_percent"] = np.nan
             summary.append(row)

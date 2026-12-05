@@ -2148,7 +2148,7 @@ button:hover{{background:rgba(137,222,203,.26)}}
             hub_root = s.hub.root
             return self.json_reply(browse_directories(
                 query.get("path"), refresh=refresh,
-                blocked_roots=[s.hub.users_dir],
+                blocked_roots=[s.hub.users_dir, *s.hub.private_roots(self._readable_private_folders())],
                 hidden_files={hub_root: {"hub.sqlite", "hub.sqlite-wal", "hub.sqlite-shm", "hub.sqlite-journal",
                                          ".hub_session_secret"}},
             ))

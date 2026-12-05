@@ -42,8 +42,17 @@ def test_readthrough_follows_the_papers_formula():
     # the test replicates agree, so its error comes from the intact replicates and the autofluorescence
     in_frame_se = np.std([0.5, 0.6], ddof=1) / np.sqrt(2)
     blank_se = np.std([8, 12], ddof=1) / np.sqrt(2)
-    expected = np.sqrt((in_frame_se / 0.55) ** 2 + (blank_se / 1500 / 0.005) ** 2 + (blank_se / 1000 / 0.55) ** 2)
+    expected = np.sqrt((in_frame_se / 0.55) ** 2 + (blank_se * (0.00075 / 0.005 - 0.001 / 0.55)) ** 2)
     assert summary.loc[0, "se_percent"] == pytest.approx(summary.loc[0, "readthrough_percent"] * expected)
+
+
+def test_shared_blank_cancels_for_identical_reporters():
+    data = table([row("A1", "delta", 0, 1, 8, 100), row("A2", "delta", 0, 2, 12, 100),
+                  row("A3", "intact", 0, 1, 30, 100), row("A4", "intact", 0, 2, 30, 100),
+                  row("A5", "tga", 0, 1, 30, 100), row("A6", "tga", 0, 2, 30, 100)])
+    summary, _ = rt.readthrough(data, rt.ReadthroughDesign(**DESIGN))
+    assert summary.loc[0, "readthrough_percent"] == pytest.approx(100)
+    assert summary.loc[0, "se_percent"] == pytest.approx(0)
 
 
 def test_autofluorescence_is_taken_per_condition():

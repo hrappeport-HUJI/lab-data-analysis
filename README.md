@@ -31,6 +31,8 @@ pip install -r requirements.txt
 | `scripts/build_notebook.py` | Writes an experiment's notebook from its config. Figures only with `"figures": true`; its last cell writes the results page |
 | `scripts/build_reader_viewer.py` | Writes `results.html`, the interactive page of an experiment: every well's curves and numbers, filters by plate-map trait, observables added in the page |
 
+Readthrough summaries propagate each condition's shared autofluorescence blank through the test-to-in-frame ratio. Recalculating older summaries can change `se_percent` and plotted error bars. The readthrough estimates, replicate values and output columns stay the same.
+
 To analyze a run, give an agent the `reader-experiment` skill, or follow it yourself. Each notebook prints the commit it ran on, so a result can be traced back to its code.
 
 Tests:

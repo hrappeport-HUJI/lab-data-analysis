@@ -91,16 +91,25 @@ def test_environment_and_explicit_paths(monkeypatch, lock_path, holder_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ProgramData default")
-def test_windows_default_falls_back_if_programdata_cannot_be_opened(monkeypatch, tmp_path):
+def test_windows_default_reports_shared_lock_permission_error(monkeypatch, tmp_path):
     from microscopy import gpu_lock as lock_module
 
     programdata = tmp_path / "ProgramData"
-    programdata.touch()
+    shared = programdata / "lab-microscopy" / "gpu.lock"
     monkeypatch.setenv("PROGRAMDATA", str(programdata))
     monkeypatch.setattr(lock_module.tempfile, "gettempdir", lambda: str(tmp_path))
     assert default_gpu_lock_path() == programdata / "lab-microscopy" / "gpu.lock"
-    with gpu_lock():
-        assert (tmp_path / "lab-microscopy-gpu.lock.holder.json").exists()
+    original_open = lock_module._open_lock_file
+
+    def deny_shared(path):
+        if path == shared:
+            raise PermissionError(13, "access denied")
+        return original_open(path)
+
+    monkeypatch.setattr(lock_module, "_open_lock_file", deny_shared)
+    with pytest.raises(PermissionError) as error, gpu_lock():
+        pytest.fail("Acquired a private lock")
+    assert str(shared) in str(error.value) and "access denied" in str(error.value)
 
 
 _CHILD = """

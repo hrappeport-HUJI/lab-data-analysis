@@ -312,7 +312,8 @@ def browse_directories(
     """Read-only file browser for selecting a raw acquisition or masks directory.
 
     ``blocked_roots`` are hidden from listings and refused as browse targets (the Hub passes its
-    ``users`` folder). ``hidden_files`` maps a folder to file names to leave out of its listing.
+    ``users`` folder and private experiment roots inaccessible to the session).
+    ``hidden_files`` maps a folder to file names to leave out of its listing.
     """
     blocked = []
     for root in blocked_roots or ():

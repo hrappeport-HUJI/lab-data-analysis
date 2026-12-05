@@ -1992,8 +1992,20 @@ def test_browse_and_inputs_cannot_reach_private_hub_folders(tmp_path, monkeypatc
         bob_cache = tmp_path / "bob_cache"
         _make_cache(bob_cache)
         srv.hub.register_existing("bob-old", name="Old", owner="Bob", cache_dirs=[bob_cache])
+        external = tmp_path / "archived_outputs"
+        external.mkdir()
+        with srv.hub.connect() as db:
+            db.execute("UPDATE experiments SET out_dir=? WHERE id=?", (str(external), "bob-old"))
+        srv.hub.create_user("Alice", "alice-pw", read_public=False)
+        alice_cookie = http_req(port, "/hub-api/users/Alice/unlock", method="POST",
+                                body={"password": "alice-pw"})[1]["Set-Cookie"].split(";")[0]
+        for private in (external, bob_cache):
+            assert browse(private, alice_cookie)[0] == 403
+            assert browse(private, cookie)[0] == 200
+        entries = json.loads(browse(tmp_path, alice_cookie)[2])["dirs"]
+        assert not {external.name, bob_cache.name} & {entry["name"] for entry in entries}
         assert bob_cache.resolve() in srv.hub.private_roots()
-        assert srv.hub.private_roots(["bob"]) == []
+        assert srv.hub.private_roots(["bob"]) == [(srv.hub.users_dir / "alice").resolve()]
         status, _, _ = http_req(port, "/hub-api/experiments", method="POST",
                                 body=dict(steal, raw_dir=str(bob_cache)))
         assert status == 403
