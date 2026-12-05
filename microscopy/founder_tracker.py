@@ -4,8 +4,7 @@ Tracks individual bacterial founders across phase-contrast (and optional
 propidium iodide / YFP fluorescence) time-lapse stacks without per-frame
 colony-wide object graphs. Key mechanisms:
 
-1. **Stage-drift estimation** via 2x-binned central ``phase_cross_correlation``,
-   gated by correlation error and maximum jump to reject corrupted frames.
+1. **Stage-drift estimation** via multiscale field translation and tile agreement.
 2. **Phase-darkness label filter** removing Omnipose background-ripple
    hallucinations (labels whose median phase / frame background median exceeds
    ``dark_ratio_max``, default ``0.85``, i.e. refractility ``r > -0.15``).
@@ -93,7 +92,7 @@ class TrackerConfig:
     drift_max_jump: float = 30.0
 
     # Focus quality control
-    focus_drop_ratio: float = 0.60
+    focus_drop_ratio: float = 0.55
     focus_baseline_frames: int = 3
 
     # Observational PI trajectory & epistemic annotation (non-circular by default:
@@ -175,6 +174,13 @@ class FounderResult:
     frame0_scores: dict[str, Any] = field(default_factory=dict)
     frame_labels: dict[int, list[int]] = field(default_factory=dict)
 
+    @property
+    def gap_edges(self):
+        frames = sorted(self.frame_labels)
+        return [{"source_frame": left, "target_frame": right,
+                 "skipped_frames": list(range(left + 1, right)), "requires_review": True}
+                for left, right in zip(frames, frames[1:]) if right > left + 1]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "founder_id": self.founder_id,
@@ -204,6 +210,7 @@ class FounderResult:
             "r_post": self.r_post,
             "delta_r": self.delta_r,
             "contains_gap": self.contains_gap,
+            "gap_edges": self.gap_edges,
             "contains_defocus_pause": self.contains_defocus_pause,
             "used_transient_contact_split": self.used_transient_contact_split,
             "flags": list(self.flags),
@@ -956,7 +963,7 @@ class _FounderState:
 
 
 class FocusMonitor:
-    """Accumulate framewise sharpness against the early focused baseline."""
+    """Compare sharpness to recent good frames, capped at the initial good-frame median."""
 
     def __init__(self, cfg: TrackerConfig, phase0: np.ndarray | None = None):
         self.cfg = cfg
@@ -984,13 +991,15 @@ class FocusMonitor:
                 self.last_focus_ratio = float(score / self.baseline_focus)
                 self.focus_scores[frame_idx] = self.last_focus_ratio
                 if (score < self.cfg.focus_drop_ratio * self.baseline_focus
-                        and grad < .70 * np.median(self.grad_history[-self.cfg.focus_baseline_frames:])):
+                        and grad < .70 * min(np.median(self.grad_history[:9]),
+                                             np.median(self.grad_history[-self.cfg.focus_baseline_frames:]))):
                     is_focused = False
                     self.defocused_frames.append(frame_idx)
             if is_focused:
                 self.focus_history.append(score)
                 self.grad_history.append(grad)
-                self.baseline_focus = float(np.median(self.focus_history[-self.cfg.focus_baseline_frames:]))
+                self.baseline_focus = float(min(np.median(self.focus_history[:9]),
+                                                np.median(self.focus_history[-self.cfg.focus_baseline_frames:])))
                 if frame_idx == 0 and score > 0:
                     self.focus_scores[0] = 1.0
 
@@ -1013,6 +1022,7 @@ class FieldTracker:
         yfp0: np.ndarray | None = None,
         dark_filter_applied: bool = False,
         cfg: TrackerConfig | None = None,
+        focus_preview: Sequence[np.ndarray] = (),
     ) -> None:
         self.cfg = cfg or TrackerConfig()
         self.H, self.W = labels0.shape[:2]
@@ -1033,6 +1043,20 @@ class FieldTracker:
         self.prev_phase_bin = thumbnail(phase0)[0] if phase0 is not None else None
         self.focus = FocusMonitor(self.cfg, phase0)
         self.focus.registration[0] = Registration(0, accepted=(0., 0.), confidence="origin").row()
+        self.focus.registration[0]["raw_to_origin_yx"] = [0., 0.]
+        if phase0 is not None and len(focus_preview) >= 2:
+            later = np.min([sharpness(im) for im in focus_preview], axis=0)
+            initial = np.array([self.focus.focus_history[0], self.focus.grad_history[0]])
+            if np.all(initial < later * [self.cfg.focus_drop_ratio, .70]):
+                self.focus.defocused_frames.append(0)
+                self.focus.focus_scores[0] = float(initial[0] / later[0])
+                self.focus.baseline_focus = None
+                self.focus.focus_history.clear()
+                self.focus.grad_history.clear()
+                self.focus.registration[0] = Registration(0).row()
+                self.prev_phase_bin = None
+                l0 = np.zeros_like(l0)
+                self.prev_usable_labels = l0
 
         pop_stats = compute_frame0_population_stats(l0)
         bg_pi0 = fast_bg_median(pi0) if pi0 is not None else None
@@ -1070,7 +1094,7 @@ class FieldTracker:
                     lower_frame=0,
                     upper_frame=0,
                     last_identity_frame=-1,
-                    tracking_end_reason="not_segmented",
+                    tracking_end_reason="initial_defocus" if 0 in self.defocused_frames else "not_segmented",
                 )
                 self.states[fid] = _FounderState(
                     founder_id=fid,
@@ -1267,7 +1291,7 @@ class FieldTracker:
         frame_idx: int,
         phase_image: np.ndarray | None,
         shift_override: tuple[float, float] | None = None,
-    ) -> tuple[bool, float, float]:
+    ) -> tuple[bool, float | None, float | None]:
         """Evaluate focus QC and stage shift on ``phase_image`` before segmentation."""
         focused = self.focus.check_focus(frame_idx, phase_image)
         rows = self.focus.registration
@@ -1279,7 +1303,9 @@ class FieldTracker:
                 result = shift_override
             elif shift_override is not None:
                 result = Registration(ref, shift_override, shift_override, confidence="supplied")
-            elif phase_image is None or self.prev_phase_bin is None:
+            elif self.prev_phase_bin is None and phase_image is not None:
+                result = Registration(frame_idx, accepted=(0., 0.), confidence="origin")
+            elif phase_image is None:
                 result = Registration(ref, confidence="unmeasured")
             else:
                 current, scale = thumbnail(phase_image)
@@ -1390,7 +1416,9 @@ class FieldTracker:
         self.defocused_after_last_use = True
         for st in self.states.values():
             if st.active:
-                st.contains_defocus_pause = True
+                st.contains_defocus_pause |= record_defocus
+                if not record_defocus and "registration_unknown" not in st.flags:
+                    st.flags.append("registration_unknown")
 
     def step(
         self,
@@ -1418,7 +1446,7 @@ class FieldTracker:
         self.cum_dy += dy
         self.cum_dx += dx
         self.cum_shifts[frame_idx] = (self.cum_dy, self.cum_dx)
-        self.focus.registration[frame_idx]["raw_to_origin_yx"] = self.cum_shifts[frame_idx]
+        self.focus.registration[frame_idx]["raw_to_origin_yx"] = list(self.cum_shifts[frame_idx])
         if phase_image is not None:
             self.prev_phase_bin = thumbnail(phase_image)[0]
 
@@ -1784,6 +1812,13 @@ class FieldTracker:
             if div_frame is not None:
                 div_idx = next(i for i, (fr, _) in enumerate(st.counts) if fr == div_frame)
                 lo_frame = st.counts[div_idx - 1][0] if div_idx > 0 else 0
+                proof = [lo_frame] + [fr for fr, _ in st.counts[div_idx:div_idx + cfg.persist]]
+                if any(b > a + 1 for a, b in zip(proof, proof[1:])):
+                    st.flags.append("possible_gap_division_review")
+                    newly_finished[fid] = self._finalize(
+                        st, "lost", div_frame, lo_frame, frame_idx, "unconfirmed_gap_division"
+                    )
+                    continue
                 newly_finished[fid] = self._finalize(
                     st, "division", div_frame, lo_frame, div_frame, "division"
                 )
@@ -1908,7 +1943,10 @@ class FieldTracker:
                 continue
             if self.defocused_after_last_use or st.last_seen < self.last_usable_frame:
                 miss_start = st.first_missing if st.first_missing is not None else min(recording_last_frame, st.last_seen + 1)
-                reason = "defocus_truncated" if self.defocused_after_last_use and st.first_missing is None else "missing"
+                reason = "missing"
+                if self.defocused_after_last_use and st.first_missing is None:
+                    reason = ("defocus_truncated" if self.last_frame in self.defocused_frames
+                              else "registration_truncated")
                 results[fid] = self._finalize(st, "lost", miss_start, st.last_seen, miss_start, reason)
             elif st.last_seen >= recording_last_frame or st.last_seen >= self.last_usable_frame:
                 results[fid] = self._finalize(
@@ -1930,7 +1968,7 @@ def track_field(
     cfg: TrackerConfig | None = None,
 ) -> dict[str, FounderResult]:
     """Track all founders in a single field across ``labels_seq``."""
-    if not labels_seq:
+    if len(labels_seq) == 0:
         return {}
     cfg = cfg or TrackerConfig()
     tracker = FieldTracker(
@@ -1941,6 +1979,7 @@ def track_field(
         yfp0=yfp0,
         dark_filter_applied=dark_filter_applied,
         cfg=cfg,
+        focus_preview=phase_seq[1:3] if phase_seq is not None else (),
     )
     for f in range(1, len(labels_seq)):
         if not tracker.active_ids():
@@ -2067,10 +2106,12 @@ class FounderV2Events:
             yfp0=yfp0,
             dark_filter_applied=self.dark_filter_applied,
             cfg=self.tcfg,
+            focus_preview=[im for f in (frame + 1, frame + 2)
+                           if (im := self._read_optional(f, self.structure_channel)) is not None],
         )
 
     def update(self, frame: int, labels: np.ndarray, current_nodes: Sequence[Mapping[str, Any]]) -> None:
-        if self.tracker is None or not self.tracker.active_ids():
+        if self.tracker is None:
             return
         rel = int(frame) - self.baseline
         if rel <= 0:
@@ -2092,6 +2133,7 @@ class FounderV2Events:
             return
         rel = int(frame) - self.baseline
         if rel > 0:
+            self.tracker.focus.registration[rel] = Registration(self.tracker.last_usable_frame).row()
             self.tracker.pause_defocused(rel)
 
     def finish(self, recording_last_frame: int) -> dict[str, dict[str, Any]]:
@@ -2127,6 +2169,10 @@ class FounderV2Events:
                 "is_doublet": bool(res.is_doublet),
                 "contains_gap": bool(res.contains_gap),
                 "flags": list(res.flags),
+                "gap_edges": [{**edge, "source_frame": edge["source_frame"] + self.baseline,
+                              "target_frame": edge["target_frame"] + self.baseline,
+                              "skipped_frames": [f + self.baseline for f in edge["skipped_frames"]]}
+                              for edge in res.gap_edges],
                 "observation_ids": obs_ids,
                 "growth_ratio": res.growth_ratio,
                 "elongation_ratio": res.elongation_ratio,

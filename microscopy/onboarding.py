@@ -492,6 +492,9 @@ def _check_cancelled(ctx: dict[str, Any]) -> None:
 
 def _cache_focus_metadata(sources, structure, n_frames, monitor):
     """Score remaining frames in acquisition order as the cache reads each plane."""
+    from .registration import RegistrationTimeline
+
+    transforms = RegistrationTimeline(monitor.registration)
     scores = [None] * n_frames
     defocused = []
     registration = {}
@@ -511,6 +514,7 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
                     defocused.append(idx)
                 if ordinal in monitor.focus_scores:
                     scores[idx] = round(monitor.focus_scores[ordinal], 3)
+            transforms.observe(ordinal, plane, ordinal not in monitor.defocused_frames)
             if ordinal in monitor.registration:
                 registration[idx] = monitor.registration[ordinal]
             return plane
@@ -889,6 +893,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                     pi0=pi0,
                     yfp0=yfp0,
                     cfg=tcfg,
+                    focus_preview=[_read_phase(i) for i in range(1, min(3, n_frames))],
                 )
                 del l0, ph0, pi0
 
@@ -998,6 +1003,8 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "last_valid_frame": viewer_index(res.last_identity_frame),
                         "event_frame": viewer_index(res.event_frame),
                         "tracking_end_reason": res.tracking_end_reason,
+                        "flags": res.flags,
+                        "gap_edges": res.gap_edges,
                         "pi_status": res.pi_status,
                         "pi_0": res.pi_0,
                         "pi_max": res.pi_max,

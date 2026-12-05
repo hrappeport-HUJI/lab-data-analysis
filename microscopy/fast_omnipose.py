@@ -36,6 +36,7 @@ from microscopy.founder_tracker import (
     fast_bg_median,
     filter_phase_dark_labels,
 )
+from microscopy.registration import RegistrationTimeline
 from microscopy.gpu_lock import gpu_lock, gpu_lock_disabled
 
 # Network shape of bact_phase_omni (boundary-field Omnipose model, 2 input channels, 2D).
@@ -607,6 +608,7 @@ class FastOmniposeRunner:
                 yfp0=yfp0,
                 dark_filter_applied=True,
                 cfg=self.cfg,
+                focus_preview=[phase_reader(i) for i in range(1, min(3, num_frames))],
             )
             t_track0 = time.perf_counter() - t0
             if writer is not None and out_dir is not None:
@@ -739,6 +741,18 @@ class FastOmniposeRunner:
                 )
 
             results = tracker.finish(recording_last_frame=num_frames - 1)
+            timeline = RegistrationTimeline(tracker.focus.registration)
+            timeline.reference_frame = tracker.last_usable_frame
+            timeline.reference = tracker.prev_phase_bin
+            timeline.to_origin[:] = tracker.cum_shifts[tracker.last_usable_frame]
+            for frame in range(profiles[-1].frame + 1, num_frames):
+                plane = phase_reader(frame)
+                timeline.observe(frame, plane, tracker.focus.check_focus(frame, plane))
+            self.frame_qc = {
+                frame: {"registration": row, "focus_ratio": tracker.focus_scores.get(frame),
+                        "focused": frame not in tracker.defocused_frames}
+                for frame, row in timeline.rows.items()
+            }
             for profile in profiles:
                 profile.registration = tracker.focus.registration.get(profile.frame)
                 profile.focus_ratio = tracker.focus_scores.get(profile.frame)
@@ -814,6 +828,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "n_founders": len(results),
         "results": {fid: res.to_dict() for fid, res in results.items()},
         "frames": [p.__dict__ for p in profiles],
+        "frame_qc": runner.frame_qc,
     }
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(payload, indent=2))

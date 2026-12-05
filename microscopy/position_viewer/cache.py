@@ -258,6 +258,12 @@ def _record(row, event, timeline, obs_list=()):
         pi_high_frame=timeline.get(event.get("pi_high_frame")),
         baseline_frame=timeline[row["baseline_frame"]],
     )
+    if "gap_edges" in event:
+        rec["gap_edges"] = [{**edge, "source_frame": timeline[edge["source_frame"]],
+                             "target_frame": timeline[edge["target_frame"]],
+                             "skipped_frames": [timeline[f] for f in edge["skipped_frames"] if f in timeline]}
+                            for edge in event["gap_edges"]]
+        rec["flags"] = event.get("flags", [])
     for key in _EVENT_NUMERIC_FIELDS:
         val = _finite_number(event.get(key))
         if val is not None:
@@ -358,10 +364,15 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
                 unassigned.extend(polygons)
         return assigned, unassigned, labels
 
+    quality = {q["frame"]: q for q in run.get("quality", [])
+               if q["field"] == field and q["channel"] == structure}
     entry = _entry(field, project.config.get("conditions", {}).get(field, ""))
     _write_position(root, entry, times, records, channels, overlays, tracking={
         "run_id": run_id,
         "manifest_digest": project.config["manifest_digest"],
+        "defocused_frames": [timeline[f] for f, q in quality.items() if q.get("focused") is False],
+        "registration": {timeline[f]: q["registration"] for f, q in quality.items() if "registration" in q},
+        "focus_scores": [quality.get(f, {}).get("focus_ratio") for f in frames],
         "frames": frames,
         "structure_channel": structure,
     })

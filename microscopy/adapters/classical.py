@@ -45,10 +45,16 @@ class ThresholdSegmenter:
 
 class OverlapTracker:
     require_overlap = True
+    register_field = True
 
     def link(self, previous, current, *, previous_labels, current_labels, parameters):
         if not previous or not current:
             return []
+        dy, dx = parameters.get("current_to_previous_yx", (0., 0.))
+        if dy or dx:
+            previous = [{**p, "x": p["x"] - dx, "y": p["y"] - dy} for p in previous]
+            previous_labels = ndimage.shift(previous_labels, (-dy, -dx), order=0,
+                                            mode="constant", prefilter=False)
         spatial = cKDTree([(p["x"], p["y"]) for p in previous])
         candidates = {p["id"]: [] for p in previous}
         ambiguous_parents = set()

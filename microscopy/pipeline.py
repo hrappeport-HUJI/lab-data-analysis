@@ -16,7 +16,8 @@ from scipy import ndimage
 from . import __version__
 from .adapters import get_adapter
 from .colony import ColonyEvents
-from .founder_tracker import FounderV2Events
+from .founder_tracker import FounderV2Events, FocusMonitor, TrackerConfig
+from .registration import Registration, RegistrationTimeline
 from .images import read_frame, quality
 from .storage import Project, utc, write_json, file_digest
 from .system import lower_priority
@@ -286,6 +287,12 @@ def _follow_field(job):
     default_skip = events_mode == "founder_v2"
     skip_links = colony is not None and bool(tp.get("skip_pairwise_links", default_skip))
 
+    carry = getattr(tracker, "carry_one_gap", False)
+    classical = getattr(tracker, "register_field", False) and not skip_links
+    independent_qc = classical and events_mode != "founder_v2"
+    monitor = FocusMonitor(TrackerConfig()) if independent_qc else None
+    project = Project(project_root) if independent_qc else None
+    registration = RegistrationTimeline()
     for record in records:
         frame = record["frame"]
         check_disk(directory)  # stop resumably if free space runs low while replaying
@@ -293,9 +300,24 @@ def _follow_field(job):
         if prepared["schema_version"] != 1:
             raise ValueError("Unknown prepared-frame schema")
         q, current = prepared["quality"], prepared["nodes"]
+        link_params = tp
+        link_registered = True
+        if independent_qc and q["usable"]:
+            image = read_frame(project, field, frame, cfg["structure_channel"])
+            focused = monitor.check_focus(frame, image)
+            row = registration.observe(frame, image, focused)
+            q.update(registration=row, focus_ratio=monitor.focus_scores.get(frame), focused=focused)
+            link_registered = row["accepted"] is not None
+            if link_registered:
+                link_params = {**tp, "current_to_previous_yx": row["accepted"]}
         qc.append(q)
         if not q["usable"]:
-            if type(tracker).__name__ != "CellLineageTracker":
+            if independent_qc or events_mode == "founder_v2":
+                ref = (colony.tracker.last_usable_frame + colony.baseline
+                       if colony_started and events_mode == "founder_v2" else registration.reference_frame)
+                q["registration"] = Registration(ref).row()
+                q["focus_ratio"] = None
+            if not carry:
                 previous, previous_labels, last_frame = [], None, frame
             if colony_started:
                 colony.skip(frame)
@@ -340,26 +362,43 @@ def _follow_field(job):
             elif baseline == frame:
                 colony.start(frame, labels, current, founders)
                 colony_started = True
+        if isinstance(colony, FounderV2Events) and colony.tracker is not None:
+            rel = frame - colony.baseline
+            row = colony.tracker.focus.registration.get(rel)
+            if row is not None:
+                q["registration"] = {**row, "reference_frame": row["reference_frame"] + colony.baseline}
+                q["focus_ratio"] = colony.tracker.focus_scores.get(rel)
+                q["focused"] = rel not in colony.tracker.defocused_frames
+                if classical:
+                    link_registered = row["accepted"] is not None
+                    if link_registered:
+                        link_params = {**tp, "current_to_previous_yx": row["accepted"]}
+        transform = q.get("registration", {}).get("raw_to_origin_yx")
+        if transform is not None:
+            for node in current:
+                node["registered_y"] = node["y"] + transform[0]
+                node["registered_x"] = node["x"] + transform[1]
         step = int(cfg.get("expected_frame_step", 1))
-        if not skip_links:
-            if (previous or type(tracker).__name__ == "CellLineageTracker") and last_frame is not None and (frame == last_frame + step or
-                    (type(tracker).__name__ == "CellLineageTracker" and frame == last_frame + 2 * step)):
+        if not skip_links and link_registered:
+            if (previous or carry) and last_frame is not None and (frame == last_frame + step or
+                    (carry and frame == last_frame + 2 * step)):
                 edges.extend(
                     tracker.link(
                         previous,
                         current,
                         previous_labels=previous_labels,
                         current_labels=labels,
-                        parameters=tp,
+                        parameters=link_params,
                     )
                 )
-            elif type(tracker).__name__ == "CellLineageTracker":
+            elif carry:
                 tracker.reset()
         observations.extend(current)
         # Heartbeat: lets a person or agent see that a long run is progressing (or has stalled).
         write_json(directory / "progress" / f"{fi:04}.json",
                    {"field": field, "frame": frame, "done": len(qc), "total": len(records), "updated": utc()})
-        previous, previous_labels, last_frame = current, labels, frame
+        if link_registered:
+            previous, previous_labels, last_frame = current, labels, frame
     # Publish a final replay count even when the last (or every) frame was excluded.
     write_json(directory / "progress" / f"{fi:04}.json",
                {"field": field, "frame": records[-1]["frame"], "done": len(qc),

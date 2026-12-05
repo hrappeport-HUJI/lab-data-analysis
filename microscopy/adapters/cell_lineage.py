@@ -11,6 +11,8 @@ class CellLineageTracker:
     child coverage; near ties abstain. This sparse assignment never allocates an
     N-by-N matrix. Missing footprints survive one frame, behind observed cells.
     """
+    carry_one_gap = True
+
     def reset(self):
         self.carry = None
         self.nodes = {}
