@@ -18,6 +18,7 @@ def main(argv=None):
         help="Write the metadata table (times, exposures) from Micro-Manager metadata.txt files",
     )
     s.add_argument("folder")
+    s.add_argument("--z-slice", type=int)
     s.add_argument("--output", required=True)
     s = sub.add_parser(
         "init", help="Hash and index an explicitly configured acquisition"
@@ -62,7 +63,7 @@ def main(argv=None):
         elif args.command == "mm-metadata":
             from .micromanager import build_table
 
-            result = build_table(args.folder, args.output)
+            result = build_table(args.folder, args.output, z_slice=args.z_slice)
         elif args.command == "init":
             from .importing import initialize
 

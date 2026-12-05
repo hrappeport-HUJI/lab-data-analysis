@@ -17,7 +17,7 @@ BASE_COLUMNS = ["field", "frame", "channel", "time_s", "exposure_ms", "file", "w
 LEVEL_KEY = re.compile(r"^(?P<device>[A-Za-z0-9]+)-(?P<name>[A-Za-z0-9]+)_Level$")
 
 
-def read_position(metadata_path):
+def read_position(metadata_path, *, z_slice=None):
     """Rows for one position folder's metadata.txt."""
     metadata_path = Path(metadata_path)
     field = re.fullmatch(r"Pos(\d+)", metadata_path.parent.name)
@@ -25,9 +25,19 @@ def read_position(metadata_path):
         raise ValueError(f"Expected a Pos<N> folder: {metadata_path.parent}")
     data = json.loads(metadata_path.read_text())
     rows = []
+    seen = set()
+    slices = set()
     for key, entry in data.items():
         if not key.startswith("FrameKey-"):
             continue
+        plane = int(key.rsplit("-", 1)[1])
+        slices.add(plane)
+        if z_slice is not None and plane != z_slice:
+            continue
+        image_key = (field.group(1), int(entry["Frame"]), entry["Channel"])
+        if image_key in seen:
+            raise ValueError(f"Duplicate metadata record {image_key}. Select a single --z-slice.")
+        seen.add(image_key)
         row = {
             "field": field.group(1),
             "frame": int(entry["Frame"]),
@@ -43,10 +53,14 @@ def read_position(metadata_path):
             if m:
                 row[f"light_{m['device']}_{m['name']}".lower()] = value
         rows.append(row)
+    if len(slices) > 1 and z_slice is None:
+        raise ValueError(f"Multiple Z slices in {metadata_path}. Select --z-slice.")
+    if z_slice is not None and z_slice not in slices:
+        raise ValueError(f"Requested Z slice {z_slice} missing in {metadata_path}")
     return rows
 
 
-def build_table(acquisition, output):
+def build_table(acquisition, output, *, z_slice=None):
     """Write the metadata table for every Pos*/metadata.txt under ``acquisition``. Returns a summary."""
     acquisition, output = Path(acquisition), Path(output)
     if output.exists():
@@ -56,13 +70,8 @@ def build_table(acquisition, output):
     files = sorted(acquisition.glob("Pos*/metadata.txt"), key=lambda p: int(p.parent.name[3:]))
     if not files:
         raise FileNotFoundError(f"No Pos*/metadata.txt under {acquisition}")
-    rows = [r for f in files for r in read_position(f)]
-    seen = set()
+    rows = [r for f in files for r in read_position(f, z_slice=z_slice)]
     for r in rows:
-        key = (r["field"], r["frame"], r["channel"])
-        if key in seen:
-            raise ValueError(f"Duplicate metadata record {key}")
-        seen.add(key)
         if not (acquisition / r["file"]).is_file():
             raise FileNotFoundError(f"metadata.txt lists a missing image: {r['file']}")
     rows.sort(key=lambda r: (int(r["field"]), r["frame"], r["channel"]))

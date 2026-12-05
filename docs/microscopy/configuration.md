@@ -64,3 +64,13 @@ Exposure normalization is off. Enabling `normalize_exposure` requires `linear_re
 
 
 Frame preparation saves atomic label planes and versioned node/QC sidecars under each run's `prepared/` directory. Sidecars are always regenerated, including on resume; only validated label planes from identically configured segmentation are reused. `field_plan.json` freezes frame ordering and effective threshold parameters, including the original first-frame threshold precedence even when that frame is excluded. Segmentation and replay have separate heartbeats in `progress/`; `timing.json` records phase durations. Resume always replays colony state from baseline. On Windows, scripts calling `run` with multiple workers need an `if __name__ == "__main__":` guard.
+
+## Onboarding timelines and masks
+
+For `python -m microscopy.onboarding validate` and `run`, Micro-Manager metadata provides elapsed time. Select a multi-slice acquisition with `--z-slice N` (the zero-based FrameKey slice). The same option is available on `lab-microscopy mm-metadata`. Without metadata, `--frame-interval-s S` measures time from the first acquired frame at each position. Set `--frame-origin N` when a known acquisition frame represents time zero. Missing frame numbers preserve their elapsed intervals.
+
+The viewer includes every acquired frame. Colony and founder analyses use the frames with the structure channel. Viewer record indices and the colony CSV's `frame_idx` refer to the full viewer timeline. The cache's `tracking.json` maps these indices to acquisition frame numbers and elapsed seconds. The colony CSV also includes the acquisition frame and time directly.
+
+Under `--masks-dir`, supply one stack or one directory per analyzed position. A stack's planes follow structure-frame order. In a directory, use a distinct numbered NPY or TIFF per structure frame (e.g. `mask_0002.npy`). Micro-Manager-style names such as `img_000000002_Phase_000.npy` use the frame number after `img_`. For other names containing several numbers, use `--mask-frame-pattern` with a regex matching the whole filename stem, for example `Pos\d+_mask_(?P<frame>\d+)`. Onboarding checks acquisition numbers and zero-based structure-frame indices across the whole position. If both give different complete mappings, select `--mask-numbering acquisition` or `--mask-numbering index`.
+
+Colony fluorescence exports retain area when a net intensity is undefined. The channel's status is `empty_mask` for zero area, `background_unavailable` when dilation leaves no background pixels, and `ok` for a measured net intensity. Undefined net values are blank in CSV. Founder plots label a numeric observation endpoint only when exported no-division founders share a known structure-frame follow-up time.

@@ -81,3 +81,24 @@ def test_strain_differences_and_lane_marginals(result, tmp_path):
         fp.plot(d, "initial_PI_vs_lag", s, marginal_style=style, save_to=tmp_path / style)
         assert (tmp_path / f"{style}.png").exists()
     fp.plot(d, "initial_PI_vs_lag", s, strain_summary=False)
+
+def test_common_endpoint_uses_founder_followup(result, monkeypatch):
+    path = result / "founders.csv"
+    founders = pd.read_csv(path)
+    founders["upper_s"] = 21600
+    founders.to_csv(path, index=False)
+    assert fp.load(result).recording_end_h == 6
+    founders.loc[founders.decision == "no_division", "upper_s"] = np.arange(9)
+    founders.to_csv(path, index=False)
+    data = fp.load(result)
+    assert np.isnan(data.recording_end_h)
+
+    labels = []
+    def collect_labels(fig, settings):
+        labels.extend(text.get_text() for ax in fig.axes for text in ax.texts)
+        fp.plt.close(fig)
+
+    monkeypatch.setattr(fp, "_finish", collect_labels)
+    fp.plot(data, "initial_PI_vs_lag", include_non_dividers=True)
+    assert "no division by end of follow-up" in labels
+    assert all("nan h" not in label for label in labels)

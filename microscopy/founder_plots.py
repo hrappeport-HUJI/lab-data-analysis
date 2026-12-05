@@ -100,7 +100,11 @@ def load(result_dir, rate_window_min=30, relative_rate_min_PI=20, condition_name
             rates[fid] = float(np.polyfit((a.time_s - t0) / 60, a.value, 1)[0])
     f["PI_rate"] = f.id.map(rates)
     f["relative_rate"] = np.where(f.initial_PI >= relative_rate_min_PI, f.PI_rate / f.initial_PI * 100, np.nan)
-    end = series.time_s.max() / 3600 if len(series) else np.nan
+    end = np.nan
+    if "upper_s" in f:
+        followup = f.loc[f.decision == "no_division", "upper_s"].unique()
+        if len(followup) == 1 and np.isfinite(followup[0]):
+            end = followup[0] / 3600
     return Data(f, m, float(end), result)
 
 
@@ -497,7 +501,10 @@ def plot(data, figure, *settings, **overrides):
         if band is not None:
             for a in (ax, side):
                 a.axhline(y1, color=MUTED, lw=.8, ls=":", zorder=1)
-            ax.text(1, ax_y.inv(ax_y.fwd(band) + .05 * h), f"no division by end ({data.recording_end_h:.1f} h)",
+            label = "no division by end of follow-up"
+            if np.isfinite(data.recording_end_h):
+                label = f"no division by end ({data.recording_end_h:.1f} h)"
+            ax.text(1, ax_y.inv(ax_y.fwd(band) + .05 * h), label,
                     transform=ax.get_yaxis_transform(), ha="right", va="bottom", fontsize=7.5, color=MUTED)
             ax.set_yticks([t for t in ax.get_yticks() if y0 <= t <= y1]); ax.set_ylim(y0, ytop)
         if x0 < 0 < x1:

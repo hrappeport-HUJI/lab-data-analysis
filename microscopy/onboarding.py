@@ -233,6 +233,8 @@ def discover_raw_experiment(
     file_pattern: str | None = None,
     structure_channel: str | None = None,
     frame_interval_s: float | None = None,
+    frame_origin: int | None = None,
+    z_slice: int | None = None,
 ) -> dict[str, Any]:
     """Discover positions, channels, frames, and timestamps under ``raw_root``.
 
@@ -261,16 +263,20 @@ def discover_raw_experiment(
 
     if mm_files and not file_pattern:
         for mf in mm_files:
-            rows = micromanager.read_position(mf)
+            rows = micromanager.read_position(mf, z_slice=z_slice)
             for r in rows:
                 img_path = root / r["file"]
                 if img_path.is_file():
                     pos = _normalize_pos_id(r["field"])
+                    if r["frame"] in by_field[pos][r["channel"]]:
+                        raise ValueError(f"Duplicate normalized position {pos} for {r['file']}")
                     by_field[pos][r["channel"]][int(r["frame"])] = img_path
                     times_by_field_ch[pos][r["channel"]][int(r["frame"])] = float(r["time_s"])
                     used_mm = True
 
-    if not by_field:
+    if z_slice is not None and (not mm_files or file_pattern):
+        raise ValueError("z_slice requires Micro-Manager metadata discovery")
+    if not by_field and z_slice is None:
         for path in sorted(root.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in {".tif", ".tiff"}:
                 continue
@@ -307,8 +313,9 @@ def discover_raw_experiment(
     for pos in fields_sorted:
         ch_map = by_field[pos]
         frames = sorted({fr for fr_map in ch_map.values() for fr in fr_map})
+        origin = frames[0] if frame_origin is None else frame_origin
         t_list: list[float | None] = []
-        for idx, fr in enumerate(frames):
+        for fr in frames:
             t_val = None
             if used_mm:
                 t_val = times_by_field_ch[pos].get(structure, {}).get(fr)
@@ -318,7 +325,7 @@ def discover_raw_experiment(
                         if t_val is not None:
                             break
             elif frame_interval_s is not None:
-                t_val = float(idx * frame_interval_s)
+                t_val = float((fr - origin) * frame_interval_s)
             t_list.append(t_val)
         field_summaries[pos] = {
             "frames": frames,
@@ -337,34 +344,74 @@ def discover_raw_experiment(
     }
 
 
-def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int]) -> list[np.ndarray] | None:
-    """Load precomputed integer label masks for ``pos`` if available."""
-    if masks_dir is None:
+def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
+                     numbering: str = "auto", frame_pattern: str | None = None) -> list[np.ndarray] | None:
+    """Resolve the entire position before reading any per-frame masks."""
+    if masks_dir is None or not frames:
         return None
     root = Path(masks_dir)
-    for cand in (root / f"Pos{pos}.npz", root / f"{pos}.npz", root / f"Pos{pos}.npy", root / f"{pos}.npy"):
-        if cand.is_file():
-            loaded = np.load(cand, allow_pickle=False)
-            arr = loaded["labels"] if isinstance(loaded, np.lib.npyio.NpzFile) else loaded
-            if len(arr) >= len(frames):
-                return [np.asarray(arr[i], dtype=np.int32) for i in range(len(frames))]
-    for folder in (root / f"Pos{pos}", root / pos):
+    sources = []
+    for stem in (f"Pos{pos}", pos):
+        folder = root / stem
         if folder.is_dir():
-            out = []
-            for idx, fr in enumerate(frames):
-                hits = (
-                    list(folder.glob(f"*_{fr:09d}*.npy"))
-                    or list(folder.glob(f"*_{fr:04d}*.npy"))
-                    or list(folder.glob(f"*_{idx:04d}*.npy"))
-                    or list(folder.glob(f"*{fr}*.tif*"))
-                )
-                if not hits:
-                    return None
-                p = hits[0]
-                img = np.load(p, allow_pickle=False) if p.suffix == ".npy" else tifffile.imread(p)
-                out.append(np.asarray(img, dtype=np.int32))
-            return out
-    return None
+            sources.append(folder)
+        sources.extend(path for ext in (".npz", ".npy") if (path := root / (stem + ext)).is_file())
+    if len(sources) != 1:
+        raise ValueError(f"Expected one mask source for Pos{pos}, found {sources}")
+    source = sources[0]
+    if source.is_file():
+        if source.suffix == ".npz":
+            with np.load(source, allow_pickle=False) as archive:
+                stack = archive["labels"]
+        else:
+            stack = np.load(source, allow_pickle=False)
+        if stack.ndim != 3 or len(stack) < len(frames):
+            raise ValueError(f"Expected a stack of at least {len(frames)} 2-D masks in {source}")
+        return [np.asarray(plane, dtype=np.int32) for plane in stack[:len(frames)]]
+
+    by_number = defaultdict(list)
+    pattern = re.compile(frame_pattern) if frame_pattern else None
+    if pattern and "frame" not in pattern.groupindex:
+        raise ValueError("Mask frame pattern requires a named group (?P<frame>...)")
+    for path in source.iterdir():
+        if not path.is_file() or path.suffix.lower() not in {".npy", ".tif", ".tiff"}:
+            continue
+        if pattern:
+            match = pattern.fullmatch(path.stem)
+            if match:
+                by_number[int(match["frame"])].append(path)
+            continue
+        # Micro-Manager filenames include both a frame number and a slice.
+        mm = re.fullmatch(r"img_(\d+)_.+_\d+(?:_.*)?", path.stem)
+        numbers = [mm[1]] if mm else re.findall(r"\d+", path.stem)
+        if len(numbers) > 1:
+            raise ValueError(f"Ambiguous mask filename {path.name}. Set --mask-frame-pattern.")
+        if numbers:
+            by_number[int(numbers[0])].append(path)
+    conventions = {"acquisition": frames, "index": range(len(frames))}
+    if numbering not in ("auto", *conventions):
+        raise ValueError(f"Unknown mask numbering {numbering!r}")
+    choices = conventions if numbering == "auto" else {numbering: conventions[numbering]}
+    matches = set()
+    problems = []
+    for name, numbers in choices.items():
+        hits = [by_number[n] for n in numbers]
+        invalid = [fr for fr, paths in zip(frames, hits) if len(paths) != 1]
+        if invalid:
+            problems.append(f"{name}: missing or ambiguous at frames {invalid}")
+            continue
+        paths = tuple(group[0] for group in hits)
+        if len(set(paths)) == len(paths):
+            matches.add(paths)
+        else:
+            problems.append(f"{name}: multiple frames match the same mask")
+    if len(matches) > 1:
+        problems.append("both acquisition and index numbering give complete but different mappings")
+    if len(matches) != 1:
+        raise ValueError(f"Missing or ambiguous mask mapping for Pos{pos}: {problems}. "
+                         "Use --mask-numbering to select a complete convention.")
+    return [np.asarray(np.load(p, allow_pickle=False) if p.suffix.lower() == ".npy"
+                       else tifffile.imread(p), dtype=np.int32) for p in matches.pop()]
 
 
 def _threshold_colony_mask(plane: np.ndarray, *, dark_cells: bool = True) -> np.ndarray:
@@ -445,21 +492,27 @@ def _check_cancelled(ctx: dict[str, Any]) -> None:
 
 def _cache_focus_metadata(sources, structure, n_frames, monitor):
     """Score remaining frames in acquisition order as the cache reads each plane."""
-    indices, read = sources[structure]
     scores = [None] * n_frames
-    for idx, ratio in monitor.focus_scores.items():
-        scores[idx] = round(ratio, 3)
+    defocused = []
+    if structure in sources:
+        indices, read = sources[structure]
+        ordinals = {idx: ordinal for ordinal, idx in enumerate(indices)}
+        for ordinal, ratio in monitor.focus_scores.items():
+            scores[indices[ordinal]] = round(ratio, 3)
+        defocused.extend(indices[i] for i in monitor.defocused_frames)
 
-    def read_with_focus(idx):
-        plane = read(idx)
-        if idx > monitor.last_frame:
-            monitor.check_focus(idx, plane)
-            if idx in monitor.focus_scores:
-                scores[idx] = round(monitor.focus_scores[idx], 3)
-        return plane
+        def read_with_focus(idx):
+            plane = read(idx)
+            ordinal = ordinals[idx]
+            if ordinal > monitor.last_frame:
+                if not monitor.check_focus(ordinal, plane):
+                    defocused.append(idx)
+                if ordinal in monitor.focus_scores:
+                    scores[idx] = round(monitor.focus_scores[ordinal], 3)
+            return plane
 
-    sources[structure] = (indices, read_with_focus)
-    return {"focus_scores": scores, "defocused_frames": monitor.defocused_frames}
+        sources[structure] = (indices, read_with_focus)
+    return {"focus_scores": scores, "defocused_frames": defocused}
 
 
 def effective_min_cell_area(
@@ -545,17 +598,19 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
             times = finfo["times"]
             _emit_progress(ctx, f"[{pos_idx}/{n_pos}] Pos {pos}: measuring colony area & fluorescence ({len(frames)} frames)…")
             sources = _build_sources(finfo, structure)
-            pre_masks = _load_mask_stack(masks_dir, pos, frames)
-            colony_stack: list[np.ndarray] = []
+            structure_frames = finfo["channels"].get(structure, [])
+            indices = sources.get(structure, ([], None))[0]
+            pre_masks = _load_mask_stack(masks_dir, pos, structure_frames, ctx["mask_numbering"], ctx["mask_frame_pattern"])
+            colony_stack = {}
 
-            for idx, fr in enumerate(frames):
+            for ordinal, (idx, fr) in enumerate(zip(indices, structure_frames)):
                 _check_cancelled(ctx)
                 if pre_masks is not None:
-                    mask = pre_masks[idx] > 0
+                    mask = pre_masks[ordinal] > 0
                 else:
                     phase_path = finfo["paths"][structure][fr]
                     mask = _threshold_colony_mask(tifffile.imread(phase_path))
-                colony_stack.append(mask)
+                colony_stack[idx] = mask
                 area_px = int(mask.sum())
                 bg_mask = ~ndimage.binary_dilation(mask, iterations=4)
                 row: dict[str, Any] = {
@@ -572,17 +627,17 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                     if path is None:
                         continue
                     img = tifffile.imread(path).astype(np.float64)
-                    bg_med = float(np.median(img[bg_mask])) if bg_mask.any() else float(np.median(img))
-                    if area_px > 0:
-                        vals = img[mask]
-                        mean_net = float(vals.mean() - bg_med)
-                        sum_net = float((vals - bg_med).sum())
-                    else:
-                        mean_net = 0.0
-                        sum_net = 0.0
-                    row[f"{ch}_bg_median"] = round(bg_med, 3)
-                    row[f"{ch}_mean_net"] = round(mean_net, 3)
-                    row[f"{ch}_sum_net"] = round(sum_net, 3)
+                    background = float(np.median(img[bg_mask])) if bg_mask.any() else None
+                    status = "ok"
+                    if not area_px:
+                        status = "empty_mask"
+                    elif background is None:
+                        status = "background_unavailable"
+                    row[f"{ch}_status"] = status
+                    row[f"{ch}_bg_median"] = round(background, 3) if background is not None else None
+                    net = img[mask] - background if status == "ok" else None
+                    row[f"{ch}_mean_net"] = round(float(net.mean()), 3) if net is not None else None
+                    row[f"{ch}_sum_net"] = round(float(net.sum()), 3) if net is not None else None
                 csv_rows.append(row)
 
             _write_position(
@@ -592,7 +647,7 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                 [],
                 sources,
                 lambda _frame: ({}, [], None),
-                colony_masks=lambda idx, st=colony_stack: st[idx],
+                colony_masks=lambda idx, st=colony_stack: st.get(idx),
                 tracking={
                     "frames": frames,
                     "structure_channel": structure,
@@ -703,10 +758,12 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 _check_cancelled(ctx)
                 pos = entry["pos"]
                 finfo = ctx["discovery"]["field_data"][pos]
-                frames = finfo["frames"]
+                frames = finfo["channels"].get(structure, [])
                 times = finfo["times"]
                 n_frames = len(frames)
                 sources = _build_sources(finfo, structure)
+                indices = sources.get(structure, ([], None))[0]
+                ordinal_by_idx = {idx: i for i, idx in enumerate(indices)}
                 pos_t0 = time.perf_counter()
 
                 if n_frames == 0:
@@ -718,13 +775,13 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         sources,
                         lambda _frame: ({}, [], None),
                         tracking={
-                            "frames": frames,
+                            "frames": finfo["frames"],
                             "structure_channel": structure,
                             "preset": "founder_v2",
                             "pretrained_model": pretrained_model,
                             "min_cell_area_px": tcfg.min_cell_area_px,
                             "min_cell_area_px_source": area_source,
-                            "focus_scores": [],
+                            "focus_scores": [None] * len(times),
                             "defocused_frames": [],
                             "segmentation_method": "none",
                         },
@@ -748,7 +805,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 frame_polys: list[list[tuple[int, list[Any]]] | None] = [None] * n_frames
                 frame_fg_masks: list[np.ndarray | None] = [None] * n_frames
 
-                pre_masks = _load_mask_stack(masks_dir, pos, frames)
+                pre_masks = _load_mask_stack(masks_dir, pos, frames, ctx["mask_numbering"], ctx["mask_frame_pattern"])
                 use_fast_omni = False
                 if pre_masks is not None:
                     seg_method = "precomputed_masks"
@@ -909,6 +966,9 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 assigned_labels_by_frame: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(n_frames)]
                 records: list[dict[str, Any]] = []
 
+                def viewer_index(ordinal):
+                    return indices[ordinal] if ordinal is not None and ordinal >= 0 else ordinal
+
                 dec_map = {
                     "division": "divided",
                     "lost": "unresolved",
@@ -928,19 +988,19 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "reviewed": False,
                         "is_doublet": bool(item.get("is_doublet")),
                         "initial_count": int(item.get("initial_count", 1)),
-                        "baseline_frame": 0,
-                        "last_single_frame": res.lower_frame if vdec == "divided" else None,
-                        "division_frame": res.upper_frame if vdec == "divided" else None,
-                        "last_valid_frame": res.last_identity_frame,
-                        "event_frame": res.event_frame,
+                        "baseline_frame": indices[0],
+                        "last_single_frame": viewer_index(res.lower_frame) if vdec == "divided" else None,
+                        "division_frame": viewer_index(res.upper_frame) if vdec == "divided" else None,
+                        "last_valid_frame": viewer_index(res.last_identity_frame),
+                        "event_frame": viewer_index(res.event_frame),
                         "tracking_end_reason": res.tracking_end_reason,
                         "pi_status": res.pi_status,
                         "pi_0": res.pi_0,
                         "pi_max": res.pi_max,
                         "pi_last": res.pi_last,
                         "pi_surge_max": res.pi_surge_max,
-                        "pi_surge_frame": res.pi_surge_frame,
-                        "pi_high_frame": res.pi_high_frame,
+                        "pi_surge_frame": viewer_index(res.pi_surge_frame),
+                        "pi_high_frame": viewer_index(res.pi_high_frame),
                         "area0": res.area0,
                         "max_area": res.max_area,
                         "last_area": res.last_area,
@@ -969,7 +1029,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "strain": entry.get("strain", ""),
                         "founder_id": fid,
                         "decision": res.decision,
-                        "event_frame": res.event_frame,
+                        "event_frame": viewer_index(res.event_frame),
                         "area0": res.area0,
                         "max_area": res.max_area,
                         "last_area": res.last_area,
@@ -1000,8 +1060,8 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "decision": "excluded",
                         "reviewed": False,
                         "is_doublet": False,
-                        "baseline_frame": 0,
-                        "event_frame": 0,
+                        "baseline_frame": indices[0],
+                        "event_frame": indices[0],
                         "excluded_reason": ex.get("reason", "excluded"),
                     })
                     for lbl in ex.get("label_ids", ()):
@@ -1016,6 +1076,9 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 )
 
                 def overlays(idx, polys_by_frame=frame_polys, fg_by_frame=frame_fg_masks, own=assigned_labels_by_frame):
+                    if idx not in ordinal_by_idx:
+                        return {}, [], None
+                    idx = ordinal_by_idx[idx]
                     polys_list = polys_by_frame[idx]
                     fg_mask = fg_by_frame[idx]
                     if polys_list is None:
@@ -1039,13 +1102,13 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                     sources,
                     overlays,
                     tracking={
-                        "frames": frames,
+                        "frames": finfo["frames"],
                         "structure_channel": structure,
                         "preset": "founder_v2",
                         "pretrained_model": pretrained_model,
                         "min_cell_area_px": tcfg.min_cell_area_px,
                         "min_cell_area_px_source": area_source,
-                        **_cache_focus_metadata(sources, structure, n_frames, tracker.focus),
+                        **_cache_focus_metadata(sources, structure, len(times), tracker.focus),
                         "segmentation_method": seg_method,
                     },
                 )
@@ -1107,6 +1170,8 @@ def validate_onboarding(
     file_pattern: str | None = None,
     structure_channel: str | None = None,
     frame_interval_s: float | None = None,
+    frame_origin: int | None = None,
+    z_slice: int | None = None,
 ) -> dict[str, Any]:
     """Validate raw TIFFs against an optional position map before running presets."""
     discovery = discover_raw_experiment(
@@ -1114,6 +1179,8 @@ def validate_onboarding(
         file_pattern=file_pattern,
         structure_channel=structure_channel,
         frame_interval_s=frame_interval_s,
+        frame_origin=frame_origin,
+        z_slice=z_slice,
     )
     discovered_set = set(discovery["fields"])
     if position_map is not None:
@@ -1153,7 +1220,11 @@ def run_onboarding(
     file_pattern: str | None = None,
     structure_channel: str | None = None,
     frame_interval_s: float | None = None,
+    frame_origin: int | None = None,
+    z_slice: int | None = None,
     masks_dir: str | Path | None = None,
+    mask_numbering: str = "auto",
+    mask_frame_pattern: str | None = None,
     pretrained_model: str | Path | None = None,
     min_cell_area_px: int | None = None,
     use_omnipose: bool = True,
@@ -1184,6 +1255,8 @@ def run_onboarding(
         file_pattern=file_pattern,
         structure_channel=structure_channel,
         frame_interval_s=frame_interval_s,
+        frame_origin=frame_origin,
+        z_slice=z_slice,
     )
     if check["missing_in_raw"]:
         raise ValueError(
@@ -1207,6 +1280,8 @@ def run_onboarding(
             "cache_dir": cache_dir,
             "entries": check["selected_entries"],
             "discovery": check["discovery"],
+            "mask_numbering": mask_numbering,
+            "mask_frame_pattern": mask_frame_pattern,
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
             "pretrained_model": pretrained_model,
             "min_cell_area_px": min_cell_area_px,
@@ -1241,6 +1316,11 @@ def run_onboarding(
         "position_map": str(Path(position_map).resolve()) if position_map else None,
         "presets": preset_list,
         "structure_channel": check["structure_channel"],
+        "z_slice": z_slice,
+        "frame_interval_s": frame_interval_s,
+        "frame_origin": frame_origin,
+        "mask_frame_pattern": mask_frame_pattern,
+        "mask_numbering": mask_numbering,
         "channels": check["channels"],
         "positions": [e["pos"] for e in check["selected_entries"]],
         "unmapped_in_raw": check["unmapped_in_raw"],
@@ -1285,6 +1365,11 @@ def main(argv=None):
     run.add_argument("--quiet-manifest", action="store_true",
                      help="Write onboarding_manifest.json without echoing the full JSON to stdout")
 
+    for command in (val, run):
+        command.add_argument("--frame-origin", type=int)
+        command.add_argument("--z-slice", type=int)
+    run.add_argument("--mask-frame-pattern", help="Full filename-stem regex with a named frame group")
+    run.add_argument("--mask-numbering", choices=("auto", "acquisition", "index"), default="auto")
     args = parser.parse_args(argv)
     if args.command == "presets":
         for p in list_presets():
@@ -1296,7 +1381,7 @@ def main(argv=None):
             position_map=args.position_map,
             file_pattern=args.file_pattern,
             structure_channel=args.structure_channel,
-            frame_interval_s=args.frame_interval_s,
+            frame_interval_s=args.frame_interval_s, frame_origin=args.frame_origin, z_slice=args.z_slice,
         )
         printable = {k: v for k, v in res.items() if k != "discovery"}
         print(json.dumps(printable, indent=2))
@@ -1310,8 +1395,8 @@ def main(argv=None):
         presets=args.presets or ["raw_viewer"],
         file_pattern=args.file_pattern,
         structure_channel=args.structure_channel,
-        frame_interval_s=args.frame_interval_s,
-        masks_dir=args.masks_dir,
+        frame_interval_s=args.frame_interval_s, frame_origin=args.frame_origin, z_slice=args.z_slice,
+        masks_dir=args.masks_dir, mask_numbering=args.mask_numbering, mask_frame_pattern=args.mask_frame_pattern,
         pretrained_model=args.pretrained_model,
         min_cell_area_px=args.min_cell_area_px,
         use_omnipose=args.use_omnipose,
