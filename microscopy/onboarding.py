@@ -494,12 +494,14 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
     """Score remaining frames in acquisition order as the cache reads each plane."""
     scores = [None] * n_frames
     defocused = []
+    registration = {}
     if structure in sources:
         indices, read = sources[structure]
         ordinals = {idx: ordinal for ordinal, idx in enumerate(indices)}
         for ordinal, ratio in monitor.focus_scores.items():
             scores[indices[ordinal]] = round(ratio, 3)
         defocused.extend(indices[i] for i in monitor.defocused_frames)
+        registration.update((indices[o], row) for o, row in monitor.registration.items())
 
         def read_with_focus(idx):
             plane = read(idx)
@@ -509,10 +511,12 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
                     defocused.append(idx)
                 if ordinal in monitor.focus_scores:
                     scores[idx] = round(monitor.focus_scores[ordinal], 3)
+            if ordinal in monitor.registration:
+                registration[idx] = monitor.registration[ordinal]
             return plane
 
         sources[structure] = (indices, read_with_focus)
-    return {"focus_scores": scores, "defocused_frames": defocused}
+    return {"registration": registration, "focus_scores": scores, "defocused_frames": defocused}
 
 
 def effective_min_cell_area(
@@ -904,7 +908,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         assert omni_runner is not None and omni_helpers is not None
                         is_focused, dy, dx = tracker.check_focus_and_shift(f_idx, ph_f)
                         if not is_focused:
-                            tracker.pause_defocused(f_idx)
+                            tracker.pause_defocused(f_idx, record_defocus=f_idx in tracker.defocused_frames)
                             continue
                         bboxes = tracker.active_bboxes(next_dy=dy, next_dx=dx, pad=tcfg.pad)
                         if not bboxes:

@@ -32,7 +32,9 @@ from microscopy.founder_tracker import (
 
 def _make_bg(shape=(128, 160), val=2000.0, noise=15.0, seed=0):
     rng = np.random.default_rng(seed)
-    return (val + rng.normal(0.0, noise, shape)).astype(np.float32)
+    # Fixed field texture provides optical landmarks independent of changing cells.
+    texture = np.random.default_rng(782).normal(0., 50., shape)
+    return (val + texture + rng.normal(0.0, noise, shape)).astype(np.float32)
 
 
 def _draw_rod(labels, phase, lid, y, x0, x1, half_w=4, cell_phase=1050.0, halo=2250.0):

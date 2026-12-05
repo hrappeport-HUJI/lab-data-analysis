@@ -367,6 +367,8 @@ class FrameProfile:
     t_unpack_ms: float
     t_track_ms: float
     t_total_ms: float
+    registration: dict | None = None
+    focus_ratio: float | None = None
 
 
 _Params = ParamSpec("_Params")
@@ -649,7 +651,7 @@ class FastOmniposeRunner:
 
                 if not is_focused:
                     t0 = time.perf_counter()
-                    tracker.pause_defocused(f)
+                    tracker.pause_defocused(f, record_defocus=f in tracker.defocused_frames)
                     t_tr = time.perf_counter() - t0
                     profiles.append(
                         FrameProfile(
@@ -737,6 +739,10 @@ class FastOmniposeRunner:
                 )
 
             results = tracker.finish(recording_last_frame=num_frames - 1)
+            for profile in profiles:
+                profile.registration = tracker.focus.registration.get(profile.frame)
+                profile.focus_ratio = tracker.focus_scores.get(profile.frame)
+                profile.focused = profile.frame not in tracker.defocused_frames
             writer_wait_s = writer.wait_all() if writer is not None else 0.0
             return results, profiles, writer_wait_s
         finally:

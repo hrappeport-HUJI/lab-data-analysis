@@ -1211,6 +1211,34 @@ class FieldTracker:
                 st.pi_high_prev_frame = 0
             self.states[fid] = st
 
+    def _gap_matches(self, labels, frame):
+        """Reserve candidates for every nearby founder before restoring any identity."""
+        if not any(st.active and st.prev_f + 1 < frame for st in self.states.values()):
+            return {}
+        props = regionprops(labels)
+        centers = np.asarray([p.centroid for p in props]).reshape(-1, 2)
+        claims = {}
+        choices = {}
+        for fid, st in self.states.items():
+            if not st.active:
+                continue
+            shift = np.asarray(self.cum_shifts[frame]) - self.cum_shifts[st.prev_f]
+            center = np.asarray(ndi.center_of_mass(st.fam_crop)) + (st.by0, st.bx0) - shift
+            nearby = np.flatnonzero(np.linalg.norm(centers - center, axis=1) <= 9)
+            for idx in nearby:
+                claims[idx] = claims.get(idx, 0) + 1
+            if st.prev_f + 1 == frame:
+                continue
+            choices[fid] = None
+            if len(nearby) > 1 and "possible_gap_division_review" not in st.flags:
+                st.flags.append("possible_gap_division_review")
+            if len(nearby) == 1:
+                idx = nearby[0]
+                if .55 <= props[idx].area / st.last_area <= 1.85:
+                    choices[fid] = idx
+        return {fid: props[idx].label if idx is not None and claims[idx] == 1 else None
+                for fid, idx in choices.items()}
+
     def active_ids(self) -> list[str]:
         """Return IDs of still-active founders."""
         return [fid for fid, st in self.states.items() if st.active]
@@ -1390,6 +1418,7 @@ class FieldTracker:
         self.cum_dy += dy
         self.cum_dx += dx
         self.cum_shifts[frame_idx] = (self.cum_dy, self.cum_dx)
+        self.focus.registration[frame_idx]["raw_to_origin_yx"] = self.cum_shifts[frame_idx]
         if phase_image is not None:
             self.prev_phase_bin = thumbnail(phase_image)[0]
 
@@ -1403,6 +1432,7 @@ class FieldTracker:
         newly_finished: dict[str, FounderResult] = {}
         n_active_start = sum(1 for st in self.states.values() if st.active)
         ghost_candidates: list[tuple[str, _FounderState, int]] = []
+        gap_matches = self._gap_matches(labs_f, frame_idx)
 
         for fid, st in self.states.items():
             if not st.active:
@@ -1471,6 +1501,13 @@ class FieldTracker:
                 elif not cfg.through and a >= 0.5:
                     members.append(idx)
 
+            if fid in gap_matches:
+                matched = gap_matches[fid]
+                members = np.flatnonzero(ids == matched).tolist() if matched is not None else []
+                merged = []
+                if members:
+                    st.contains_gap = True
+                    st.flags.append(f"gap_bridge_review:{st.prev_f + 1}-{frame_idx - 1}")
             split_mask: np.ndarray | None = None
             split_applied = False
             area_members = int(sum(area[i] for i in members))

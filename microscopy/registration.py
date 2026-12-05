@@ -17,8 +17,8 @@ def sharpness(image):
     pixels, _ = thumbnail(image)
     pixels /= max(float(pixels.mean()), 1.)
     lap = float(ndimage.laplace(pixels).var())
-    grad = float(np.mean(np.diff(pixels[:, ::2], axis=1)**2) +
-                 np.mean(np.diff(pixels[::2], axis=0)**2)) if min(pixels.shape) >= 4 else 0.
+    grad = float(np.mean((pixels[:, 2:] - pixels[:, :-2])**2) +
+                 np.mean((pixels[2:] - pixels[:-2])**2)) if min(pixels.shape) >= 4 else 0.
     return lap, grad
 
 
