@@ -54,17 +54,10 @@ def test_estimate_frame_shift_sign_and_gating():
 
     # Move all features by (+4, +6) in image coordinates
     im1 = np.roll(im0, shift=(4, 6), axis=(0, 1))
-    dy, dx, err, ok = estimate_frame_shift(im0, im1)
-    assert ok
-    assert err <= 0.08
-    # phase_cross_correlation(prev, curr) returns (-oy, -ox) so (y - dy, x - dx) maps prev -> curr
-    assert round(dy) == -4 and round(dx) == -6
-
-    # Uncorrelated blank frame fails error gating and resets to (0, 0)
+    result = estimate_frame_shift(im0, im1)
+    assert result.accepted == pytest.approx((-4, -6), abs=.3)
     blank = np.full(shape, 2000.0, dtype=np.float32)
-    dy_b, dx_b, _, ok_b = estimate_frame_shift(im0, blank)
-    assert not ok_b
-    assert (dy_b, dx_b) == (0.0, 0.0)
+    assert estimate_frame_shift(im0, blank).accepted is None
 
 
 def test_phase_dark_filter_removes_ripples_keeps_dark_cells():

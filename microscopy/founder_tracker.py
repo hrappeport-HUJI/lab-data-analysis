@@ -45,7 +45,7 @@ import numpy as np
 from scipy import ndimage as ndi
 from skimage.measure import label as connected_labels, regionprops
 from skimage.morphology import convex_hull_image
-from skimage.registration import phase_cross_correlation
+from .registration import Registration, register, sharpness, thumbnail
 
 
 @dataclass
@@ -211,96 +211,32 @@ class FounderResult:
         }
 
 
-def _central_binned(image: np.ndarray, bin_factor: int = 2) -> tuple[np.ndarray, int]:
-    """Return central crop (optionally 2x-binned) for fast drift/focus checks."""
-    h, w = image.shape[:2]
-    if min(h, w) >= 1024:
-        sub = image[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4].astype(np.float32)
-        if bin_factor > 1:
-            bh = (sub.shape[0] // bin_factor) * bin_factor
-            bw = (sub.shape[1] // bin_factor) * bin_factor
-            sub = sub[:bh, :bw].reshape(bh // bin_factor, bin_factor, bw // bin_factor, bin_factor).mean((1, 3))
-            return sub, bin_factor
-        return sub, 1
-    if min(h, w) >= 64:
-        sub = image[h // 8 : (7 * h) // 8, w // 8 : (7 * w) // 8].astype(np.float32)
-        return sub, 1
-    return image.astype(np.float32), 1
+def estimate_frame_shift(prev_phase, curr_phase, cfg=None, reference_frame=0):
+    """Return the proposed and accepted current-to-reference translations."""
+    a, scale = thumbnail(prev_phase)
+    b, _ = thumbnail(curr_phase)
+    return register(a, b, scale, reference_frame, (cfg or TrackerConfig()).drift_upsample)
 
 
-def estimate_frame_shift(
-    prev_phase: np.ndarray,
-    curr_phase: np.ndarray,
-    cfg: TrackerConfig | None = None,
-) -> tuple[float, float, float, bool]:
-    """Estimate stage shift ``(dy, dx)`` from ``prev_phase`` to ``curr_phase``.
-
-    Uses 2x-binned central ``phase_cross_correlation`` and gates on both
-    ``err <= cfg.drift_max_err`` and ``hypot(dy, dx) <= cfg.drift_max_jump``.
-    Note the sign convention: if an object moves by ``(oy, ox)`` in image
-    coordinates from ``prev_phase`` to ``curr_phase``, ``dy = -oy, dx = -ox``,
-    so a footprint at ``(y, x)`` in ``prev`` is at ``(y - dy, x - dx)`` in ``curr``.
-
-    Returns:
-        ``(dy, dx, err, accepted)``. When ``accepted`` is ``False``,
-        ``dy`` and ``dx`` are reset to ``0.0``.
-    """
+def estimate_field_shifts(phase_frames, cfg=None):
+    """Register each usable frame against the last trustworthy sharp frame."""
     cfg = cfg or TrackerConfig()
-    a, scale = _central_binned(prev_phase, cfg.drift_bin)
-    b, _ = _central_binned(curr_phase, cfg.drift_bin)
-    if a.shape != b.shape or a.size == 0 or float(np.std(a)) < 1e-6 or float(np.std(b)) < 1e-6:
-        return 0.0, 0.0, 1.0, False
-    shift, err, _ = phase_cross_correlation(a, b, upsample_factor=cfg.drift_upsample, normalization=None)
-    dy = float(scale * shift[0])
-    dx = float(scale * shift[1])
-    err_f = float(err) if np.isfinite(err) else 1.0
-    if err_f <= cfg.drift_max_err and float(np.hypot(dy, dx)) <= cfg.drift_max_jump:
-        return dy, dx, err_f, True
-    return 0.0, 0.0, err_f, False
+    monitor = FocusMonitor(cfg)
+    reference = 0
+    rows = {}
+    for frame, image in enumerate(phase_frames):
+        focused = monitor.check_focus(frame, image)
+        if frame:
+            result = (estimate_frame_shift(phase_frames[reference], image, cfg, reference)
+                      if focused else Registration(reference))
+            rows[frame] = result
+            if result.accepted is not None:
+                reference = frame
+    return rows
 
 
-def estimate_field_shifts(
-    phase_frames: Sequence[np.ndarray],
-    cfg: TrackerConfig | None = None,
-) -> dict[int, tuple[float, float]]:
-    """Estimate per-frame stage shifts ``{frame_idx: (dy, dx)}`` for a stack."""
-    cfg = cfg or TrackerConfig()
-    shifts: dict[int, tuple[float, float]] = {}
-    if len(phase_frames) < 2:
-        return shifts
-    prev_bin, scale = _central_binned(phase_frames[0], cfg.drift_bin)
-    for f in range(1, len(phase_frames)):
-        curr_bin, _ = _central_binned(phase_frames[f], cfg.drift_bin)
-        if curr_bin.shape != prev_bin.shape or float(np.std(prev_bin)) < 1e-6 or float(np.std(curr_bin)) < 1e-6:
-            shifts[f] = (0.0, 0.0)
-        else:
-            shift, err, _ = phase_cross_correlation(
-                prev_bin, curr_bin, upsample_factor=cfg.drift_upsample, normalization=None
-            )
-            dy = float(scale * shift[0])
-            dx = float(scale * shift[1])
-            err_f = float(err) if np.isfinite(err) else 1.0
-            shifts[f] = (
-                (dy, dx)
-                if (err_f <= cfg.drift_max_err and float(np.hypot(dy, dx)) <= cfg.drift_max_jump)
-                else (0.0, 0.0)
-            )
-        prev_bin = curr_bin
-    return shifts
-
-
-def compute_focus_score(phase_image: np.ndarray) -> float:
-    """Compute robust background-normalized Laplacian median sharpness."""
-    h, w = phase_image.shape[:2]
-    if h >= 1024 and w >= 1024:
-        sub = phase_image[h // 4 : (3 * h) // 4 : 2, w // 4 : (3 * w) // 4 : 2].astype(np.float32)
-    else:
-        sub = phase_image.astype(np.float32)
-    bg_med = float(np.median(sub))
-    if bg_med <= 1e-6:
-        lo, hi = np.percentile(sub, [1.0, 99.0])
-        bg_med = max(float(hi - lo), 1.0)
-    return float(np.median(np.abs(ndi.laplace(sub / bg_med))))
+def compute_focus_score(phase_image):
+    return sharpness(phase_image)[0]
 
 
 def merge_small_labels(labels: np.ndarray, min_area_px: int, *, drop_isolated: bool = True) -> np.ndarray:
@@ -1028,6 +964,8 @@ class FocusMonitor:
         self.focus_scores: dict[int, float] = {}
         self.last_frame = -1
         self.focus_history: list[float] = []
+        self.grad_history = []
+        self.registration = {}
         self.baseline_focus: float | None = None
         self.last_focus_ratio: float = 1.0
         if phase0 is not None:
@@ -1041,17 +979,18 @@ class FocusMonitor:
         self.last_focus_ratio = 1.0
         if phase_image is not None:
             self.last_frame = frame_idx
-            score = compute_focus_score(phase_image)
+            score, grad = sharpness(phase_image)
             if self.baseline_focus is not None and self.baseline_focus > 0.0:
                 self.last_focus_ratio = float(score / self.baseline_focus)
                 self.focus_scores[frame_idx] = self.last_focus_ratio
-                if score < self.cfg.focus_drop_ratio * self.baseline_focus:
+                if (score < self.cfg.focus_drop_ratio * self.baseline_focus
+                        and grad < .70 * np.median(self.grad_history[-self.cfg.focus_baseline_frames:])):
                     is_focused = False
                     self.defocused_frames.append(frame_idx)
             if is_focused:
                 self.focus_history.append(score)
-                if frame_idx == 0 or len(self.focus_history) <= self.cfg.focus_baseline_frames:
-                    self.baseline_focus = float(np.median(self.focus_history))
+                self.grad_history.append(grad)
+                self.baseline_focus = float(np.median(self.focus_history[-self.cfg.focus_baseline_frames:]))
                 if frame_idx == 0 and score > 0:
                     self.focus_scores[0] = 1.0
 
@@ -1091,8 +1030,9 @@ class FieldTracker:
             l0 = labels0
 
         self.prev_usable_labels = l0
-        self.prev_phase_bin = _central_binned(phase0, self.cfg.drift_bin)[0] if phase0 is not None else None
+        self.prev_phase_bin = thumbnail(phase0)[0] if phase0 is not None else None
         self.focus = FocusMonitor(self.cfg, phase0)
+        self.focus.registration[0] = Registration(0, accepted=(0., 0.), confidence="origin").row()
 
         pop_stats = compute_frame0_population_stats(l0)
         bg_pi0 = fast_bg_median(pi0) if pi0 is not None else None
@@ -1301,22 +1241,27 @@ class FieldTracker:
         shift_override: tuple[float, float] | None = None,
     ) -> tuple[bool, float, float]:
         """Evaluate focus QC and stage shift on ``phase_image`` before segmentation."""
-        dy, dx = 0.0, 0.0
-        if shift_override is not None:
-            dy, dx = float(shift_override[0]), float(shift_override[1])
-        elif phase_image is not None and self.prev_phase_bin is not None:
-            curr_bin, scale = _central_binned(phase_image, self.cfg.drift_bin)
-            if curr_bin.shape == self.prev_phase_bin.shape and float(np.std(self.prev_phase_bin)) >= 1e-6 and float(np.std(curr_bin)) >= 1e-6:
-                s, err, _ = phase_cross_correlation(
-                    self.prev_phase_bin, curr_bin, upsample_factor=self.cfg.drift_upsample, normalization=None
-                )
-                cand_dy = float(scale * s[0])
-                cand_dx = float(scale * s[1])
-                err_f = float(err) if np.isfinite(err) else 1.0
-                if err_f <= self.cfg.drift_max_err and float(np.hypot(cand_dy, cand_dx)) <= self.cfg.drift_max_jump:
-                    dy, dx = cand_dy, cand_dx
-
-        return self.focus.check_focus(frame_idx, phase_image), dy, dx
+        focused = self.focus.check_focus(frame_idx, phase_image)
+        rows = self.focus.registration
+        if frame_idx not in rows:
+            ref = self.last_usable_frame
+            if not focused:
+                result = Registration(ref)
+            elif isinstance(shift_override, Registration):
+                result = shift_override
+            elif shift_override is not None:
+                result = Registration(ref, shift_override, shift_override, confidence="supplied")
+            elif phase_image is None or self.prev_phase_bin is None:
+                result = Registration(ref, confidence="unmeasured")
+            else:
+                current, scale = thumbnail(phase_image)
+                result = register(self.prev_phase_bin, current, scale, ref, self.cfg.drift_upsample)
+            rows[frame_idx] = result.row()
+        row = rows[frame_idx]
+        if row["confidence"] == "unmeasured":
+            return focused, 0., 0.
+        shift = row["accepted"]
+        return (True, *shift) if focused and shift is not None else (False, None, None)
 
     @property
     def focus_history(self) -> list[float]:
@@ -1434,11 +1379,11 @@ class FieldTracker:
         cfg = self.cfg
 
         is_focused, dy, dx = self.check_focus_and_shift(frame_idx, phase_image, shift_override=shift_override)
-        if force_focused is not None:
+        if force_focused is not None and dy is not None:
             is_focused = bool(force_focused)
 
         if not is_focused or labels is None:
-            self.pause_defocused(frame_idx, record_defocus=not is_focused)
+            self.pause_defocused(frame_idx, record_defocus=frame_idx in self.defocused_frames)
             return {}
 
         self.defocused_after_last_use = False
@@ -1446,7 +1391,7 @@ class FieldTracker:
         self.cum_dx += dx
         self.cum_shifts[frame_idx] = (self.cum_dy, self.cum_dx)
         if phase_image is not None:
-            self.prev_phase_bin = _central_binned(phase_image, cfg.drift_bin)[0]
+            self.prev_phase_bin = thumbnail(phase_image)[0]
 
         bg_p = fast_bg_median(phase_image) if phase_image is not None else None
         bg_pi = fast_bg_median(pi_image) if pi_image is not None else None
