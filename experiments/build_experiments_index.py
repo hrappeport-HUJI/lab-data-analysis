@@ -104,8 +104,11 @@ def old_paths():
     m = {}
     if not os.path.exists(MANIFEST):
         return m
-    for l in list(open(MANIFEST, encoding="utf-8"))[1:]:
-        _, _, old, new = l.rstrip("\n").split("\t")
+    # Split on "\n" only: macOS "Icon\r" file names contain a carriage return, which open() would treat as a line end
+    with open(MANIFEST, encoding="utf-8", newline="") as f:
+        lines = f.read().split("\n")[1:]
+    for l in filter(None, lines):
+        _, _, old, new = l.split("\t")
         if new.startswith(OLD_RD + "/"):
             new = RD + new[len(OLD_RD):]
         if new.startswith(RD + "/"):
