@@ -8,6 +8,7 @@ from scipy.signal import savgol_filter
 from scipy import stats
 import seaborn as sns
 import re
+import warnings
 import plotly.colors as pc
 from util import suppress_warnings
 from itertools import product
@@ -629,12 +630,21 @@ class ReaderExperiment:
         all_well_columns = set()
         ordered_non_well_columns = []
 
+        skipped = []
         for sheet, start_time in zip(sheet_names, starts):
-            df = ReaderExperiment.get_measurement_df_from_reader_file_old(
-                df_path,
-                measurement,
-                sheet_name=sheet,
-            ).copy()
+            try:
+                df = ReaderExperiment.get_measurement_df_from_reader_file_old(
+                    df_path,
+                    measurement,
+                    sheet_name=sheet,
+                ).copy()
+            except ValueError as error:
+                # A channel can start partway through a run (e.g. a fluorescence read added after a dye
+                # was added). Sheets without its block are skipped; its time axis covers the other sheets.
+                if "not found in" not in str(error):
+                    raise
+                skipped.append(sheet)
+                continue
 
             if "Time [s]" not in df.columns:
                 raise ValueError(f"Sheet {sheet!r} does not contain a 'Time [s]' column")
@@ -649,6 +659,11 @@ class ReaderExperiment:
                     ordered_non_well_columns.append(col)
 
             sheet_dfs.append(df)
+
+        if not sheet_dfs:
+            raise ValueError(f"Measurement {measurement!r} not found in any of the sheets {sheet_names} of {df_path}")
+        if skipped:
+            warnings.warn(f"Measurement {measurement!r} is not in sheets {skipped}; loaded from the other sheets only.")
 
         all_well_columns = sorted(all_well_columns, key=ReaderExperiment._well_sort_key)
         out_dfs = []

@@ -218,10 +218,15 @@ def check_config(config, folder):
     if config.get("reader_parser") not in (None, info["parser"]):
         problems.append(f"Config says reader_parser={config['reader_parser']!r}, but this sheet needs {info['parser']!r}")
 
+    facts["partial_channels"] = {}
     for channel, label in config["measurements"].items():
-        if find_block(info, label) is None:
-            labels = [b["library_label"] for b in info["blocks"]]
-            problems.append(f"Channel {channel!r}: label {label!r} is not in sheet {info['sheet']!r}. Labels: {labels}")
+        having = [sheet["sheet"] for sheet in chosen if find_block(sheet, label) is not None]
+        if not having:
+            labels = sorted({b["library_label"] for sheet in chosen for b in sheet["blocks"]})
+            problems.append(f"Channel {channel!r}: label {label!r} is in none of the chosen sheets. Labels: {labels}")
+        elif len(having) < len(chosen):
+            # Allowed when joining sheets: the 'old' parser skips sheets without the channel. Stated in the notebook.
+            facts["partial_channels"][channel] = having
     od_labels = [b["library_label"] for b in info["blocks"] if (b.get("mode") or "").lower().startswith("absorbance")]
     od_channel = config.get("od_channel", "OD" if "OD" in config["measurements"] else None)
     if od_channel is None and od_labels:
@@ -452,7 +457,7 @@ class Notebook:
                 "nbformat": 4, "nbformat_minor": 5}
 
 
-def reader_markdown(config, info):
+def reader_markdown(config, info, partial=None):
     lines = [f"**Reader.** {info['reader_name']} ({info.get('device')}, serial {info.get('serial')}). "
              f"Started {info.get('start_time')}. File `{config['reader_file']}`, sheet `{config['sheet']}`, "
              f"parser `{info['parser']}`. Plate: {info.get('plate')}."]
@@ -470,6 +475,9 @@ def reader_markdown(config, info):
                 for b in info["blocks"] if b["non_numeric_values"]]
     if warnings:
         lines += ["", "Reader values that could not be used: " + "; ".join(warnings) + "."]
+    if partial:
+        lines += ["", "The table describes the first sheet. Channels read in only some of the joined sheets: "
+                  + "; ".join(f"`{c}` in {', '.join(s)}" for c, s in partial.items()) + "."]
     return "\n".join(lines)
 
 
@@ -1036,7 +1044,7 @@ def build(config, facts):
     plots = config.get("plots", {})
     nb = Notebook()
 
-    nb.md(f"# {config['title']}\n\n**Purpose.** {config['purpose']}\n\n{reader_markdown(config, info)}\n\n"
+    nb.md(f"# {config['title']}\n\n**Purpose.** {config['purpose']}\n\n{reader_markdown(config, info, facts.get("partial_channels"))}\n\n"
           f"**Plate layout.** Map: `{config['plate_map']}`. {config['layout_description']}\n\n{background_markdown(config)}"
           + (f"\n\n**Lab notebook.** [[{config['zettelkasten_note']}]]" if config.get("zettelkasten_note") else ""))
     code_dir = Path(__file__).resolve().parents[1]

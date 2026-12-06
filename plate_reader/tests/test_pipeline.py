@@ -165,7 +165,7 @@ def test_build_writes_a_valid_notebook(tmp_path):
 @pytest.mark.parametrize("changes,message", [
     ({"sheet": "Sheet9"}, "not in the reader file"),
     ({"sheet": "Sheet1"}, "holds no reader data"),
-    ({"measurements": {"OD": "OD", "YFP": "GFP"}}, "not in sheet"),
+    ({"measurements": {"OD": "OD", "YFP": "GFP"}}, "in none of the chosen sheets"),
     ({"measurements": {"YFP": "YFP"}}, "does not load"),
     ({"reader_parser": "plex"}, "needs 'old'"),
     ({"background": {"control_wells": ["A1"], "match_traits": ["medium"]}}, "plate map marks medium controls"),

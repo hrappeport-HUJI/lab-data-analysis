@@ -134,6 +134,40 @@ def test_plex_parser_selects_named_block_and_rejects_unknown_label(tmp_path):
         raise AssertionError("an unknown label should not return another block's data")
 
 
+def test_concatenate_reader_sheets_old_skips_sheets_without_the_channel(tmp_path):
+    import warnings
+
+    workbook = tmp_path / "reader.xlsx"
+    sheet2 = _old_reader_sheet(
+        "06/24/2026 10:00:00 AM",
+        ["Cycle Nr.", "Time [s]", "Temp. [°C]", "A1"],
+        [[1, 0, 37, 0.10], [2, 60, 37, 0.20]],
+    )
+    sheet3 = _old_reader_sheet(
+        "06/24/2026 10:10:00 AM",
+        ["Cycle Nr.", "Time [s]", "Temp. [°C]", "A1"],
+        [[1, 0, 37, 300.0], [2, 60, 37, 310.0]],
+    )
+    sheet3.iloc[1, 0] = "Label: PI"  # a fluorescence channel read only from the second sheet on
+    with pd.ExcelWriter(workbook) as writer:
+        sheet2.to_excel(writer, sheet_name="Sheet2", header=False, index=False)
+        sheet3.to_excel(writer, sheet_name="Sheet3", header=False, index=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = rf.ReaderExperiment.concatenate_reader_sheets_old(workbook, "PI", ["Sheet2", "Sheet3"])
+    assert out["Time [s]"].tolist() == [600, 660]  # time zero stays the start of the first sheet
+    assert out["A1"].tolist() == [300.0, 310.0]
+    assert any("Sheet2" in str(w.message) for w in caught)
+
+    try:
+        rf.ReaderExperiment.concatenate_reader_sheets_old(workbook, "YFP", ["Sheet2", "Sheet3"])
+    except ValueError as error:
+        assert "any of the sheets" in str(error)
+    else:
+        raise AssertionError("A channel in no sheet should raise")
+
+
 def test_single_label_sheet_accepts_both_spellings_and_rejects_other_names(tmp_path):
     workbook = tmp_path / "single.xlsx"
     sheet = _old_reader_sheet(
