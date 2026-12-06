@@ -140,6 +140,24 @@ class TrackerConfig:
     debris_area_min: int = 40
     debris_area_z_min: float = -3.0
     min_cell_area_px: int = 25
+    # Frame-0 objects below this fraction of the field's typical cell area are excluded as
+    # too_small (background specks, dirt, cell fragments). 0 disables.
+    founder_min_area_frac: float = 0.25
+
+
+def founder_area_floor(labels0: np.ndarray, cfg: "TrackerConfig") -> int:
+    """Smallest admitted frame-0 founder area: a fraction of the median object area.
+
+    The median is taken over objects of at least 4 x ``min_cell_area_px`` so that numerous
+    specks do not set it; with fewer than 5 such objects no floor is applied.
+    """
+    if cfg.founder_min_area_frac <= 0:
+        return 0
+    areas = np.bincount(labels0.ravel())[1:]
+    big = areas[areas >= 4 * cfg.min_cell_area_px]
+    if len(big) < 5:
+        return 0
+    return int(cfg.founder_min_area_frac * float(np.median(big)))
 
 
 @dataclass

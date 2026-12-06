@@ -40,7 +40,14 @@ from scipy import ndimage
 import tifffile
 
 from . import micromanager
-from .founder_tracker import FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels
+from .founder_tracker import (
+    FieldTracker,
+    FocusMonitor,
+    TrackerConfig,
+    founder_area_floor,
+    group_frame0_founders,
+    merge_small_labels,
+)
 from .position_viewer._format import component, natural_key
 from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _write_position
 from .position_viewer.review_store import StandaloneReviewStore
@@ -867,9 +874,11 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 frame_polys[0] = list(_label_polygons(l0))
                 frame_fg_masks[0] = l0 > 0
 
+                founder_floor = founder_area_floor(l0, tcfg)
                 tracked_items, excluded_items = group_frame0_founders(
                     l0,
                     phase0=ph0,
+                    min_area_px=founder_floor,
                     dark_ratio_max=tcfg.dark_ratio_max,
                 )
                 included_map = {}
@@ -1122,6 +1131,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "pretrained_model": pretrained_model,
                         "min_cell_area_px": tcfg.min_cell_area_px,
                         "min_cell_area_px_source": area_source,
+                        "founder_min_area_px": founder_floor,
                         **_cache_focus_metadata(sources, structure, len(times), tracker.focus),
                         "segmentation_method": seg_method,
                     },

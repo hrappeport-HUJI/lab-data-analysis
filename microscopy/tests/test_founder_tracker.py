@@ -21,6 +21,7 @@ from microscopy.founder_tracker import (
     compute_notch_ratio,
     estimate_frame_shift,
     filter_phase_dark_labels,
+    founder_area_floor,
     group_frame0_founders,
     measure_footprint_channels,
     merge_small_labels,
@@ -941,3 +942,21 @@ def test_one_frame_sliver_does_not_end_the_track(sliver_frac, survives):
         assert "sliver_frame:3" in res.flags
     else:
         assert res.last_identity_frame <= 3
+
+
+def test_founder_floor_ignores_numerous_specks_and_excludes_them_as_too_small():
+    labels = np.zeros((300, 300), dtype=np.int32)
+    lid = 0
+    for k in range(6):  # cells: 10 x 40 = 400 px
+        lid += 1
+        labels[20 + 45 * k : 30 + 45 * k, 20:60] = lid
+    for k in range(20):  # specks: 5 x 6 = 30 px
+        lid += 1
+        y, x = 20 + 13 * k, 200 + (k % 3) * 25
+        labels[y : y + 5, x : x + 6] = lid
+    floor = founder_area_floor(labels, TrackerConfig())
+    assert floor == 100
+    assert founder_area_floor(labels, TrackerConfig(founder_min_area_frac=0)) == 0
+    tracked, excluded = group_frame0_founders(labels, min_area_px=floor, isolation_px=2)
+    assert len(tracked) == 6
+    assert sum(e["reason"] == "too_small" for e in excluded) == 20
