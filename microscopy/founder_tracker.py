@@ -1261,8 +1261,8 @@ class FieldTracker:
             nearby = np.flatnonzero(np.linalg.norm(centers - center, axis=1) <= 9)
             for idx in nearby:
                 claims[idx] = claims.get(idx, 0) + 1
-            if st.prev_f + 1 == frame:
-                continue
+            if st.prev_f + 1 == frame or st.initial_count > 1:
+                continue  # doublets: one centroid per cell, so keep footprint matching
             choices[fid] = (None, nearby)
             if len(nearby) > 1 and "possible_gap_division_review" not in st.flags:
                 st.flags.append("possible_gap_division_review")
@@ -1662,8 +1662,9 @@ class FieldTracker:
                     minimum = max(cfg.min_cell_area_px, eff_frac * m_sum)
                     big_count = sum(1 for a_px in big_areas if a_px >= minimum)
 
-            # Early colony-encroachment ('engulfed') check before committing this frame's mask
-            prev_area = st.last_area
+            # Early colony-encroachment ('engulfed') check before committing this frame's mask.
+            # Compare with the last full-size outline: recovery from a sliver is not a jump.
+            prev_area = max(st.last_area, st.ref_area)
             eff_exempt = 1.0 + (cfg.encroach_growth_exempt - 1.0) / st.initial_count
             if cfg.enable_engulfment_check and frame_idx >= cfg.encroach_min_frame:
                 touch_f, near_f, n_oth = _neighborhood_crowding(
