@@ -53,6 +53,11 @@ class TrackerConfig:
 
     # Voronoi-constrained lineage tracking
     slide: int = 4
+    # Outline below this fraction of the last full-size one is a sliver: keep matching the full one
+    sliver_area_frac: float = 0.5
+    # Focused frame whose registration fails: use the coarse whole-field shift up to this size
+    # (larger: no shift) instead of pausing. 0 pauses, as for a defocused frame.
+    fallback_shift_px: float = 30.0
     growth: float = 1.4
     frac: float = 0.2
     persist: int = 2
@@ -927,6 +932,11 @@ class _FounderState:
     contains_gap: bool = False
     contains_defocus_pause: bool = False
     started_at_edge: bool = False
+    # Last full-size footprint: matching reference after an outline collapses to a sliver
+    ref_crop: np.ndarray | None = None
+    ref_box: tuple[int, int, int, int] = (0, 0, 0, 0)
+    ref_f: int = 0
+    ref_area: int = 0
     # Early colony-encroachment state
     base_touch_frac: float = 0.0
     base_near_frac: float = 0.0
@@ -1253,15 +1263,21 @@ class FieldTracker:
                 claims[idx] = claims.get(idx, 0) + 1
             if st.prev_f + 1 == frame:
                 continue
-            choices[fid] = None
+            choices[fid] = (None, nearby)
             if len(nearby) > 1 and "possible_gap_division_review" not in st.flags:
                 st.flags.append("possible_gap_division_review")
             if len(nearby) == 1:
                 idx = nearby[0]
                 if .55 <= props[idx].area / st.last_area <= 1.85:
-                    choices[fid] = idx
-        return {fid: props[idx].label if idx is not None and claims[idx] == 1 else None
-                for fid, idx in choices.items()}
+                    choices[fid] = (idx, nearby)
+        out = {}
+        for fid, (idx, nearby) in choices.items():
+            if len(nearby) > 1 and all(claims[i] == 1 for i in nearby):
+                # Several pieces that no other founder claims (a doublet, or a division during
+                # the gap): keep ordinary footprint matching; the flag above asks for review.
+                continue
+            out[fid] = props[idx].label if idx is not None and claims[idx] == 1 else None
+        return out
 
     def active_ids(self) -> list[str]:
         """Return IDs of still-active founders."""
@@ -1315,6 +1331,14 @@ class FieldTracker:
         if row["confidence"] == "unmeasured":
             return focused, 0., 0.
         shift = row["accepted"]
+        if focused and shift is None and self.cfg.fallback_shift_px > 0:
+            # Crowded or changing fields can defeat tile agreement for the rest of a recording.
+            # Pausing would then end every track; local matching tolerates a coarse shift instead.
+            cand = row.get("candidate")
+            ok = cand is not None and float(np.hypot(*cand)) <= self.cfg.fallback_shift_px
+            shift = [float(v) for v in cand] if ok else [0., 0.]
+            row.update(accepted=shift, confidence="fallback",
+                       raw_to_reference_xy=[[1., 0., shift[1]], [0., 1., shift[0]]])
         return (True, *shift) if focused and shift is not None else (False, None, None)
 
     @property
@@ -1468,8 +1492,14 @@ class FieldTracker:
             prev_cdy, prev_cdx = self.cum_shifts[st.prev_f]
             iy = int(round(self.cum_dy - prev_cdy))
             ix = int(round(self.cum_dx - prev_cdx))
-            sby0, sby1 = st.by0 - iy, st.by1 - iy
-            sbx0, sbx1 = st.bx0 - ix, st.bx1 - ix
+            # A blurred frame can shrink one outline to a sliver; match against the last full one.
+            use_ref = st.ref_crop is not None and st.last_area < cfg.sliver_area_frac * st.ref_area
+            crop, (fby0, fby1, fbx0, fbx1) = (st.ref_crop, st.ref_box) if use_ref else (st.fam_crop, (st.by0, st.by1, st.bx0, st.bx1))
+            ref_cdy, ref_cdx = self.cum_shifts[st.ref_f] if use_ref else (prev_cdy, prev_cdx)
+            fy = int(round(self.cum_dy - ref_cdy))
+            fx = int(round(self.cum_dx - ref_cdx))
+            sby0, sby1 = fby0 - fy, fby1 - fy
+            sbx0, sbx1 = fbx0 - fx, fbx1 - fx
 
             if sby1 <= 0 or sby0 >= self.H or sbx1 <= 0 or sbx0 >= self.W:
                 newly_finished[fid] = self._finalize(st, "lost", frame_idx, st.last_seen, frame_idx, "edge")
@@ -1480,10 +1510,10 @@ class FieldTracker:
             x0, x1 = max(0, sbx0 - pad), min(self.W, sbx1 + pad)
 
             fm = np.zeros((y1 - y0, x1 - x0), dtype=bool)
-            cy0, cy1 = max(0, y0 - sby0), min(st.by1 - st.by0, y1 - sby0)
-            cx0, cx1 = max(0, x0 - sbx0), min(st.bx1 - st.bx0, x1 - sbx0)
+            cy0, cy1 = max(0, y0 - sby0), min(fby1 - fby0, y1 - sby0)
+            cx0, cx1 = max(0, x0 - sbx0), min(fbx1 - fbx0, x1 - sbx0)
             if cy1 > cy0 and cx1 > cx0:
-                fm[sby0 + cy0 - y0 : sby0 + cy1 - y0, sbx0 + cx0 - x0 : sbx0 + cx1 - x0] = st.fam_crop[cy0:cy1, cx0:cx1]
+                fm[sby0 + cy0 - y0 : sby0 + cy1 - y0, sbx0 + cx0 - x0 : sbx0 + cx1 - x0] = crop[cy0:cy1, cx0:cx1]
 
             if not fm.any():
                 res = self._handle_missing(
@@ -1716,6 +1746,10 @@ class FieldTracker:
             if tracked_lids:
                 st.frame_labels[int(frame_idx)] = tracked_lids
 
+            if st.ref_crop is None or m_sum >= cfg.sliver_area_frac * st.ref_area:
+                st.ref_crop, st.ref_box, st.ref_f, st.ref_area = new_fam_crop, (new_by0, new_by1, new_bx0, new_bx1), int(frame_idx), m_sum
+            else:
+                st.flags.append(f"sliver_frame:{frame_idx}")
             st.last_area = m_sum
             st.max_area = max(st.max_area, m_sum)
             cur_len = _major_axis_length(st.fam_crop)

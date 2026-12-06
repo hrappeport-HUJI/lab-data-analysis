@@ -43,7 +43,7 @@ def test_unique_size_compatible_reacquisition_window(misses):
         assert result.tracking_end_reason == "missing" and 7 not in result.frame_labels
 
 
-def test_competing_gap_candidates_abstain():
+def test_unclaimed_pieces_after_a_gap_stay_with_the_founder_for_review():
     labels = np.zeros((80,80), "i4")
     labels[36:43, 36:43] = 1
     tracker = FieldTracker(labels, {"F": (39,39)})
@@ -51,7 +51,8 @@ def test_competing_gap_candidates_abstain():
     split = np.roll(labels, -4, axis=1) + 2*np.roll(labels, 4, axis=1)
     tracker.step(2, split)
     result = tracker.finish(2)["F"]
-    assert 2 not in result.frame_labels
+    assert result.frame_labels[2] == [1, 2]
+    assert result.decision != "division"
     assert "possible_gap_division_review" in result.flags
 
 

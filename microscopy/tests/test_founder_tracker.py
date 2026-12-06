@@ -917,3 +917,27 @@ def test_onboarding_masks_dir_skips_merging_unless_cutoff_requested(tmp_path, mo
     assert (manifest["min_cell_area_px"], manifest["min_cell_area_px_source"]) == (
         TrackerConfig.min_cell_area_px, "default")
     assert set(cutoffs) == {TrackerConfig.min_cell_area_px}
+
+
+@pytest.mark.parametrize("sliver_frac,survives", [(0.5, True), (0.0, False)])
+def test_one_frame_sliver_does_not_end_the_track(sliver_frac, survives):
+    """A blurred frame that shrinks one outline to a sliver keeps the full outline as the reference."""
+    shape = (128, 160)
+    labs, phs = [], []
+    for f in range(8):
+        ph = _make_bg(shape, seed=60 + f)
+        lbl = np.zeros(shape, dtype=np.int32)
+        _draw_rod(lbl, ph, 2, 30, 100, 130)
+        y = 60 + (2 if f >= 4 else 0)
+        _draw_rod(lbl, ph, 1, y, 40, 80, half_w=8)
+        if f == 3:
+            lbl[lbl == 1] = 0
+            lbl[66:69, 44:76] = 1  # 3 px strip along the lower edge: ~10% of the cell
+        labs.append(lbl)
+        phs.append(ph)
+    res = track_founder(labs, 60.0, 60.0, phase_seq=phs, cfg=TrackerConfig(sliver_area_frac=sliver_frac))
+    if survives:
+        assert res.last_identity_frame == 7
+        assert "sliver_frame:3" in res.flags
+    else:
+        assert res.last_identity_frame <= 3
