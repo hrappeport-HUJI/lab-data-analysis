@@ -1004,7 +1004,10 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "event_frame": viewer_index(res.event_frame),
                         "tracking_end_reason": res.tracking_end_reason,
                         "flags": res.flags,
-                        "gap_edges": res.gap_edges,
+                        "gap_edges": [{**edge, "source_frame": viewer_index(edge["source_frame"]),
+                                       "target_frame": viewer_index(edge["target_frame"]),
+                                       "skipped_frames": [viewer_index(f) for f in edge["skipped_frames"]]}
+                                      for edge in res.gap_edges],
                         "pi_status": res.pi_status,
                         "pi_0": res.pi_0,
                         "pi_max": res.pi_max,
