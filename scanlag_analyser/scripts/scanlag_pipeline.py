@@ -42,7 +42,7 @@ from scanlag.pipeline.qc import GALLERY_PER_KIND, write_qc
 from scanlag.pipeline.density import DensityConfig, density_check
 from scanlag.pipeline.run import (FULL_FRACTION, RunConfig, load_plate_dirs, make_segmenter, model_dir,
                                   process_scanner, refresh_flags, retrack_plate)
-from scanlag.pipeline.scans import find_scanners, select_scanners
+from scanlag.pipeline.scans import find_scanners, parse_until, select_scanners
 from scanlag.cli import split_prompt_args
 from scanlag.store import ResultsStore, default_results_dir
 
@@ -74,6 +74,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="only the scanners whose file name prefix starts with this (repeatable)")
     parser.add_argument("--scanner", action="append", default=[],
                         help="only this scanner, by scanner folder or file name, e.g. 1-4.1u (repeatable)")
+    parser.add_argument("--until", metavar="YYYYMMDD_HHMM",
+                        help="leave out scans taken after this time, e.g. when a scanner failed near the end of the "
+                             "run; recorded in each scanner's scanner.json")
     parser.add_argument("--max-colonies", type=int, default=500,
                         help="offer to exclude plates whose estimated colonies in the working area exceed this "
                              "(TNTC; 0 = no check)")
@@ -233,6 +236,7 @@ def segment(todo, replace, incomplete, store: ResultsStore, cfg: RunConfig, args
             continue
         settings = {k: v for k, v in vars(cfg).items() if k != "workers"}  # workers doesn't change the results
         store.write_json({"detector": cfg.detector, "model": model_dir(cfg.detector), "n_scans": len(s.scans),
+                          "until": args.until, "last_scan": s.scans[-1].name,
                           "plates": [d.name for d in plate_dirs], "excluded_plates": exclude.get(s.name, []),
                           "device": None if cfg.detector == "classical" else torch_device_name(),
                           "minutes": round((time.time() - t0) / 60, 1),
@@ -260,7 +264,7 @@ def main() -> None:
     scanners = []
     if filtered or not existing_only:
         try:
-            scanners = select_scanners(find_scanners(raw), args.prefix, args.scanner)
+            scanners = select_scanners(find_scanners(raw, parse_until(args.until)), args.prefix, args.scanner)
         except ValueError as e:
             sys.exit(str(e))
     if not existing_only:

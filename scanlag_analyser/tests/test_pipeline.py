@@ -127,6 +127,23 @@ def test_time_zero_skips_aborted_runs_and_finds_parent_logs(tmp_path):
         assert scanners[name].start.strftime("%H:%M:%S") == "13:05:55"
 
 
+def test_find_scanners_until_leaves_out_later_scans(tmp_path):
+    import pytest
+
+    from scanlag.pipeline.scans import find_scanners, parse_until
+
+    # as 2026_12_03: the scanners failed near the end (broken images, then empty files)
+    for stamp in ("20261203_1756", "20261205_0411", "20261205_0426", "20261205_1841"):
+        (tmp_path / f"_1-5.1u_{stamp}.tiff").write_bytes(b"" if stamp.endswith("1841") else b"x")
+    s = find_scanners(tmp_path, parse_until("20261205_0411"))[0]
+    assert [p.name for p in s.scans] == ["_1-5.1u_20261203_1756.tiff", "_1-5.1u_20261205_0411.tiff"]
+    assert [p.name for p in s.after_until] == ["_1-5.1u_20261205_0426.tiff", "_1-5.1u_20261205_1841.tiff"]
+    assert s.empty == ()
+    assert len(find_scanners(tmp_path)[0].scans) == 3 and parse_until(None) is None
+    with pytest.raises(ValueError, match="YYYYMMDD_HHMM"):
+        parse_until("2026-12-05 04:11")
+
+
 def test_select_scanners(tmp_path):
     import pytest
 

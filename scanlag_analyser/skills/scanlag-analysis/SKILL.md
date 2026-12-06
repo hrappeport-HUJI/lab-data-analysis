@@ -38,6 +38,7 @@ Tell the experimenter what you found: the scanners, scans per scanner, the inter
 - A `GAP` line appears, or scanners have very different numbers of scans or end times. A `background pause` line (no scans for a while after the first, background, scan) is the usual setup: mention it, don't stop for it.
 - Time zero differs between scanners of one run, or comes from `first scan` for some and a log for others. Time zero is the start of the robot run (the latest `run_*.log` started before the first scan). Ask whether that is the time zero they want, or whether it should be when the plates were plated or went into the incubator, and how long before the first scan that was.
 - Files are reported as not following the naming rule.
+- Scans near the end look broken, or empty (0-byte) files appear: a scanner may have failed before the robot stopped. Look at the last good-looking scans and the first broken one (thumbnails side by side), find the last clean scan, and pass `--until YYYYMMDD_HHMM` (that scan's time) to `inspect_scans.py`, `check_density.py` and the pipeline. The density check uses the last scan, so a broken last scan gives a wrong verdict.
 
 ## 2. Check for TNTC plates
 

@@ -26,7 +26,7 @@ from pathlib import Path
 
 from scanlag.cli import split_prompt_args
 from scanlag.pipeline.density import DENSE, TNTC, DensityConfig, density_check, flagged
-from scanlag.pipeline.scans import find_scanners, select_scanners
+from scanlag.pipeline.scans import find_scanners, parse_until, select_scanners
 from scanlag.store import ResultsStore, default_results_dir
 
 
@@ -36,6 +36,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="results folder (default: <project root>/results/<scan folder name>)")
     parser.add_argument("--prefix", action="append", default=[], help="only scanners with this file name prefix")
     parser.add_argument("--scanner", action="append", default=[], help="only this scanner (repeatable)")
+    parser.add_argument("--until", metavar="YYYYMMDD_HHMM",
+                        help="leave out scans taken after this time (e.g. a scanner that failed near the end)")
     parser.add_argument("--plates", type=int, default=6, help="plates per scanner (default 6)")
     parser.add_argument("--mask-fraction", type=float, default=0.8, help="working area / plate radius (default 0.8)")
     parser.add_argument("--tntc", type=float, default=TNTC, help=f"TNTC above this estimate (default {TNTC})")
@@ -46,7 +48,7 @@ def main() -> None:
     if not raw.is_dir():
         sys.exit(f"{raw} is not a folder")
     try:
-        scanners = select_scanners(find_scanners(raw), args.prefix, args.scanner)
+        scanners = select_scanners(find_scanners(raw, parse_until(args.until)), args.prefix, args.scanner)
     except (FileNotFoundError, ValueError) as e:
         sys.exit(str(e))
     store = ResultsStore(args.out or default_results_dir(raw), [raw])

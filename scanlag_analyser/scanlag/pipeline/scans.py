@@ -39,6 +39,7 @@ class Scanner:
     prefix: str = ""  # file name prefix ("" if none)
     time_zero: str = "first scan"  # where ``start`` came from: "first scan" or the robot log's name
     empty: tuple[Path, ...] = ()  # 0-byte scan files left out (a scan cut off when the robot stopped)
+    after_until: tuple[Path, ...] = ()  # scans taken after ``until`` and left out (e.g. a scanner that failed)
 
     @property
     def times_min(self) -> list[float]:
@@ -74,17 +75,32 @@ def log_start(directory: Path, first_scan: datetime | None = None, root: Path | 
     return None
 
 
-def find_scanners(root: str | Path) -> list[Scanner]:
+def parse_until(text: str | None) -> datetime | None:
+    """``YYYYMMDD_HHMM`` (as in scan file names) to a datetime; None stays None."""
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y%m%d_%H%M")
+    except ValueError:
+        raise ValueError(f"--until {text!r}: write it as YYYYMMDD_HHMM, as in the scan file names") from None
+
+
+def find_scanners(root: str | Path, until: datetime | None = None) -> list[Scanner]:
     """All scanners under ``root`` (searched recursively, skipping MATLAB ROI folders). Empty (0-byte)
-    scan files are left out and listed in ``Scanner.empty``."""
+    scan files are left out and listed in ``Scanner.empty``. With ``until``, scans whose file name time
+    is later are left out too (listed in ``Scanner.after_until``), e.g. when a scanner failed near the end."""
     root = Path(root)
     groups: dict[tuple[Path, str], list[Path]] = {}
     empty: dict[tuple[Path, str], list[Path]] = {}
+    late: dict[tuple[Path, str], list[Path]] = {}
     prefixes: dict[tuple[Path, str], str] = {}
     for path in root.rglob("*"):
         if path.suffix.lower() not in (".tif", ".tiff") or SKIP_DIRS & set(path.relative_to(root).parts[:-1]):
             continue
         if m := SCAN_NAME.match(path.name):
+            if until is not None and parse_timestamp(path) > until:
+                late.setdefault((path.parent, m["scanner"]), []).append(path)
+                continue
             if path.stat().st_size == 0:  # the robot stopped during this scan; reading it would fail
                 empty.setdefault((path.parent, m["scanner"]), []).append(path)
                 continue
@@ -102,7 +118,8 @@ def find_scanners(root: str | Path) -> list[Scanner]:
         logged = log_start(directory, times[0], root)
         start, source = logged if logged else (times[0], "first scan")
         scanners.append(Scanner(name, label, directory, paths, times, start, prefixes[directory, label], source,
-                                tuple(sorted(empty.get((directory, label), [])))))
+                                tuple(sorted(empty.get((directory, label), []))),
+                                tuple(sorted(late.get((directory, label), [])))))
     return scanners
 
 

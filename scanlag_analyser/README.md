@@ -313,7 +313,7 @@ processed before this rule (2026-11-08) took the first log alphabetically in the
 
 ```
 python scripts/scanlag_pipeline.py <scan folder> [--detector unet|cellpose|classical|<model dir>]
-                                   [--out DIR] [--prefix P ...] [--scanner NAME ...] [--max-colonies N]
+                                   [--out DIR] [--prefix P ...] [--scanner NAME ...] [--until YYYYMMDD_HHMM] [--max-colonies N]
                                    [--exclude SCANNER:PLATES ...] [--full-fraction F] [--plates N] [--mask-fraction F] [--threshold TH] [--tracker footprint|seed]
                                    [--workers N] [--no-review] [--overwrite]
                                    [--redo | --review-only | --export-only | --reflag | --retrack]
@@ -330,6 +330,7 @@ python scripts/scanlag_pipeline.py <scan folder> [--detector unet|cellpose|class
 | `--out` | folder | `<project folder>/results/<scan folder name>` | Results folder. Must not be inside the raw-data folder (and vice versa). |
 | `--prefix` | text, repeatable | all | Only the scanners whose file name prefix starts with this (case-insensitive), e.g. `--prefix epec-amp`. |
 | `--scanner` | text, repeatable | all | Only this scanner, e.g. `--scanner 1-4.1u` (case-insensitive). It matches either the results sub-folder name (`CTRL1_1-4.1u`) or the scanner name from the file names (`1-4.1u`, which selects all folders with that scanner). With `--prefix`, a scanner must match both. |
+| `--until` | `YYYYMMDD_HHMM` | none | Leave out the scans whose file name time is later, e.g. when a scanner failed near the end of the run and wrote broken images (2026-12-03: other boards spliced into the scans from 04:26, then empty files). Recorded in each scanner's `scanner.json` (`until`, `last_scan`). `inspect_scans.py` and `check_density.py` take the same option; use the same value in all three. Only needed when segmenting: the review, export, `--reflag` and `--retrack` work from the results. |
 | `--max-colonies` | integer | `500` | Before segmenting, every plate's density is estimated from its last scan without the detector (`scanlag/pipeline/density.py`, the same check as `check_density.py`, see below): `<scanner>: estimated colonies plate 1: 74 (ok), ...`. If plates are estimated above this (TNTC), the script asks `warning: <scanner>, plates ... look TNTC (estimated n>500). expect long runtimes and low quality tracks. exclude these plates? y/n`. Answering `n`, or no terminal, keeps them. The table and a picture of each scanner's last scan go to `<results>/density/`. Excluded plates get no results folder and are recorded in `scanner.json` as `excluded_plates`. `0` turns the check off. The check only covers scanners segmented in this run (not those already done, and not with `--review-only`, `--export-only`, `--reflag` or `--retrack`). |
 | `--exclude` | `SCANNER:PLATES`, repeatable | none | Leave these plates out without asking, e.g. `--exclude 1-4.1u:1-6 --exclude 1-4.2u:2,5`. For unattended runs after `check_density.py`; plates listed here are not asked about again. |
 | `--full-fraction` | number | `0.92` | Radius of the final whole-plate count, as a fraction of the plate radius (see "Whole-plate count" below). Beyond about 0.93 the dish wall and its reflections begin. |
@@ -354,7 +355,7 @@ one of them.
 ### Density check before the run (`check_density.py`)
 
 ```
-python scripts/check_density.py <scan folder> [--out DIR] [--prefix P] [--scanner S] [--tntc 500] [--dense 200]
+python scripts/check_density.py <scan folder> [--out DIR] [--prefix P] [--scanner S] [--until YYYYMMDD_HHMM] [--tntc 500] [--dense 200]
 ```
 
 Finds TNTC plates in seconds, without the detector and without tracking colonies. Each plate's last scan is
