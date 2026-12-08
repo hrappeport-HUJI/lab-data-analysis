@@ -691,7 +691,7 @@ function buildObsUI() {
       if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); accept(OBUI.sel); return; }
       if (e.key === "Escape") { e.preventDefault(); close(); return; }
     }
-    if (e.key === " " && e.ctrlKey) { e.preventDefault(); openMenu(true); return; }
+    if ((e.key === " " && e.ctrlKey) || e.key === "ArrowDown") { e.preventDefault(); openMenu(true); return; }  // ↓ too: Ctrl+Space switches input source on a Mac
     if (e.key === "Enter") { e.preventDefault(); add.click(); }
     if (e.key === "Escape" && OBUI.editing) { e.preventDefault(); cancel.click(); }
   };
@@ -733,7 +733,7 @@ function buildObsUI() {
   help.innerHTML = `<table class="ob-ex">${ex.map(([e, d]) => `<tr><td><code>${esc(e)}</code></td><td>${esc(d)}</td></tr>`).join("")}</table>
     <p class="hint">Numpy rules: <code>+ - * / ** // %</code>, comparisons, <code>&amp; | ~</code> (or <code>and or not</code>), indexing <code>[i]</code>, <code>[a:b:s]</code>, <code>[condition]</code>; <code>np.</code> in front of a function is optional.
     ${curves.length ? "A curve keeps each value's time through slicing and math; combined with another curve, the left one's times are kept (the other is interpolated if its reads were at other times). Reductions such as <code>max</code> skip missing reads." : ""}
-    Names with other characters go in <code>\`backticks\`</code>. Ctrl+Space lists everything.</p>
+    Names with other characters go in <code>\`backticks\`</code>. ↓ (or Ctrl+Space) lists everything.</p>
     <p class="hint">Functions: ${Object.keys(Expr.FUN).filter(k => !Expr.FUN[k].doc.startsWith("same as")).map(k => `<code title="${esc(Expr.FUN[k].doc)}">${k}</code>`).join(" ")}</p>`;
   exprEl.placeholder = c2 ? `e.g. ${c2} / ${c}` : c ? `e.g. max(${c})` : nums.length > 1 ? `e.g. ${q(nums[0])} / ${q(nums[1])}` : "an expression";
   if (OBS.loadErrors.length) out2("Not recreated: " + OBS.loadErrors.join("; "));

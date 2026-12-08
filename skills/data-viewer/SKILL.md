@@ -45,7 +45,7 @@ Reading a page back: `read_viewer_data(path)` returns `(DataFrame, spec)`; `pyth
 
 ## Observables ("Add observable")
 
-Every page has an **Add observable** box in the rail: a name, `=`, and an expression. Typing offers completions from the page's own names (numeric columns, curve channels, matched on their labels too), then functions, and after `.` a curve's attributes and methods; Ctrl+Space lists everything. A line under the box says, as you type, what the expression gives (a number per row with its range, or a curve with an example) or where it fails. Clicking an observable in the list puts it back in the box to edit.
+Every page has an **Add observable** box in the rail: a name, `=`, and an expression. Typing offers completions from the page's own names (numeric columns, curve channels, matched on their labels too), then functions, and after `.` a curve's attributes and methods; ↓ (or Ctrl+Space) lists everything. A line under the box says, as you type, what the expression gives (a number per row with its range, or a curve with an example) or where it fails. Clicking an observable in the list puts it back in the box to edit.
 
 An observable is `{"name": "...", "expr": "..."}` (optionally `label`, `scale`). The expression decides its kind before anything is computed:
 
