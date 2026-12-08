@@ -79,8 +79,29 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
 .excl-list { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--chip); border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 9px; font-size: 12px; }
 .chip button { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 5px; }
-.dv-fields { display: grid; gap: 4px; }
-.dv-fields .sub-l { margin: 2px 0 0; }
+.ob-name { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; color: var(--muted); font-family: var(--mono); }
+.ob-name input, #ob-expr { font-family: var(--mono); font-size: 12.5px; width: 100%; }
+.ob-wrap { position: relative; }
+#ob-expr { resize: none; overflow: hidden; line-height: 1.4; min-height: 30px; display: block; }
+.ob-menu { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 2px); margin: 0; padding: 3px; list-style: none; max-height: 232px; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,.16); }
+.ob-menu li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 6px; align-items: baseline; padding: 4px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+.ob-menu li[aria-selected=true] { background: var(--you); }
+.ob-n { font-family: var(--mono); font-weight: 600; white-space: nowrap; }
+.ob-k { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+.ob-k.ob-curve, .ob-k.ob-number { color: var(--accent); border-color: currentColor; }
+.ob-d { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ob-preview { font-size: 12px; color: var(--muted); line-height: 1.4; min-height: 1em; overflow-wrap: anywhere; }
+.ob-preview.good b { color: var(--accent); font-weight: 600; }
+.ob-preview.bad { color: var(--warn); }
+.ob-preview code { font-family: var(--mono); font-size: 11.5px; color: var(--ink); }
+.ob-preview mark { background: none; color: var(--warn); text-decoration: underline wavy; text-underline-offset: 3px; }
+.ob-actions { display: flex; gap: 6px; }
+.ob-help summary { font-size: 12px; color: var(--accent); cursor: pointer; }
+.ob-help code { font-family: var(--mono); font-size: 11.5px; }
+.ob-ex { margin: 6px 0; } .ob-ex td { font-family: var(--sans); font-size: 11.5px; white-space: normal; padding: 2px 6px 2px 0; color: var(--muted); vertical-align: top; }
+.ob-ex td:first-child { color: var(--ink); white-space: nowrap; }
+.ob-chip .ob-edit { color: var(--ink); font-family: var(--mono); font-size: 12px; padding: 0; }
 .foot { font-size: 12px; color: var(--muted); line-height: 1.5; max-width: 110ch; white-space: pre-wrap; margin: 0; }
 /*MODULE_CSS*/
 </style>
@@ -114,10 +135,12 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
       <button class="btn" id="swap" type="button">Swap X and Y</button>
     </fieldset>
     <fieldset id="derived"><legend>Add observable</legend>
-      <select id="dv-kind" aria-label="Kind of observable"></select>
-      <div id="dv-fields" class="dv-fields"></div>
-      <button class="btn" id="dv-add" type="button">Add</button>
-      <div class="note" id="dv-msg" role="status"></div>
+      <div class="ob-name"><input type="text" id="ob-name" placeholder="name" aria-label="Name of the new observable" spellcheck="false" autocomplete="off"><span aria-hidden="true">=</span></div>
+      <div class="ob-wrap"><textarea id="ob-expr" rows="1" spellcheck="false" autocomplete="off" aria-label="Expression" aria-autocomplete="list" aria-controls="ob-menu" aria-expanded="false"></textarea>
+        <ul id="ob-menu" class="ob-menu" role="listbox" hidden></ul></div>
+      <div id="ob-preview" class="ob-preview" role="status" aria-live="polite"></div>
+      <div class="ob-actions"><button class="btn" id="ob-add" type="button">Add</button><button class="btn" id="ob-cancel" type="button" hidden>Cancel</button></div>
+      <details class="ob-help"><summary>Syntax and examples</summary><div id="ob-help-body"></div></details>
       <div class="views" id="dv-list"></div>
     </fieldset>
     <fieldset><legend>Points</legend>
@@ -193,43 +216,56 @@ const MODULES = [];
 function viewerModule(name, m) { MODULES.push({ name, cfg: (S.features || {})[name] || {}, ...m }); }
 function hook(h, ...args) { for (const m of MODULES) if (m[h]) try { m[h](m.cfg, ...args); } catch (e) { console.error(`module ${m.name}:`, e); } }
 
-// ---------------------------------------------------------------- expressions: parsed into closures, never eval'd
-// Numbers, names (letters, digits, _; or any text in `backticks`), + - * / ^ (or **), parentheses and the functions below.
-// A missing input (null) makes the result missing; so does a result that is not finite (e.g. x / 0).
-const EXPR_FUN = { log: Math.log, ln: Math.log, log10: Math.log10, log2: Math.log2, exp: Math.exp, sqrt: Math.sqrt, abs: Math.abs,
-  min: Math.min, max: Math.max, pow: Math.pow, asinh: Math.asinh };
-function compileExpr(src) {
-  src = String(src ?? ""); const toks = [], re = /\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|`([^`]+)`|(\*\*|[-+*/^(),]))/y;
-  for (let pos = 0; pos < src.length;) { re.lastIndex = pos; const m = re.exec(src);
-    if (!m) { if (/^\s*$/.test(src.slice(pos))) break; throw new Error(`Cannot read "${src.slice(pos).trim()}"`); }
-    pos = re.lastIndex; if (m[1]) toks.push({ t: "num", v: +m[1] }); else if (m[2] || m[3]) toks.push({ t: "name", v: m[2] || m[3] }); else toks.push({ t: "op", v: m[4] === "**" ? "^" : m[4] }); }
-  if (!toks.length) throw new Error("The expression is empty");
-  let i = 0; const vars = new Set(), peek = () => toks[i], isOp = (...v) => peek() && peek().t === "op" && v.includes(peek().v);
-  const eat = v => { if (!isOp(v)) throw new Error(`Expected "${v}"${peek() ? ` before "${peek().v}"` : " at the end"}`); i++; };
-  const bin = (a, b, f) => g => { const x = a(g); if (x == null) return null; const y = b(g); return y == null ? null : f(x, y); };
-  const expr = () => { let a = term(); while (isOp("+", "-")) { const o = toks[i++].v, b = term(); a = bin(a, b, o === "+" ? (x, y) => x + y : (x, y) => x - y); } return a; };
-  const term = () => { let a = unary(); while (isOp("*", "/")) { const o = toks[i++].v, b = unary(); a = bin(a, b, o === "*" ? (x, y) => x * y : (x, y) => x / y); } return a; };
-  const unary = () => { if (isOp("-", "+")) { const o = toks[i++].v, a = unary(); return o === "-" ? g => { const x = a(g); return x == null ? null : -x; } : a; } return power(); };
-  const power = () => { const a = atom(); if (isOp("^")) { i++; return bin(a, unary(), Math.pow); } return a; };
-  const atom = () => { const t = toks[i++]; if (!t) throw new Error("The expression ends too early");
-    if (t.t === "num") return () => t.v;
-    if (t.t === "name" && isOp("(")) { const f = EXPR_FUN[t.v]; if (!f) throw new Error(`Unknown function ${t.v}(); available: ${Object.keys(EXPR_FUN).join(", ")}`);
-      i++; const args = []; if (!isOp(")")) { args.push(expr()); while (isOp(",")) { i++; args.push(expr()); } } eat(")");
-      return g => { const v = args.map(a => a(g)); return v.some(x => x == null) ? null : f(...v); }; }
-    if (t.t === "name") { vars.add(t.v); return g => g(t.v); }
-    if (t.v === "(") { const a = expr(); eat(")"); return a; }
-    throw new Error(`Unexpected "${t.v}"`); };
-  const root = expr(); if (i < toks.length) throw new Error(`Unexpected "${toks[i].v}"`);
-  return { vars: [...vars], eval: g => { const v = root(g); return v == null || !isFinite(v) ? null : v; } };
-}
+// ---------------------------------------------------------------- expressions (web/expr.js: parsed into closures, never eval'd)
+/*EXPR_JS*/
 
-// ---------------------------------------------------------------- derived observables ("Add observable")
-// A kind turns a definition {kind, name, ...} into new data. Core has "column" (an expression over numeric columns);
-// modules add their own through derivedKind(), e.g. timeseries adds curve channels and per-row numbers from curves.
-// Definitions come from spec.derived (fixed) and from the viewer (kept in this browser and in copied views).
+// ---------------------------------------------------------------- observables ("Add observable")
+// An observable is {name, expr} (optionally label, scale): an expression (web/expr.js) over the page's numeric columns and,
+// with the timeseries module, its curve channels. Its kind follows from the expression: a number per row becomes a numeric
+// column, a curve becomes a curve channel (with each value's time kept). Definitions come from spec.derived (fixed) and from
+// the viewer (kept in this browser and in copied views); old {kind: column | channel | metric} definitions are translated.
+// A module that has curves sets OBS.curves = {names(), has(n), get(row, n), compute(compiled, pure), put(def, result), drop(n), after(def), event(def)}.
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const DERIVED = { kinds: {}, items: [], ready: false, loadErrors: [] };
-function derivedKind(kind, k) { DERIVED.kinds[kind] = k; }
+const OBS = { items: [], ready: false, loadErrors: [], curves: null };
+const obsNamed = n => OBS.items.find(it => it.def.name === n);
+const nameTaken = n => !!COLS[n] || !!obsNamed(n) || !!OBS.curves?.has(n);
+const obsTypeOf = n => COLS[n] ? (COLS[n].kind === "category" ? null : "number") : OBS.curves?.has(n) ? "curve" : null;
+const obsCatalog = () => [...(OBS.curves ? OBS.curves.names().map(c => ({ name: c.name, type: "curve", label: c.label })) : []),
+  ...NUM.map(n => ({ name: n, type: "number", label: L(n) }))];
+function obsCompile(expr) {
+  try { return Expr.compile(expr, obsTypeOf); }
+  catch (e) { const m = /^Unknown name (\S+)/.exec(e.message); if (m && COLS[m[1]]?.kind === "category") e.message = `${m[1]} is a category, not a number`; throw e; }
+}
+// Evaluate without storing: {type, compiled, values (numbers per row) | curves (from OBS.curves.compute), n}.
+function obsCompute(def) {
+  const c = obsCompile(def.expr);
+  if (c.type === "number") {
+    const get = r => n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : OBS.curves.get(r, n);
+    const values = ROWS.map(r => c.eval(get(r))); return { type: "number", compiled: c, values, n: values.filter(ok).length };
+  }
+  if (!OBS.curves) throw new Error("This page has no curves");
+  const res = OBS.curves.compute(c, c.names.every(n => obsTypeOf(n) === "curve"));
+  return { type: "curve", compiled: c, ...res };
+}
+function defineObs(def, fromSpec = false) {
+  def = Expr.fromLegacy(def, d => OBS.curves?.event(d));
+  if (!NAME_RE.test(def.name || "")) throw new Error("Give a name: letters, digits and _, not starting with a digit");
+  if (nameTaken(def.name)) throw new Error(`The name ${def.name} is already used`);
+  const res = obsCompute(def), label = def.label || `${def.name} = ${def.expr}`;
+  if (!res.n) throw new Error(res.type === "number" ? "No row gets a value" : "No row gets a curve");
+  if (res.type === "number") addNumberColumn(def.name, res.values, { label, short: def.name, description: `Defined in the viewer: ${def.expr}`, scale: def.scale,
+    missing: "an input is missing, or the result is not a finite number" });
+  else OBS.curves.put({ ...def, label }, res);
+  OBS.items.push({ def: { ...def }, type: res.type, uses: res.compiled.names, fromSpec });
+  return res;
+}
+function removeObs(name) {
+  const it = obsNamed(name); if (!it) return;
+  const users = OBS.items.filter(o => o.uses.includes(name)).map(o => o.def.name);
+  if (users.length) throw new Error(`${users.join(", ")} ${users.length > 1 ? "use" : "uses"} ${name}; remove ${users.length > 1 ? "them" : "it"} first`);
+  if (it.type === "number") dropColumn(name); else OBS.curves.drop(name);
+  OBS.items.splice(OBS.items.indexOf(it), 1);
+}
 function addNumberColumn(name, values, meta) {
   COLS[name] = { kind: "number", ...meta, derived: true }; if (!NUM.includes(name)) NUM.push(name);
   B.data[name] = values; ROWS.forEach((r, i) => r[name] = values[i]);
@@ -238,35 +274,15 @@ function dropColumn(name) {
   delete COLS[name]; const k = NUM.indexOf(name); if (k >= 0) NUM.splice(k, 1); delete B.data[name]; ROWS.forEach(r => delete r[name]);
   for (const a of ["x", "y"]) if (state[a] === name) { state[a] = NUM.find(n => n !== state[a === "x" ? "y" : "x"]) || NUM[0]; state.scale[a] = "linear"; state.lim[a] = [null, null]; }
 }
-const derivedNamed = n => DERIVED.items.find(it => it.def.name === n);
-const nameTaken = n => !!COLS[n] || !!derivedNamed(n) || Object.values(DERIVED.kinds).some(k => k.taken && k.taken(n));
-function defineDerived(def, fromSpec = false) {
-  const k = DERIVED.kinds[def.kind]; if (!k) throw new Error(`Unknown kind "${def.kind}"; available: ${Object.keys(DERIVED.kinds).join(", ")}`);
-  if (!NAME_RE.test(def.name || "")) throw new Error("Give a name: letters, digits and _, not starting with a digit");
-  if (nameTaken(def.name)) throw new Error(`The name ${def.name} is already used`);
-  k.apply(def); DERIVED.items.push({ def: { ...def }, fromSpec });
-}
-function removeDerived(name) { const it = derivedNamed(name); if (!it) return; DERIVED.kinds[it.def.kind].remove(it.def); DERIVED.items.splice(DERIVED.items.indexOf(it), 1); }
-const userDerived = () => DERIVED.items.filter(it => !it.fromSpec).map(it => it.def);
-const saveDerived = () => { try { localStorage.setItem(STORE + ":derived", JSON.stringify(userDerived())); } catch (e) {} };
-const describeDerived = d => (DERIVED.kinds[d.kind]?.describe || (x => `${x.name} = ${x.expr}`))(d);
-function loadDerived() {
-  DERIVED.ready = true;
-  for (const d of S.derived || []) try { defineDerived(d, true); } catch (e) { DERIVED.loadErrors.push(`${d.name}: ${e.message}`); }
+const userObs = () => OBS.items.filter(it => !it.fromSpec).map(it => it.def);
+const saveObs = () => { try { localStorage.setItem(STORE + ":derived", JSON.stringify(userObs())); } catch (e) {} };
+const describeObs = d => `${d.name} = ${d.expr}`;
+function loadObs() {
+  OBS.ready = true;
+  for (const d of S.derived || []) try { defineObs(d, true); } catch (e) { OBS.loadErrors.push(`${d.name}: ${e.message}`); }
   let mine = []; try { mine = JSON.parse(localStorage.getItem(STORE + ":derived") || "[]"); } catch (e) {}
-  for (const d of mine) try { defineDerived(d); } catch (e) { DERIVED.loadErrors.push(`${d.name}: ${e.message}`); }
+  for (const d of mine) try { defineObs(d); } catch (e) { OBS.loadErrors.push(`${d.name}: ${e.message}`); }
 }
-derivedKind("column", { label: "Column from an expression",
-  fields: [{ key: "expr", label: "Expression", type: "text", placeholder: "e.g. red / green" }],
-  names: () => NUM,
-  apply(def) { const c = compileExpr(def.expr);
-    for (const v of c.vars) { if (!COLS[v]) throw new Error(`Unknown column ${v}`); if (COLS[v].kind === "category") throw new Error(`${v} is a category, not a number`); }
-    addNumberColumn(def.name, ROWS.map(r => c.eval(n => ok(r[n]) ? r[n] : null)),
-      { label: def.label || `${def.name} = ${def.expr}`, short: def.name, description: `Defined in the viewer: ${def.expr}`, scale: def.scale,
-        missing: "an input is missing, or the result is not a finite number" }); },
-  remove(def) { dropColumn(def.name); },
-  after(def) { applyView({ y: def.name }); },
-  describe: d => `${d.name} = ${d.expr}` });
 
 // ---------------------------------------------------------------- state
 const first = (S.views || [])[0] || {};
@@ -278,9 +294,9 @@ try { JSON.parse(localStorage.getItem(STORE + ":excluded") || "[]").forEach(k =>
 const saveExcluded = () => { try { localStorage.setItem(STORE + ":excluded", JSON.stringify([...state.excluded])); } catch (e) {} };
 
 function applyView(v) {
-  if (DERIVED.ready && Array.isArray(v.derived)) {  // a copied or saved view carries the observables it uses
-    let added = false; for (const d of v.derived) if (!derivedNamed(d.name)) try { defineDerived(d); added = true; } catch (e) { console.warn("view observable", d.name, e); }
-    if (added) { saveDerived(); derivedControls(); }
+  if (OBS.ready && Array.isArray(v.derived)) {  // a copied or saved view carries the observables it uses
+    let added = false; for (const d of v.derived) if (!obsNamed(d.name)) try { defineObs(d); added = true; } catch (e) { console.warn("view observable", d.name, e); }
+    if (added) { saveObs(); obsChanged(); }
   }
   if (v.x && COLS[v.x]) { state.x = v.x; state.scale.x = v.x_scale || COLS[v.x].scale || "linear"; state.lim.x = v.x_limits ? [...v.x_limits] : [null, null]; }
   if (v.y && COLS[v.y]) { state.y = v.y; state.scale.y = v.y_scale || COLS[v.y].scale || "linear"; state.lim.y = v.y_limits ? [...v.y_limits] : [null, null]; }
@@ -295,7 +311,7 @@ function viewOf() {
   return { x: state.x, y: state.y, x_scale: state.scale.x, y_scale: state.scale.y,
     x_limits: state.lim.x.some(v => v != null) ? state.lim.x : undefined, y_limits: state.lim.y.some(v => v != null) ? state.lim.y : undefined,
     color_by: state.colorBy, split_by: state.splitBy || null, split_style: state.splitStyle, filters: Object.fromEntries(Object.entries(state.filters).map(([c, s]) => [c, [...s]])),
-    outliers: state.outliers, band: state.band, hist: state.hist, ...(userDerived().length ? { derived: userDerived() } : {}) };
+    outliers: state.outliers, band: state.band, hist: state.hist, ...(userObs().length ? { derived: userObs() } : {}) };
 }
 applyView(first);
 
@@ -598,7 +614,7 @@ function buildControls() {
   const sbs = document.getElementById("splitby"); sbs.innerHTML = `<option value="">(none)</option>` + CAT.map(c => `<option value="${c}">${L(c)}</option>`).join("");
   sbs.onchange = () => { state.splitBy = sbs.value === state.colorBy ? "" : sbs.value; draw(); };
   document.querySelectorAll("[data-split]").forEach(b => b.onclick = () => { state.splitStyle = b.dataset.split; draw(); });
-  buildAxes(); buildDerivedUI();
+  buildAxes(); buildObsUI();
   document.getElementById("swap").onclick = () => { [state.x, state.y] = [state.y, state.x]; [state.scale.x, state.scale.y] = [state.scale.y, state.scale.x]; [state.lim.x, state.lim.y] = [state.lim.y, state.lim.x]; draw(); };
   const bind = (id, k, num) => { const el = document.getElementById(id); el.onchange = () => { state[k] = num ? +el.value : el.checked; draw(); }; };
   bind("outliers", "outliers"); bind("fence", "fence", true); bind("band", "band"); bind("limfilter", "limfilter"); bind("showexcl", "showexcl"); bind("trend", "trend"); bind("bins", "bins", true);
@@ -624,55 +640,124 @@ function buildAxes() {
     ["min", "max"].forEach((m, k) => document.getElementById(`${m}-${axis}`).onchange = e => { state.lim[axis][k] = e.target.value === "" ? null : +e.target.value; draw(); });
   }
 }
-// "Add observable" box: a form per kind (name + the kind's fields), and the list of defined observables.
-let dvDraft = {};
-function buildDerivedUI() {
-  const sel = document.getElementById("dv-kind"), box = document.getElementById("dv-fields"), msg = document.getElementById("dv-msg");
-  sel.replaceChildren(...Object.entries(DERIVED.kinds).map(([k, d]) => new Option(d.label, k)));
-  const fieldsOf = kind => [{ key: "name", label: "Name", type: "text", placeholder: "new_name" }, ...DERIVED.kinds[kind].fields].filter(f => !f.show || f.show(dvDraft));
-  const render = () => {
-    const kind = sel.value; if (dvDraft.kind !== kind) dvDraft = { kind, name: dvDraft.name || "" }; box.replaceChildren();
-    for (const f of fieldsOf(kind)) {
-      const lab = document.createElement("span"); lab.className = "sub-l"; lab.textContent = f.label; let el;
-      if (f.type === "select") {
-        const opts = typeof f.options === "function" ? f.options(dvDraft) : f.options; el = document.createElement("select");
-        el.replaceChildren(...opts.map(([v, t]) => new Option(t, v)));
-        if (!opts.some(o => String(o[0]) === String(dvDraft[f.key]))) dvDraft[f.key] = opts.length ? String(opts[0][0]) : "";
-        el.value = dvDraft[f.key]; el.onchange = () => { dvDraft[f.key] = el.value; render(); };
-      } else {
-        el = document.createElement("input"); el.type = f.type === "number" ? "number" : "text"; if (f.type === "number") el.step = "any";
-        el.placeholder = f.placeholder || ""; el.value = dvDraft[f.key] ?? ""; el.oninput = () => { dvDraft[f.key] = el.value; };
-        el.onkeydown = e => { if (e.key === "Enter") document.getElementById("dv-add").click(); };
-      }
-      el.setAttribute("aria-label", f.label); box.append(lab, el);
+// "Add observable" box: name = expression, with completions from the page's names, a live preview of what the expression
+// gives, and the list of defined observables (click one to edit it).
+const OBUI = { editing: null, timer: 0, menu: null, sel: 0 };
+const fmtN = v => Math.abs(v) >= 1e4 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toExponential(2) : +v.toPrecision(3) + "";
+function buildObsUI() {
+  const nameEl = document.getElementById("ob-name"), exprEl = document.getElementById("ob-expr"), menu = document.getElementById("ob-menu"),
+    prev = document.getElementById("ob-preview"), add = document.getElementById("ob-add"), cancel = document.getElementById("ob-cancel");
+  const grow = () => { exprEl.style.height = "auto"; exprEl.style.height = exprEl.scrollHeight + 2 + "px"; };
+  // ---- preview: what the expression gives, or where it fails
+  const preview = () => {
+    const src = exprEl.value; prev.className = "ob-preview"; prev.replaceChildren();
+    if (!src.trim()) { prev.textContent = ""; return; }
+    const out = (cls, ...parts) => { prev.className = "ob-preview " + cls; prev.append(...parts); };
+    let res; try { res = obsCompute({ expr: src }); }
+    catch (e) { const p = e.pos ?? null, el = document.createElement("span"); el.textContent = e.message;
+      if (p != null && src.trim()) { const code = document.createElement("code"), mark = document.createElement("mark");
+        mark.textContent = src.slice(p, p + 1) || " "; code.append(src.slice(Math.max(0, p - 14), p), mark, src.slice(p + 1, p + 10)); out("bad", el, document.createElement("br"), code); }
+      else out("bad", el); return; }
+    const tag = document.createElement("b"); tag.textContent = res.type === "number" ? "number per row" : "curve";
+    let text;
+    if (res.type === "number") { const v = res.values.filter(ok); text = v.length ? ` · ${v.length} of ${ROWS.length} rows · ${fmtN(Math.min(...v))} to ${fmtN(Math.max(...v))}` : " · no row gets a value"; }
+    else { const s = res.sample; text = res.n ? ` · ${res.n} curve${res.n > 1 ? "s" : ""}` + (s ? ` · e.g. ${s.id}: ${s.reads} reads, ${fmtN(s.t0)} to ${fmtN(s.t1)} h` : "") : " · no row gets a curve"; }
+    out(res.n ? "good" : "bad", tag, text);
+  };
+  const schedule = () => { clearTimeout(OBUI.timer); OBUI.timer = setTimeout(preview, 160); };
+  // ---- completions
+  const close = () => { menu.hidden = true; OBUI.menu = null; exprEl.setAttribute("aria-expanded", "false"); };
+  const accept = k => {
+    const m = OBUI.menu, it = m && m.items[k]; if (!it) return; const v = exprEl.value;
+    exprEl.value = v.slice(0, m.from) + it.insert + v.slice(m.to);
+    const pos = m.from + (it.caret ?? it.insert.length); exprEl.setSelectionRange(pos, pos); close(); grow(); exprEl.focus(); schedule();
+    if (it.kind === "attribute" && it.name === "t") openMenu(false);
+  };
+  const paint = () => { [...menu.children].forEach((li, k) => { li.setAttribute("aria-selected", String(k === OBUI.sel)); if (k === OBUI.sel) li.scrollIntoView({ block: "nearest" }); }); };
+  function openMenu(force) {
+    const m = Expr.complete(exprEl.value, exprEl.selectionStart, obsCatalog(), force);
+    if (!m) return close(); OBUI.menu = m; OBUI.sel = 0;
+    menu.replaceChildren(...m.items.map((it, k) => { const li = document.createElement("li"); li.setAttribute("role", "option");
+      const n = document.createElement("span"); n.className = "ob-n"; n.textContent = it.name + (it.kind === "function" ? "()" : "");
+      const t = document.createElement("span"); t.className = "ob-k ob-" + it.kind; t.textContent = it.kind === "function" ? "fn" : it.kind === "attribute" ? "attr" : it.kind;
+      const d = document.createElement("span"); d.className = "ob-d"; d.textContent = it.detail || ""; li.title = it.detail || "";
+      li.append(n, t, d); li.onmousedown = e => { e.preventDefault(); accept(k); }; return li; }));
+    menu.hidden = false; exprEl.setAttribute("aria-expanded", "true"); paint();
+  }
+  exprEl.oninput = () => { grow(); openMenu(false); schedule(); };
+  exprEl.onkeydown = e => {
+    if (OBUI.menu && !menu.hidden) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); const n = OBUI.menu.items.length; OBUI.sel = (OBUI.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n; paint(); return; }
+      if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); accept(OBUI.sel); return; }
+      if (e.key === "Escape") { e.preventDefault(); close(); return; }
     }
-    const names = DERIVED.kinds[kind].names?.(dvDraft);
-    if (names) { const h = document.createElement("p"); h.className = "hint";
-      h.textContent = `Names: ${names.join(", ")}. Operators + − * / ^ and ( ); functions ${Object.keys(EXPR_FUN).join(", ")}. A name with other characters goes in \`backticks\`.`; box.append(h); }
+    if (e.key === " " && e.ctrlKey) { e.preventDefault(); openMenu(true); return; }
+    if (e.key === "Enter") { e.preventDefault(); add.click(); }
+    if (e.key === "Escape" && OBUI.editing) { e.preventDefault(); cancel.click(); }
   };
-  sel.onchange = render; render();
-  document.getElementById("dv-add").onclick = () => {
-    const def = { kind: sel.value };
-    for (const f of fieldsOf(sel.value)) { const v = dvDraft[f.key]; def[f.key] = f.type === "number" ? (v === "" || v == null ? null : +v) : (typeof v === "string" ? v.trim() : v); }
-    try { defineDerived(def); } catch (e) { msg.textContent = e.message; return; }
-    msg.textContent = ""; saveDerived(); dvDraft = { kind: sel.value }; render(); derivedControls(); DERIVED.kinds[def.kind].after?.(def); draw();
+  exprEl.onblur = () => setTimeout(close, 120);
+  exprEl.onclick = () => { if (!menu.hidden) openMenu(false); };
+  nameEl.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); exprEl.focus(); } };
+  // ---- add / update
+  const reset = () => { OBUI.editing = null; nameEl.value = ""; exprEl.value = ""; grow(); add.textContent = "Add"; cancel.hidden = true; prev.replaceChildren(); prev.className = "ob-preview"; };
+  add.onclick = () => {
+    const def = { name: nameEl.value.trim(), expr: exprEl.value.trim() };
+    if (!def.name) { out2("Give the observable a name"); nameEl.focus(); return; }
+    const old = OBUI.editing ? obsNamed(OBUI.editing) : null, at = old ? OBS.items.indexOf(old) : -1;
+    try {
+      if (old) { removeObs(old.def.name); }
+      try { defineObs(old ? { ...old.def, ...def, label: old.def.label && old.def.expr === def.expr ? old.def.label : undefined } : def); }
+      catch (e) { if (old) { defineObs(old.def); OBS.items.splice(at, 0, OBS.items.pop()); } throw e; }
+    } catch (e) { out2(e.message); return; }
+    if (old) {  // keep its place in the list, unless it now uses an observable defined after that place (they load in order)
+      const it = OBS.items[OBS.items.length - 1], later = OBS.items.slice(at, -1).map(o => o.def.name);
+      if (!it.uses.some(u => later.includes(u))) OBS.items.splice(at, 0, OBS.items.pop());
+    }
+    saveObs(); reset(); obsChanged(); afterObs(def.name); draw();
   };
-  msg.textContent = DERIVED.loadErrors.length ? "Not recreated: " + DERIVED.loadErrors.join("; ") : "";
-  renderDerivedList();
+  const out2 = msg => { prev.className = "ob-preview bad"; prev.textContent = msg; };
+  cancel.onclick = reset;
+  OBUI.edit = it => { OBUI.editing = it.fromSpec ? null : it.def.name; nameEl.value = it.fromSpec ? "" : it.def.name; exprEl.value = it.def.expr; grow();
+    add.textContent = it.fromSpec ? "Add" : "Update"; cancel.hidden = it.fromSpec; (it.fromSpec ? nameEl : exprEl).focus(); preview(); };
+  // ---- syntax help, with examples from this page's own names
+  // examples use this page's names; for numbers, columns with fractional values (not counts or plate positions)
+  const curves = obsCatalog().filter(c => c.type === "curve").map(c => c.name),
+    nums = [...NUM.filter(n => (B.data[n] || []).some(v => ok(v) && !Number.isInteger(v))), ...NUM.filter(n => !(B.data[n] || []).some(v => ok(v) && !Number.isInteger(v)))];
+  const q = n => /^[A-Za-z_]\w*$/.test(n) ? n : "`" + n + "`", c = curves.length ? q(curves[0]) : null, c2 = curves.length > 1 ? q(curves.find(n => !/_raw$/.test(n) && q(n) !== c) || curves[1]) : null;
+  const ex = [...(c ? [[`${c}[-1]`, "last read"], [`${c}[10:20]`, "reads 10 to 19, at their own times"], [`${c}.loc[2:8]`, "reads from 2 to 8 h"],
+      [`${c}.loc[5]`, "value at 5 h"], [`max(${c})`, `largest value (also ${c}.max())`], [`${c}.t[argmax(${c})]`, "time of the largest value"],
+      [`cross(${c}, 0.2)`, "time it first reaches 0.2"], [`gradient(log(${c}))`, "growth-rate curve"], [`${c}[${c}.t > 5]`, "reads after 5 h"]] : []),
+    ...(c2 ? [[`${c2} / ${c}`, "ratio curve, matched by time"]] : []),
+    ...(nums.length > 1 ? [[`${q(nums[0])} / ${q(nums[1])}`, "a number per row"]] : nums.length ? [[`log10(${q(nums[0])})`, "a number per row"]] : [])];
+  const help = document.getElementById("ob-help-body");
+  help.innerHTML = `<table class="ob-ex">${ex.map(([e, d]) => `<tr><td><code>${esc(e)}</code></td><td>${esc(d)}</td></tr>`).join("")}</table>
+    <p class="hint">Numpy rules: <code>+ - * / ** // %</code>, comparisons, <code>&amp; | ~</code> (or <code>and or not</code>), indexing <code>[i]</code>, <code>[a:b:s]</code>, <code>[condition]</code>; <code>np.</code> in front of a function is optional.
+    ${curves.length ? "A curve keeps each value's time through slicing and math; combined with another curve, the left one's times are kept (the other is interpolated if its reads were at other times). Reductions such as <code>max</code> skip missing reads." : ""}
+    Names with other characters go in <code>\`backticks\`</code>. Ctrl+Space lists everything.</p>
+    <p class="hint">Functions: ${Object.keys(Expr.FUN).filter(k => !Expr.FUN[k].doc.startsWith("same as")).map(k => `<code title="${esc(Expr.FUN[k].doc)}">${k}</code>`).join(" ")}</p>`;
+  exprEl.placeholder = c2 ? `e.g. ${c2} / ${c}` : c ? `e.g. max(${c})` : nums.length > 1 ? `e.g. ${q(nums[0])} / ${q(nums[1])}` : "an expression";
+  if (OBS.loadErrors.length) out2("Not recreated: " + OBS.loadErrors.join("; "));
+  renderObsList();
 }
-function renderDerivedList() {
+const esc = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+function afterObs(name) { const it = obsNamed(name); if (!it) return; if (it.type === "number") applyView({ y: name }); else OBS.curves.after(it.def); }
+function renderObsList() {
   const box = document.getElementById("dv-list"); box.replaceChildren();
-  for (const it of DERIVED.items) {
-    const c = document.createElement("span"); c.className = "chip"; c.title = describeDerived(it.def) + (it.fromSpec ? " (part of this page)" : "");
-    c.append(document.createTextNode(it.def.name));
+  for (const it of OBS.items) {
+    const c = document.createElement("span"); c.className = "chip ob-chip";
+    const b = document.createElement("button"); b.type = "button"; b.className = "ob-edit"; b.textContent = it.def.name;
+    b.title = describeObs(it.def) + (it.fromSpec ? " (part of this page; click to copy it into the box)" : " (click to edit)"); b.onclick = () => OBUI.edit(it);
+    const k = document.createElement("span"); k.className = "count"; k.textContent = it.type === "number" ? "#" : "∿"; k.title = it.type === "number" ? "number per row" : "curve";
+    c.append(b, k);
     if (it.fromSpec) { const s = document.createElement("span"); s.className = "count"; s.textContent = "page"; s.style.paddingRight = "6px"; c.append(s); }
     else { const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.setAttribute("aria-label", "Remove " + it.def.name);
-      x.onclick = () => { removeDerived(it.def.name); saveDerived(); derivedControls(); draw(); }; c.append(x); }
+      x.onclick = () => { try { removeObs(it.def.name); } catch (e) { const p = document.getElementById("ob-preview"); p.className = "ob-preview bad"; p.textContent = e.message; return; }
+        saveObs(); obsChanged(); draw(); }; c.append(x); }
     box.append(c);
   }
 }
 // After observables change: menus that list columns or channels are rebuilt, and modules hear it.
-function derivedControls() { if (!document.getElementById("v-x")) return; buildAxes(); renderDerivedList(); hook("derivedChanged"); }
+function obsChanged() { if (!document.getElementById("v-x")) return; buildAxes(); renderObsList(); hook("derivedChanged"); }
 const myViews = () => { try { return JSON.parse(localStorage.getItem(STORE + ":views") || "[]"); } catch (e) { return []; } };
 function renderMyViews() {
   const box = document.getElementById("myviews"); box.innerHTML = ""; const mine = myViews();
@@ -786,18 +871,18 @@ const TOOLS = [
     execute: i => { const ids = new Set(i.ids || []); const rs = i.where && i.where.length ? rowsWhere(i.where) : ROWS.filter(r => ids.has(r.id)); let n = 0;
       rs.forEach(r => { if (i.restore ? state.excluded.delete(r.id) : !state.excluded.has(r.id) && state.excluded.add(r.id)) n++; }); saveExcluded(); draw(); return { changed: n, removed_total: state.excluded.size }; } },
   { name: "add_observable", description: "Define a new observable, as the page's 'Add observable' box does; it is kept in this browser. "
-      + "kind 'column': {name, expr} where expr is an expression over numeric columns (e.g. 'red / green', 'log10(a) - b'); the result is a numeric column. "
-      + "With the timeseries feature also: kind 'channel': {name, expr, scale} over curve channels, computed point by point on every curve (other channels are interpolated onto the first one's times); "
-      + "kind 'metric': {name, panel (index of a curve panel), channel, stat ('at'|'max'|'min'|'mean'|'t_max'|'cross_up'|'cross_down'), t (for 'at'), threshold (for cross_*), t0, t1 (window, optional), x ('absolute' or an event of the panel)}: one number per row from its curve, as a numeric column. "
-      + "Expressions: + - * / ^, parentheses, numbers, names (or `any name` in backticks), functions log ln log10 log2 exp sqrt abs min max pow asinh.",
-    inputSchema: { type: "object", properties: { kind: { type: "string" }, name: { type: "string" }, expr: { type: "string" }, scale: { type: "string" }, panel: {}, channel: { type: "string" },
-      stat: { type: "string" }, t: { type: "number" }, threshold: { type: "number" }, t0: { type: "number" }, t1: { type: "number" }, x: { type: "string" } }, required: ["kind", "name"] },
-    execute: i => { defineDerived({ ...i }); saveDerived(); derivedControls(); draw(); const c = COLS[i.name];
-      return { added: i.name, kind: i.kind, ...(c ? { column: { label: c.label, n: B.data[i.name].filter(ok).length } } : {}) }; } },
-  { name: "remove_observable", description: "Remove an observable defined in the viewer (not one that is part of the page).",
+      + "{name, expr}: expr is a numpy-style expression over the page's numeric columns and curve channels (describe_data lists them). "
+      + "Its result decides the kind: a number per row becomes a numeric column, a curve becomes a curve channel that keeps each value's time. "
+      + "Examples: 'red_24h / green_24h', 'OD[-1]', 'max(OD.loc[2:8])', 'OD.t[argmax(OD)]', 'cross(OD, 0.2)', 'gradient(log(OD))', 'mScarlet / GFP', 'OD[OD.t > 5]'. "
+      + "Operators + - * / ** // %, comparisons, & | ~; indexing [i], [a:b:s], [condition]; .t (times), .loc[from:to] or .loc[time] (by time); "
+      + "functions (np. prefix optional): " + Object.keys(Expr.FUN).join(", ") + ". Reductions skip missing reads; a curve combined with another keeps the left one's times.",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, expr: { type: "string" }, label: { type: "string" }, scale: { type: "string" } }, required: ["name", "expr"] },
+    execute: i => { const res = defineObs({ ...i }); saveObs(); obsChanged(); draw();
+      return { added: i.name, kind: res.type === "number" ? "number per row (numeric column)" : "curve (curve channel)", n: res.n }; } },
+  { name: "remove_observable", description: "Remove an observable defined in the viewer (not one that is part of the page, nor one another observable uses).",
     inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
-    execute: i => { const it = derivedNamed(i.name); if (!it) throw new Error(`No observable ${i.name}`); if (it.fromSpec) throw new Error(`${i.name} is part of the page`);
-      removeDerived(i.name); saveDerived(); derivedControls(); draw(); return { removed: i.name }; } },
+    execute: i => { const it = obsNamed(i.name); if (!it) throw new Error(`No observable ${i.name}`); if (it.fromSpec) throw new Error(`${i.name} is part of the page`);
+      removeObs(i.name); saveObs(); obsChanged(); draw(); return { removed: i.name }; } },
 ];
 // Same tools for any agent driving the page in a browser: window.viewer.query_rows({...}) etc.
 window.viewer = Object.fromEntries(TOOLS.map(t => [t.name, (input = {}) => t.execute(input)]));
@@ -805,7 +890,7 @@ window.viewer.tools = TOOLS.map(({ name, description, inputSchema }) => ({ name,
 
 /*MODULE_JS*/
 
-loadDerived(); applyView(first);  // observables first (modules have registered their kinds by now), so preset views can use them
+loadObs(); applyView(first);  // observables first (modules have set up their curves by now), so preset views can use them
 buildControls(); draw(); bindPlot(); hook("init");
 const mq = window.matchMedia("(prefers-color-scheme: dark)"); mq.addEventListener && mq.addEventListener("change", draw);
 new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });

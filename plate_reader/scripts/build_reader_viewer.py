@@ -235,7 +235,7 @@ def make_spec(df, config, extra_meta, series, background, od, missing_csv):
     derived = []
     for a in config.get("analyses", []):
         if a["type"] == "readthrough" and a["red"] in channels and a["green"] in channels:
-            derived.append({"kind": "channel", "name": f"RG_{a['name']}", "expr": f"{a['red']} / {a['green']}",
+            derived.append({"name": f"RG_{a['name']}", "expr": f"{a['red']} / {a['green']}",
                             "label": f"R:G = {a['red']} / {a['green']}, background subtracted, without autofluorescence subtraction"})
     reader = config.get("_reader", "")
     notes = [config.get("purpose", ""), "Layout: " + config.get("layout_description", ""),

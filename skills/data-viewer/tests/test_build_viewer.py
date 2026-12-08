@@ -270,37 +270,61 @@ def ts_toy():
     return df, spec
 
 
+def test_expression_engine():
+    """web/expr.js under node: values, times kept through slicing and math, errors, completions, old definitions."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node")
+    out = subprocess.run([node, str(Path(bv.__file__).parent / "tests" / "expr_test.js")], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr + out.stdout
+
+
+def test_python_knows_the_same_functions_as_the_page():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node")
+    import json
+    js = ("const E = require(process.argv[1]); console.log(JSON.stringify({fun: Object.keys(E.FUN), "
+          "methods: Object.keys(E.FUN).filter(k => E.FUN[k].method), attrs: Object.keys(E.ATTRS)}))")
+    got = json.loads(subprocess.run([node, "-e", js, str(bv.WEB / "expr.js")], capture_output=True, text=True, timeout=60).stdout)
+    assert set(got["fun"]) == bv.EXPR_FUNCTIONS and set(got["methods"]) == bv.EXPR_METHODS and set(got["attrs"]) == bv.EXPR_ATTRS
+
+
 def test_derived_spec_is_checked(tmp_path):
     df, spec = ts_toy()
-    spec["derived"] = [{"kind": "column", "name": "ratio", "expr": "y / x"},
-                       {"kind": "channel", "name": "AB", "expr": "A / B"},
-                       {"kind": "metric", "name": "AB_at2", "panel": 0, "channel": "AB", "stat": "at", "t": 2},
-                       {"kind": "column", "name": "twice", "expr": "2 * AB_at2 + log10(abs(ratio))"}]
+    spec["derived"] = [{"name": "ratio", "expr": "y / x"}, {"name": "AB", "expr": "A / B"},
+                       {"name": "AB_at2", "expr": "AB.loc[2]"}, {"name": "twice", "expr": "2 * AB_at2 + np.log10(abs(ratio))"},
+                       {"name": "early", "expr": "max(A[A.t < 2]) + A.mean() - cross(A, 3.5, \"up\")"},
+                       {"kind": "metric", "name": "old_at2", "panel": 0, "channel": "AB", "stat": "at", "t": 2},  # old forms still pass
+                       {"kind": "column", "name": "old_sq", "expr": "x ^ 2"}]
     bv.write_viewer(df, spec, tmp_path / "ok.html")
     page = (tmp_path / "ok.html").read_text(encoding="utf-8")
-    assert "AB_at2 (metric): at of curve channel AB (panel 0, t 2)" in page and "add_observable" in page
+    assert "AB_at2 = AB.loc[2]" in page and "add_observable({name, expr})" in page and "const Expr = (() =>" in page
     bad = copy_spec(spec)
-    bad["derived"] = [{"kind": "column", "name": "x", "expr": "y"}, {"kind": "column", "name": "c1", "expr": "grp + nope"},
-                      {"kind": "column", "name": "c2", "expr": "foo(y)"}, {"kind": "channel", "name": "c3", "expr": "A $ B"},
-                      {"kind": "metric", "name": "m1", "panel": 3, "channel": "A", "stat": "at", "t": 1},
+    bad["derived"] = [{"name": "x", "expr": "y"}, {"name": "c1", "expr": "grp + nope"}, {"name": "c2", "expr": "foo(y)"},
+                      {"name": "c3", "expr": "A $ B"}, {"name": "c4", "expr": "A ^ 2"}, {"name": "c5", "expr": "A.bogus()"},
+                      {"name": "c6", "expr": "A.v"}, {"kind": "metric", "name": "m1", "panel": 3, "channel": "A", "stat": "at", "t": 1},
                       {"kind": "metric", "name": "m2", "panel": 0, "channel": "Z", "stat": "cross_up", "x": "later"},
-                      {"kind": "ratio", "name": "r"}, {"kind": "column", "name": "2bad", "expr": "y"}]
+                      {"kind": "ratio", "name": "r"}, {"name": "2bad", "expr": "y"}]
     with pytest.raises(ValueError) as e:
         bv.write_viewer(df, bad, tmp_path / "bad.html")
     msg = str(e.value)
-    for part in ("'x': name is already", "grp, nope are not numeric columns", "unknown function foo()", "cannot read '$ B'",
-                 "panel 3 is not a timeseries panel", "channel 'Z' is not a channel", "needs a number threshold",
-                 "x 'later' is neither", "kind must be 'column'", "'2bad': name must be"):
+    for part in ("'x': name is already", "grp is a category", "nope is not a numeric column or curve channel", "unknown function foo()",
+                 "cannot read '$ B'", "use ** for powers", "no method .bogus()", "unknown attribute .v", "panel 3 is not a timeseries panel",
+                 "channel 'Z' is not a channel", "needs a number threshold", "x 'later' is neither", "kind, if given", "'2bad': name must be"):
         assert part in msg, part
     no_ts = copy_spec(spec)
     no_ts.pop("features")
     no_ts["derived"] = [{"kind": "channel", "name": "AB", "expr": "A / B"}]
     with pytest.raises(ValueError, match="needs the timeseries feature"):
         bv.write_viewer(df, no_ts, tmp_path / "bad2.html")
-    assert bv.expression_names("log10(`odd name`) / x ^ -2 + min(x, y)") == ["odd name", "x", "y"]
+    no_ts["derived"] = [{"name": "AB", "expr": "A / B"}]
+    with pytest.raises(ValueError, match="A, B are not a numeric column or curve channel"):
+        bv.write_viewer(df, no_ts, tmp_path / "bad3.html")
+    assert bv.expression_names("log10(`odd name`) / x ** -2 + min(x, y) + y.max() + np.sqrt(x)") == ["odd name", "x", "y"]
 
 
-DERIVED_PROBE = """<script>setTimeout(() => { const o = document.createElement('pre'); o.id = 'probe';
+LEGACY_PROBE = """<script>setTimeout(() => { const o = document.createElement('pre'); o.id = 'probe';
 try {
   const S2 = (S.features || {}).timeseries, v = window.viewer, out = {};
   out.specRatio = ROWS.slice(0, 3).map(r => r.ratio === null ? null : +(r.ratio / (r.y / r.x)).toFixed(6));
@@ -313,40 +337,85 @@ try {
   out.rise = ROWS.filter(r => r.well === 'w1').map(r => r.rise)[0]; // w1: A = 1,2,3,4,5 -> crosses 3.5 at t=2.5, i.e. 1.5 h after the event
   out.riseNull = ROWS.filter(r => r.well === 'w4').map(r => r.rise)[0]; // w4 starts at 4, already past
   out.maxWin = (v.add_observable({kind: 'metric', name: 'amax', panel: 0, channel: 'A', stat: 'max', t0: 0, t1: 2}), ROWS.find(r => r.well === 'w2').amax); // 4
-  try { v.add_observable({kind: 'column', name: 'bad', expr: 'x +'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
-  try { v.add_observable({kind: 'column', name: 'x', expr: 'y'}); out.dupErr = 'none'; } catch (e) { out.dupErr = e.message; }
-  // the form: a column from an expression
-  const kind = document.getElementById('dv-kind'); kind.value = 'column'; kind.onchange();
-  const inputs = document.querySelectorAll('#dv-fields input');
-  inputs[0].value = 'neg'; inputs[0].oninput(); inputs[1].value = '-x * 2'; inputs[1].oninput();
-  document.getElementById('dv-add').click();
-  out.form = ROWS.slice(0, 2).map(r => +(r.neg / r.x).toFixed(6)); out.formY = state.y;
-  out.chips = [...document.querySelectorAll('#dv-list .chip')].map(c => c.firstChild.textContent);
-  out.saved = JSON.parse(localStorage.getItem(STORE + ':derived')).map(d => d.name);
-  out.viewCarries = (viewOf().derived || []).map(d => d.name);
-  v.remove_observable({name: 'neg'}); out.afterRemove = 'neg' in ROWS[0] || NUM.includes('neg'); out.yAfter = state.y;
-  try { v.remove_observable({name: 'ratio'}); out.specRemove = 'none'; } catch (e) { out.specRemove = e.message; }
+  out.saved = JSON.parse(localStorage.getItem(STORE + ':derived'));
   localStorage.removeItem(STORE + ':derived');
   o.textContent = JSON.stringify(out);
 } catch (e) { o.textContent = 'ERROR ' + e.message + ' ' + e.stack; } document.body.appendChild(o); }, 2000);</script>"""
 
 
 @pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
-def test_derived_observables_in_the_browser(tmp_path):
+def test_old_observable_definitions_still_load(tmp_path):
     df, spec = ts_toy()
     spec["derived"] = [{"kind": "column", "name": "ratio", "expr": "y / x"},
                        {"kind": "channel", "name": "AB", "expr": "A / B"},
                        {"kind": "metric", "name": "AB_at2", "panel": 0, "channel": "AB", "stat": "at", "t": 2}]
     bv.write_viewer(df, spec, tmp_path / "d.html")
     page = tmp_path / "d.html"
-    page.write_text(page.read_text(encoding="utf-8").replace("</body>", DERIVED_PROBE + "</body>"), encoding="utf-8")
+    page.write_text(page.read_text(encoding="utf-8").replace("</body>", LEGACY_PROBE + "</body>"), encoding="utf-8")
     got = _render(page)
     assert got["specRatio"] == [1, 1, 1]
     assert got["ab4"] == pytest.approx([2, 5 / 3, 1.5, 1.4, 8 / 6]) and got["ab0"] == pytest.approx([0, .5, 1, 1.5, 2])
     assert got["at"] == pytest.approx(1.5) and got["axisHasMetric"] and got["panelHasAB"]
     assert got["rise"] == pytest.approx(1.5) and got["riseNull"] is None and got["maxWin"] == 4
-    assert "ends too early" in got["badErr"] and "already used" in got["dupErr"]
-    assert got["form"] == [-2, -2] and got["formY"] == "neg"
-    assert got["chips"] == ["ratio", "AB", "AB_at2", "rise", "amax", "neg"]
-    assert got["saved"] == ["rise", "amax", "neg"] and got["viewCarries"] == ["rise", "amax", "neg"]
-    assert got["afterRemove"] is False and got["yAfter"] != "neg" and "part of the page" in got["specRemove"]
+    assert got["saved"] == [{"name": "rise", "expr": "cross(A, 3.5) - t_event"}, {"name": "amax", "expr": "max(A.loc[0:2])"}]  # kept in the new form
+
+
+OBS_PROBE = """<script>setTimeout(async () => { const o = document.createElement('pre'); o.id = 'probe';
+const sleep = ms => new Promise(r => setTimeout(r, ms)), key = (el, k, extra = {}) => el.onkeydown({ key: k, preventDefault() {}, ...extra });
+try {
+  const S2 = (S.features || {}).timeseries, v = window.viewer, out = {}, w = n => ROWS.find(r => r.well === n);
+  v.add_observable({name: 'last', expr: 'A[-1]'}); out.last = w('w1').last;                         // 5
+  v.add_observable({name: 'Aw', expr: 'A[1:3] / 2'}); out.awT = S2.series.w1.Aw.t; out.awV = S2.series.w1.Aw.v;   // times 1, 2 kept
+  out.awPanel = TS.channelsOf(TS.def(0)).includes('Aw') && !TSC().channels.Aw.perRow;
+  v.add_observable({name: 'Ax', expr: 'A * x'});                                                      // reads a row column: one curve per row
+  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.rowCurves.Ax.get(r0.i).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
+  v.add_observable({name: 'rise2', expr: 'cross(A, 3.5) - t_event'}); out.rise2 = w('w1').rise2;     // 1.5
+  v.add_observable({name: 'growth', expr: 'gradient(A)'}); out.growth = S2.series.w2.growth.v;         // 1 everywhere
+  try { v.add_observable({name: 'bad', expr: 'A ^ 2'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
+  try { v.add_observable({name: 'x', expr: 'y'}); out.dupErr = 'none'; } catch (e) { out.dupErr = e.message; }
+  // the box: completions, preview, add
+  const nameEl = document.getElementById('ob-name'), ex = document.getElementById('ob-expr'), menu = document.getElementById('ob-menu'),
+    prev = document.getElementById('ob-preview'), add = document.getElementById('ob-add');
+  const type = async s => { ex.value = s; ex.setSelectionRange(s.length, s.length); ex.oninput(); await sleep(250); };
+  await type('A'); out.menu = [...menu.querySelectorAll('.ob-n')].map(x => x.textContent).slice(0, 3); out.menuOpen = !menu.hidden;
+  key(ex, 'Tab'); await type(ex.value + '.ma'); out.methodMenu = menu.querySelector('.ob-n').textContent; key(ex, 'Enter');
+  out.afterAccept = ex.value; await sleep(250); out.preview = prev.textContent; out.previewOk = prev.classList.contains('good');
+  nameEl.value = 'amax2'; add.click(); out.amax2 = w('w2').amax2; out.cleared = ex.value === '' && nameEl.value === ''; out.y = state.y;
+  await type('A[1:4] ** 2'); out.curvePreview = prev.textContent;
+  await type('A ^ 2'); out.errPreview = prev.textContent; out.errMark = prev.querySelector('mark') && prev.querySelector('mark').textContent;
+  // edit an observable from its chip, then remove; one another observable uses cannot be removed
+  [...document.querySelectorAll('#dv-list .ob-edit')].find(b => b.textContent === 'last').click();
+  out.editing = [nameEl.value, ex.value, add.textContent];
+  ex.value = 'A[0]'; add.click(); out.edited = w('w1').last;                                         // 1
+  v.add_observable({name: 'dep', expr: 'last * 2'});
+  try { v.remove_observable({name: 'last'}); out.depErr = 'none'; } catch (e) { out.depErr = e.message; }
+  out.chips = [...document.querySelectorAll('#dv-list .ob-edit')].map(b => b.textContent);
+  out.saved = JSON.parse(localStorage.getItem(STORE + ':derived')).map(d => d.name);
+  out.viewCarries = (viewOf().derived || []).map(d => d.name);
+  v.remove_observable({name: 'Aw'}); out.awGone = !('Aw' in S2.series.w1) && !TS.channelsOf(TS.def(0)).includes('Aw');
+  TS.choice[0].channel = 'Ax'; TS.draw(); out.drawnPerRow = document.getElementById('ts-plot').data.length;
+  localStorage.removeItem(STORE + ':derived');
+  o.textContent = JSON.stringify(out);
+} catch (e) { o.textContent = 'ERROR ' + e.message + ' ' + e.stack; } document.body.appendChild(o); }, 2000);</script>"""
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+def test_observables_in_the_browser(tmp_path):
+    df, spec = ts_toy()
+    bv.write_viewer(df, spec, tmp_path / "o.html")
+    page = tmp_path / "o.html"
+    page.write_text(page.read_text(encoding="utf-8").replace("</body>", OBS_PROBE + "</body>"), encoding="utf-8")
+    got = _render(page)
+    assert got["last"] == 5 and got["awT"] == [1, 2] and got["awV"] == [1, 1.5] and got["awPanel"]
+    assert got["axPerRow"] and got["ax"] == pytest.approx(1) and got["rise2"] == pytest.approx(1.5) and got["growth"] == [1] * 5
+    assert "**" in got["badErr"] and "already used" in got["dupErr"]
+    assert got["menu"][0] == "A" and got["menuOpen"] and got["methodMenu"] == "max()" and got["afterAccept"] == "A.max()"
+    assert got["previewOk"] and got["preview"].startswith("number per row") and "40 of 40 rows" in got["preview"]
+    assert got["amax2"] == 6 and got["cleared"] and got["y"] == "amax2"
+    assert got["curvePreview"].startswith("curve · 5 curves · e.g. w0: 3 reads, 1 to 3 h")
+    assert "**" in got["errPreview"] and got["errMark"] == "^"
+    assert got["editing"] == ["last", "A[-1]", "Update"] and got["edited"] == 1
+    assert "dep uses last" in got["depErr"]
+    assert got["chips"] == ["last", "Aw", "Ax", "rise2", "growth", "amax2", "dep"]
+    assert got["saved"] == got["chips"] and got["viewCarries"] == got["chips"]
+    assert got["awGone"] and got["drawnPerRow"] == 40

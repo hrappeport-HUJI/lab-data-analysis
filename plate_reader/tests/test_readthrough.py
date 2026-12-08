@@ -238,4 +238,4 @@ def test_generated_readthrough_notebook_runs_and_gets_the_known_answer(tmp_path,
     import build_viewer
     df, spec = build_viewer.read_viewer_data(tmp_path / "results.html")
     assert df["rt_percent"].dropna().tolist() == pytest.approx([2.0] * int(df["rt_percent"].notna().sum()), abs=1e-3)
-    assert {"kind": "channel", "name": "RG_rt", "expr": "mScarlet / GFP"}.items() <= spec["derived"][0].items()
+    assert {"name": "RG_rt", "expr": "mScarlet / GFP"}.items() <= spec["derived"][0].items()

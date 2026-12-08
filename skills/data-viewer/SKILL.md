@@ -45,20 +45,30 @@ Reading a page back: `read_viewer_data(path)` returns `(DataFrame, spec)`; `pyth
 
 ## Observables ("Add observable")
 
-Every page has an **Add observable** box in the rail, so the person can make the quantity they want without a rebuild:
+Every page has an **Add observable** box in the rail: a name, `=`, and an expression. Typing offers completions from the page's own names (numeric columns, curve channels, matched on their labels too), then functions, and after `.` a curve's attributes and methods; Ctrl+Space lists everything. A line under the box says, as you type, what the expression gives (a number per row with its range, or a curve with an example) or where it fails. Clicking an observable in the list puts it back in the box to edit.
 
-| Kind | Needs | Definition | Result |
-|---|---|---|---|
-| `column` | | `{"kind": "column", "name": "rg", "expr": "red_24h / green_24h"}` | A numeric column: on the X/Y menus, in the statistics, the 1 − CDF card and the agent tools |
-| `channel` | `timeseries` | `{"kind": "channel", "name": "RG", "expr": "mScarlet / GFP", "scale": "log"}` | A curve channel, computed point by point on every series that has the channels it reads (others interpolated onto the first one's times); offered in every curve panel |
-| `metric` | `timeseries` | `{"kind": "metric", "name": "lag", "panel": 0, "channel": "OD", "stat": "cross_up", "threshold": 0.2, "t0": 1, "x": "transfer"}` | One number per row from its curve in that panel, as a numeric column. `stat`: `at` (needs `t`), `max`, `min`, `mean`, `t_max`, `cross_up` / `cross_down` (need `threshold`; no value when already past it at the first read). `t0`/`t1` limit the window, `x` is `absolute` or an event of the panel |
+An observable is `{"name": "...", "expr": "..."}` (optionally `label`, `scale`). The expression decides its kind before anything is computed:
 
-Expressions are parsed, never `eval`ed: numbers, names (or `` `any name` `` in backticks), `+ - * / ^`, parentheses, and `log ln log10 log2 exp sqrt abs min max pow asinh`. A missing input or a non-finite result gives a missing value.
+| Result | Becomes | Example |
+|---|---|---|
+| a number per row | a numeric column: X/Y menus, statistics, the 1 − CDF card, agent tools | `red_24h / green_24h`, `OD[-1]`, `max(OD.loc[2:8])`, `OD.t[argmax(OD)]`, `cross(OD, 0.2) - t_transfer` |
+| a curve (`timeseries`) | a curve channel offered in every panel, each value at its own time | `mScarlet / GFP`, `OD[10:20] / 2`, `gradient(log(OD))`, `OD[OD.t > 5]`, `OD / OD_max` |
 
-- What the person defines is kept in their browser and travels in "Copy as text" and saved views, so a copied view recreates its observables.
-- Put observables that should always be there in `spec["derived"]` (a list of definitions, applied in order, so a later one can use an earlier one). `check_spec` checks names, kinds, channels and expression names at build time. They are marked "page" in the list and cannot be removed in the page.
-- Agents: `window.viewer.add_observable({...})` and `remove_observable({name})`.
-- A module adds its own kinds with `derivedKind(kind, {label, fields, names, apply, remove, after, describe, taken})` (see `timeseries.js`), and hears changes through the `derivedChanged` hook.
+Syntax follows numpy (`web/expr.js`; parsed into closures, never `eval`ed):
+
+- `+ - * / ** // %`, comparisons, `& | ~` (or `and or not`; comparisons bind tighter than `&` and `|`, so `OD.t > 2 & OD.t < 5` works); `^` is an error that points to `**`.
+- Indexing a curve: `x[i]` (negative from the end) is a number; `x[a:b:s]` and `x[condition]` are curves that keep the selected reads' times. `x.t` is the read times as a curve; `x.loc[2:8]` keeps the reads from 2 to 8 h, `x.loc[5]` is the value at 5 h (interpolated).
+- Functions, with or without `np.`: elementwise `abs sign sqrt square exp exp2 expm1 log log2 log10 log1p arcsinh floor ceil round isnan power maximum minimum clip where`; reductions `max min sum mean median std var ptp quantile percentile argmax argmin any all count_nonzero len`; along time `diff gradient cumsum trapezoid interp`; and `cross(x, level[, "down"])`, the first time x rises (falls) to level, missing if already past it at the first read. `max(a, b)` with two arguments is elementwise, as Python's. Reductions and `.round .clip .diff .gradient .cumsum` are also methods: `OD.max()`.
+- `log` is natural (as numpy); old pages' `ln` still works. Names with other characters go in `` `backticks` ``.
+- Missing values are NaN: they propagate through math, reductions skip them, and a row with no curve or no finite result gets no value.
+- Two curves combine by time: read by read when their times match within half a read spacing (channels of one plate-reader cycle), otherwise the right one is interpolated onto the left one's times (missing outside its range). The left curve's times are kept.
+- An expression that reads only curves is computed once per series; one that also reads row columns is computed per row, and its panel draws one curve per row.
+
+- What the person defines is kept in their browser and travels in "Copy as text" and saved views, so a copied view recreates its observables. An observable another one uses can't be removed until that one is.
+- Put observables that should always be there in `spec["derived"]` (applied in order, so a later one can use an earlier one). `check_spec` checks names, functions, methods and attributes at build time; whether each gives a number or a curve is settled in the page, and an expression that fails there is listed under the box. They are marked "page" and cannot be removed in the page.
+- Old definitions (`{"kind": "column" | "channel" | "metric", ...}`) still load, in pages and in browsers, translated into expressions.
+- Agents: `window.viewer.add_observable({name, expr})` and `remove_observable({name})`.
+- A module with curves provides them through `OBS.curves` (see `timeseries.js`), and hears changes through the `derivedChanged` hook.
 
 ## Modules (optional features)
 
