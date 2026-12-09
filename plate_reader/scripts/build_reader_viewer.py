@@ -62,7 +62,8 @@ def load_and_correct(config, folder, facts=None):
         exp, control_wells=bg.get("control_wells", []), match_traits=bg.get("match_traits", []), od_measurement=facts["od_channel"],
         measurements=list(config["measurements"]), control_decisions=bg.get("control_decisions", {}),
         manual_background=bg.get("manual", {}), exclude_wells=bg.get("exclude_wells", []),
-        accept_blank_drift=bg.get("accept_blank_drift", []), accept_own_start=bg.get("accept_own_start", []))
+        accept_blank_drift=bg.get("accept_blank_drift", []), accept_own_start=bg.get("accept_own_start", []),
+        segments_h=bg.get("segments_h", []))
     corrected = rb.apply_background(exp, background, offset=bg.get("offset", {}))
     return exp, background, corrected
 

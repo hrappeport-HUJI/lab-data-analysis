@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -214,3 +215,22 @@ def test_synergy_parser_reads_runs_longer_than_24_hours(tmp_path):
     time = pd.to_numeric(out["time"]).to_numpy()
     assert np.all(np.diff(time) > 0)
     assert np.isclose(time[-1], 24.05)
+
+
+def test_plex_sheets_of_one_interrupted_run_are_joined(tmp_path):
+    workbook = tmp_path / "reader.xlsx"
+    second = _plex_multi_label_sheet()
+    second.iloc[0, 1] = "06/24/2026 10:10:00 AM"
+    second.iloc[5, 1:3] = [0.30, 0.40]
+    with pd.ExcelWriter(workbook) as writer:
+        _plex_multi_label_sheet().to_excel(writer, sheet_name="Sheet2", header=False, index=False)
+        second.to_excel(writer, sheet_name="Sheet3", header=False, index=False)
+
+    data = rf.ReaderExperiment.get_reader_data(
+        workbook, {"OD": "OD", "YFP": "YFP"}, ["A1"], "plex", sheet_name=["Sheet2", "Sheet3"])
+
+    assert np.allclose(data[("OD", "time")] * 3600, [0, 60, 600, 660])
+    assert np.allclose(data[("OD", "A1")], [0.10, 0.20, 0.30, 0.40])
+    assert np.allclose(data[("YFP", "time")] * 3600, [1, 61, 601, 661])
+    with pytest.raises(ValueError):
+        rf.ReaderExperiment.concatenate_reader_sheets(workbook, "OD", ["Sheet2", "Sheet3"], reader="synergy")

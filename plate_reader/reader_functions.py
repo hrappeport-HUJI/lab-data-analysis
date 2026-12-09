@@ -591,7 +591,16 @@ class ReaderExperiment:
 
     @staticmethod
     def concatenate_reader_sheets_old(df_path, measurement, sheet_names, missing_well_value=np.nan):
-        """Concatenate old/Tecan-reader sheets using each sheet's recorded start time.
+        """Concatenate old/Tecan-reader sheets; see ``concatenate_reader_sheets``."""
+        return ReaderExperiment.concatenate_reader_sheets(
+            df_path, measurement, sheet_names, reader="old", missing_well_value=missing_well_value)
+
+    @staticmethod
+    def concatenate_reader_sheets(df_path, measurement, sheet_names, reader="old", missing_well_value=np.nan):
+        """Concatenate the sheets of one interrupted run using each sheet's recorded start time.
+
+        Works for the Tecan-style parsers ``"old"`` and ``"plex"``, whose sheets record a
+        "Start Time:" and a "Time [s]" axis counted from it.
 
         Parameters
         ----------
@@ -619,9 +628,13 @@ class ReaderExperiment:
         sheet_names = list(sheet_names)
         if len(sheet_names) == 0:
             raise ValueError("sheet_names must contain at least one sheet")
+        loaders = {"old": ReaderExperiment.get_measurement_df_from_reader_file_old,
+                   "plex": ReaderExperiment.get_measurement_df_from_reader_file_plex}
+        if reader not in loaders:
+            raise ValueError(f"Joining sheets is supported for readers {sorted(loaders)}, not {reader!r}")
 
         starts = [
-            ReaderExperiment.get_start_time(df_path, reader="old", sheet=sheet)
+            ReaderExperiment.get_start_time(df_path, reader=reader, sheet=sheet)
             for sheet in sheet_names
         ]
         t0 = starts[0]
@@ -633,11 +646,7 @@ class ReaderExperiment:
         skipped = []
         for sheet, start_time in zip(sheet_names, starts):
             try:
-                df = ReaderExperiment.get_measurement_df_from_reader_file_old(
-                    df_path,
-                    measurement,
-                    sheet_name=sheet,
-                ).copy()
+                df = loaders[reader](df_path, measurement, sheet_name=sheet).copy()
             except ValueError as error:
                 # A channel can start partway through a run (e.g. a fluorescence read added after a dye
                 # was added). Sheets without its block are skipped; its time axis covers the other sheets.
@@ -651,6 +660,8 @@ class ReaderExperiment:
 
             elapsed_offset_s = (start_time - t0).total_seconds()
             df["Time [s]"] = pd.to_numeric(df["Time [s]"], errors="coerce") + elapsed_offset_s
+            # Plex blocks carry empty trailing columns; rows without a time are not reads.
+            df = df[df["Time [s]"].notna()]
 
             for col in df.columns:
                 if ReaderExperiment._is_well_column(col):
@@ -819,9 +830,12 @@ class ReaderExperiment:
         return measurement_df
 
     @staticmethod
-    def get_measurement_df_from_reader_file_plex(df_path, measurement, sheet_name=None):
+    def get_measurement_df_from_reader_file_plex(df_path, measurement, sheet_name=None, missing_well_value=np.nan):
         if sheet_name is None:
             sheet_name = "Sheet2"
+        if isinstance(sheet_name, (list, tuple, pd.Index, np.ndarray)):
+            return ReaderExperiment.concatenate_reader_sheets(
+                df_path, measurement, sheet_name, reader="plex", missing_well_value=missing_well_value)
         df = pd.read_excel(df_path, sheet_name=sheet_name, header=None)
         start = ReaderExperiment._tecan_block_start(df, measurement, df_path)
 
@@ -936,7 +950,8 @@ class ReaderExperiment:
             if reader == "synergy":
                 df = ReaderExperiment.get_measurement_df_from_reader_file_synergy(df_path, measurement_name_in_reader, sheet_name=sheet_name)
             elif reader == "plex":
-                df = ReaderExperiment.get_measurement_df_from_reader_file_plex(df_path, measurement_name_in_reader, sheet_name=sheet_name)
+                df = ReaderExperiment.get_measurement_df_from_reader_file_plex(
+                    df_path, measurement_name_in_reader, sheet_name=sheet_name, missing_well_value=missing_well_value)
             elif reader == "old":
                 df = ReaderExperiment.get_measurement_df_from_reader_file_old(
                     df_path,

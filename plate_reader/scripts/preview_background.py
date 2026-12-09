@@ -66,7 +66,7 @@ def main():
         od_measurement=facts["od_channel"], measurements=list(config["measurements"]),
         control_decisions=background.get("control_decisions"), manual_background=background.get("manual"),
         exclude_wells=background.get("exclude_wells"), accept_blank_drift=background.get("accept_blank_drift"),
-        accept_own_start=background.get("accept_own_start"),
+        accept_own_start=background.get("accept_own_start"), segments_h=background.get("segments_h"),
         raise_if_unresolved=False,
     )
     if not result.unresolved:

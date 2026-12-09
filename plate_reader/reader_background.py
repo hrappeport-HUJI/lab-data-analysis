@@ -12,6 +12,10 @@ corrected separately, and the rule for each well is:
    decision (``manual_background``, ``control_decisions``, ``exclude_wells`` or
    ``accept_own_start``). Nothing is guessed.
 
+With ``segments_h`` (break times in hours, such as a pause to add a drug), each
+stretch of the run between breaks gets its own constant, because a restarted run can
+shift the blank of every well at once.
+
 Typical use::
 
     result = rb.compute_background(exp, control_wells=["E10", "F10"], match_traits=["medium"])
@@ -217,6 +221,7 @@ class BackgroundResult:
     settings: BackgroundSettings = field(default_factory=BackgroundSettings)
     corrected: dict = field(default_factory=dict)    # channel -> name of the corrected channel
     od_measurement: str = "OD"
+    segments_h: list = field(default_factory=list)   # break times (h); constants are per stretch between them
 
 
 def _manual_value(manual, measurement, well, key):
@@ -236,7 +241,8 @@ def _manual_value(manual, measurement, well, key):
 
 def compute_background(exp, control_wells=None, match_traits=(), od_measurement="OD", measurements=None,
                        control_decisions=None, manual_background=None, exclude_wells=None,
-                       accept_blank_drift=None, accept_own_start=None, settings=None, raise_if_unresolved=True):
+                       accept_blank_drift=None, accept_own_start=None, settings=None, raise_if_unresolved=True,
+                       segments_h=None):
     """Work out the background of every well and channel. Does not change ``exp``.
 
     Parameters
@@ -263,6 +269,12 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
     accept_own_start : list of str or True
         Wells, or True for all, where the experimenter accepts the well's own start although
         it sits above the others in its medium or the well later falls below it.
+    segments_h : list of float
+        Times (h) where the run was interrupted, such as the plate being taken out to add
+        a drug. Medium-control constants are then computed for each stretch between breaks
+        separately, each after its own initial jump, and subtracted stretch by stretch.
+        Needs medium controls or a manual blank: a well's own start says nothing about the
+        later stretches.
     """
     s = settings or BackgroundSettings()
     traits = [_resolve_trait(exp, t) for t in match_traits]
@@ -282,6 +294,16 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
     unknown_channels = sorted(set(accept_blank_drift or []) - set(channels))
     if unknown_channels:
         raise ValueError(f"accept_blank_drift names channels {unknown_channels}. Loaded channels: {channels}")
+
+    breaks = sorted(float(b) for b in (segments_h or []))
+    edges = [-np.inf] + breaks + [np.inf]
+    spans = list(zip(edges[:-1], edges[1:]))
+
+    def _in_span(m, well, span):
+        time = np.asarray(exp.data[(m, "time")], dtype=float)
+        y = np.asarray(exp.data[(m, well)], dtype=float)[:len(time)]
+        inside = (time[:len(y)] >= span[0]) & (time[:len(y)] < span[1])
+        return y[inside]
 
     has_od = od_measurement is not None and (od_measurement, "time") in exp.data
     controls = assess_medium_controls(exp, control_wells, match_traits, od_measurement, s)
@@ -318,35 +340,43 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
     unresolved = [item for item in unresolved if item]
     usable = controls[controls["used"]] if len(controls) else controls
 
-    # one constant per channel and medium
+    # one constant per channel and medium (and per stretch of the run, with segments_h)
     constant_rows = []
     for m in channels:
         for key, group in usable.groupby("match") if len(usable) else []:
-            per_well, traces, contributing = [], [], []
-            for well in group["well"]:
-                z = _measured(exp.data[(m, well)])
-                if len(z) == 0:
+            for index, span in enumerate(spans):
+                per_well, traces, contributing = [], [], []
+                for well in group["well"]:
+                    z = _measured(_in_span(m, well, span))
+                    if len(z) == 0:
+                        continue
+                    n_drop = detect_jump(z, m == od_measurement, s)
+                    per_well.append(float(np.mean(z[n_drop:])))
+                    traces.append(z[n_drop:])
+                    contributing.append(well)
+                if not per_well:
+                    if breaks:
+                        unresolved.append(f"{m}, medium '{key}': no control has reads between {span[0]} and {span[1]} h, "
+                                          "so that stretch of the run has no background.")
                     continue
-                n_drop = detect_jump(z, m == od_measurement, s)
-                per_well.append(float(np.mean(z[n_drop:])))
-                traces.append(z[n_drop:])
-                contributing.append(well)
-            if not per_well:
-                continue
-            length = min(len(t) for t in traces)
-            mean_trace = _running_median(np.mean([t[:length] for t in traces], axis=0), s.rolling_reads)
-            drift = float(np.nanmax(mean_trace) - np.nanmin(mean_trace))
-            value = float(np.mean(per_well))
-            fraction = drift / abs(value) if value else (np.inf if drift > 0 else 0.0)
-            constant_rows.append({"measurement": m, "match": key, "background": value,
-                                  "n_controls": len(per_well), "wells": ",".join(contributing),
-                                  "drift": drift, "drift_fraction": fraction})
-    constants = pd.DataFrame(constant_rows, columns=["measurement", "match", "background", "n_controls",
-                                                     "wells", "drift", "drift_fraction"])
+                length = min(len(t) for t in traces)
+                mean_trace = _running_median(np.mean([t[:length] for t in traces], axis=0), s.rolling_reads)
+                drift = float(np.nanmax(mean_trace) - np.nanmin(mean_trace))
+                value = float(np.mean(per_well))
+                fraction = drift / abs(value) if value else (np.inf if drift > 0 else 0.0)
+                row = {"measurement": m, "match": key, "background": value,
+                       "n_controls": len(per_well), "wells": ",".join(contributing),
+                       "drift": drift, "drift_fraction": fraction}
+                if breaks:
+                    row.update(segment=index, from_h=span[0], to_h=span[1])
+                constant_rows.append(row)
+    constant_columns = ["measurement", "match", "background", "n_controls", "wells", "drift", "drift_fraction"]
+    constants = pd.DataFrame(constant_rows, columns=constant_columns + (["segment", "from_h", "to_h"] if breaks else []))
     for row in constants.itertuples(index=False):
         if row.drift_fraction > s.blank_drift_stop and row.measurement not in set(accept_blank_drift or []):
+            where = f" {_span_text(row.from_h, row.to_h)}" if breaks else " over the run"
             unresolved.append(
-                f"{row.measurement}, medium '{row.match}': the clean controls change by {row.drift:.4g} over the run, "
+                f"{row.measurement}, medium '{row.match}': the clean controls change by {row.drift:.4g}{where}, "
                 f"{row.drift_fraction:.0%} of the constant {row.background:.4g}, so one constant does not describe this "
                 "blank. Check for crosstalk or drift, then either list the channel in accept_blank_drift or decide "
                 "on another treatment for it.")
@@ -365,6 +395,8 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
             row = {"measurement": m, "well": well, "role": "control" if well in control_set else "sample",
                    "match": key, "method": None, "background": np.nan, "jump_reads": start["jump_reads"],
                    "start": start["start"], "start_span": start["start_span"], "flags": []}
+            if breaks:
+                row["background_segments"] = None
             if not np.isfinite(y).any():
                 row.update(method="not_measured")
             elif well in excluded:
@@ -383,10 +415,15 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
                         raise ValueError(f"manual_background[{m!r}] covers {well}, which has a clean control. "
                                          "Remove the manual value, or drop the control with control_decisions.")
                     row.update(method="medium_control", background=float(match["background"].iloc[0]))
+                    if breaks:
+                        by_segment = dict(zip(match["segment"], match["background"]))
+                        row["background_segments"] = [float(by_segment.get(i, np.nan)) for i in range(len(spans))]
                     if is_od and start["start"] - row["background"] < -s.od_negative:
                         row["flags"].append("starts_below_control")
                 elif manual is not None:
                     row.update(method="manual", background=float(manual))
+                    if breaks:
+                        row["background_segments"] = [float(manual)] * len(spans)
                 else:
                     if has_od:
                         od_start = start if is_od else well_start(exp.data[(od_measurement, well)], True, s)
@@ -396,6 +433,9 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
                         elif od_start["start"] > s.od_max_start:
                             row.update(method="unresolved")
                             cells_at_start.setdefault((m, key), []).append((well, od_start["start"]))
+                        elif breaks:
+                            row.update(method="unresolved")
+                            no_od.setdefault((m, key), []).append(well)
                         else:
                             row.update(method="well_start", background=start["start"])
                             if not start["flat"]:
@@ -453,14 +493,30 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
             f"start may not be medium alone, and there is no clean control: {names}. Give a blank with "
             "manual_background, for the channel, this medium or these wells, or leave the wells out with exclude_wells.")
     for (m, key), found in sorted(no_od.items(), key=str):
+        if breaks:
+            unresolved.append(f"{m}, medium '{key}': {len(found)} wells ({', '.join(found[:12])}) have no clean control, and "
+                              "with segments_h a well's own start can't give the background of the later stretches. "
+                              "Set manual_background or exclude_wells.")
+            continue
         unresolved.append(f"{m}, medium '{key}': no clean control and no OD reads to show that {len(found)} wells "
                           f"({', '.join(found[:12])}) start in medium alone. Set manual_background or exclude_wells.")
 
     result = BackgroundResult(controls=controls, constants=constants, wells=wells, unresolved=unresolved, settings=s,
-                              od_measurement=od_measurement)
+                              od_measurement=od_measurement, segments_h=breaks)
     if unresolved and raise_if_unresolved:
         raise BackgroundUnresolved("Background needs a decision:\n- " + "\n- ".join(unresolved))
     return result
+
+
+def background_trace(result, row, time):
+    """The background of one row of ``result.wells`` at each time (h): one constant, or one per stretch."""
+    time = np.asarray(time, dtype=float)
+    get = row.get if hasattr(row, "get") else (lambda name, default=None: getattr(row, name, default))
+    segments = get("background_segments", None)
+    if not result.segments_h or not isinstance(segments, (list, tuple, np.ndarray)):
+        return np.full(time.shape, float(get("background")))
+    index = np.searchsorted(np.asarray(result.segments_h, dtype=float), time, side="right")
+    return np.asarray(segments, dtype=float)[index]
 
 
 def apply_background(exp, result, offset=None, suffix="_bg"):
@@ -484,7 +540,11 @@ def apply_background(exp, result, offset=None, suffix="_bg"):
         corrected[m] = new_name
         exp.data[(new_name, "time")] = exp.data[(m, "time")]
         if np.isfinite(row.background):
-            value = y - row.background
+            time = np.asarray(exp.data[(m, "time")], dtype=float)
+            trace = np.full(y.shape, np.nan)
+            n = min(len(time), len(y))
+            trace[:n] = background_trace(result, row, time[:n])
+            value = y - trace
             exp.data[(new_name, well)] = value + float(offset.get(m, 0.0))
             z = value[np.isfinite(value)]
             n_drop = int(row.jump_reads) if np.isfinite(row.jump_reads) else 0
@@ -589,9 +649,13 @@ def summarize(result):
             lines.append(f"  {row.well} [{row.match}]: {row.status}{why}, {use}")
     else:
         lines.append("Medium controls: none on this plate")
+    if result.segments_h:
+        lines.append(f"The run is split at {result.segments_h} h, and each stretch has its own constants.")
     for row in result.constants.itertuples(index=False):
-        lines.append(f"Constant {row.measurement} [{row.match}]: {row.background:.5g} from {row.n_controls} controls "
-                     f"({row.wells}); drift over the run {row.drift:.3g} ({row.drift_fraction:.1%})")
+        span = f" {_span_text(row.from_h, row.to_h)}" if result.segments_h else ""
+        lines.append(f"Constant {row.measurement} [{row.match}]{span}: {row.background:.5g} from {row.n_controls} controls "
+                     f"({row.wells}); drift {'within the stretch' if result.segments_h else 'over the run'} "
+                     f"{row.drift:.3g} ({row.drift_fraction:.1%})")
         if row.drift_fraction > result.settings.blank_drift_note:
             lines.append(f"FLAG blank_drift in {row.measurement} [{row.match}]: the blank moves {row.drift_fraction:.1%} "
                          "around one constant")
@@ -610,10 +674,21 @@ def summarize(result):
     return "\n".join(lines)
 
 
+def _span_text(start, end):
+    if not np.isfinite(start):
+        return f"before {end:g} h"
+    if not np.isfinite(end):
+        return f"from {start:g} h"
+    return f"{start:g}-{end:g} h"
+
+
 def background_table(result):
     """The per-well table, ready to save as CSV."""
     table = result.wells.copy()
     table["flags"] = table["flags"].map(";".join)
+    if "background_segments" in table:
+        table["background_segments"] = table["background_segments"].map(
+            lambda v: ";".join(f"{x:.6g}" for x in v) if isinstance(v, list) else "")
     return table
 
 

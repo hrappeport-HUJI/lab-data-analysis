@@ -163,9 +163,25 @@ def time_course(exp, corrected, design, wells, times, window_h=0.25):
 def raw_well_series(path, sheet, label, well):
     """Time (h) and values of a well straight from a Tecan sheet, without the library.
 
+    ``sheet`` may be a list of the sheets of one interrupted run, joined by their own start times.
     Returns None for other formats, so the check can say it was not done.
     """
+    import datetime
     import openpyxl
+
+    if isinstance(sheet, (list, tuple)):
+        book = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        starts = []
+        for name in sheet:
+            found = [r[1] for r in book[name].iter_rows(values_only=True) if r and r[0] == "Start Time:"]
+            starts.append(datetime.datetime.strptime(str(found[0]), "%m/%d/%Y %I:%M:%S %p") if found else None)
+        if None in starts:
+            return None
+        parts = [raw_well_series(path, name, label, well) for name in sheet]
+        if any(part is None for part in parts):
+            return None
+        times = [part[0] + (start - starts[0]).total_seconds() / 3600 for part, start in zip(parts, starts)]
+        return np.concatenate(times), np.concatenate([part[1] for part in parts])
 
     rows = list(openpyxl.load_workbook(path, data_only=True, read_only=True)[sheet].iter_rows(values_only=True))
     starts = [i for i, row in enumerate(rows) if str(row[0]).startswith("Cycle Nr.")]
@@ -338,6 +354,8 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
             f"Over {min(stability_times)}–{max(stability_times)} h, readthrough in one condition changes by up to {ratio.max():.2f}-fold.")
 
     if reader_file and measurements:
+        import reader_background as rb
+
         problems, compared = [], 0
         wells_table = background.wells
         examples = [part["well"].iloc[0] for _, part in table.groupby("reporter")]
@@ -347,7 +365,10 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
                 if series is None:
                     continue
                 entry = wells_table[(wells_table["measurement"] == channel) & (wells_table["well"] == well)].iloc[0]
-                expected = window_mean(series[0], series[1], time_h, window_h)[0] - entry["background"] + (entry["offset"] if "offset" in entry and pd.notna(entry["offset"]) else 0.0)
+                at = np.array([time_h], dtype=float)
+                expected = (window_mean(series[0], series[1], time_h, window_h)[0]
+                            - float(rb.background_trace(background, entry.to_dict(), at)[0])
+                            + (entry["offset"] if "offset" in entry and pd.notna(entry["offset"]) else 0.0))
                 found = window_mean(exp.data[(corrected[channel], "time")], exp.data[(corrected[channel], well)], time_h, window_h)[0]
                 compared += 1
                 if not np.isclose(expected, found, rtol=1e-6, atol=1e-9):

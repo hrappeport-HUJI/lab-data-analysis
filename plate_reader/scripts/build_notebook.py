@@ -97,7 +97,7 @@ ALLOWED_TOP = {"title", "purpose", "reader_file", "sheet", "plate_map", "measure
                "exclude_time_windows", "layout_description", "background", "plots", "analyses", "notebook",
                "overwrite_notebook", "zettelkasten_note", "figures", "viewer"}
 ALLOWED_BACKGROUND = {"control_wells", "match_traits", "control_decisions", "manual", "exclude_wells",
-                      "accept_blank_drift", "accept_own_start", "offset"}
+                      "accept_blank_drift", "accept_own_start", "offset", "segments_h"}
 ALLOWED_PLOTS = {"color_trait", "group_traits", "bio_rep_trait", "tech_rep_trait", "annotate_traits"}
 COMMON = {"type", "name", "title", "note"}
 ALLOWED_ANALYSIS = {
@@ -134,7 +134,38 @@ def find_block(info, label):
     return None
 
 
-def readthrough_problems(analysis, name, config, traits, blocks, loaded, info):
+def channel_spans(chosen, labels):
+    """{label: (first_h, last_h)} over the chosen sheets, each offset by its own start time."""
+    import datetime
+
+    def start(sheet):
+        try:
+            return datetime.datetime.strptime(str(sheet.get("start_time")).strip(), "%m/%d/%Y %I:%M:%S %p")
+        except ValueError:
+            return None
+
+    starts = [start(sheet) for sheet in chosen]
+    spans = {}
+    for label in labels:
+        firsts, lasts = [], []
+        for sheet, begun in zip(chosen, starts):
+            block = find_block(sheet, label)
+            if block is None:
+                continue
+            if begun is None or starts[0] is None:
+                if sheet is not chosen[0]:
+                    continue
+                offset = 0.0
+            else:
+                offset = (begun - starts[0]).total_seconds() / 3600
+            firsts.append(block["first_h"] + offset)
+            lasts.append(block["last_h"] + offset)
+        if firsts:
+            spans[label] = (min(firsts), max(lasts))
+    return spans
+
+
+def readthrough_problems(analysis, name, config, traits, blocks, loaded, info, spans=None):
     """A readthrough analysis needs all its parts on the plate and a time inside the run."""
     problems = []
     for key in ("red", "green", "reporter_trait", "in_frame", "autofluorescence", "test", "condition_trait", "replicate_trait", "time_h"):
@@ -160,9 +191,14 @@ def readthrough_problems(analysis, name, config, traits, blocks, loaded, info):
     if not config.get("background", {}).get("control_wells") and not config.get("background", {}).get("manual"):
         problems.append(f"Analysis {name!r} needs medium controls or a manual blank: a well's own start would remove the signal to be measured.")
     for key in ("red", "green"):
-        block = find_block(info, measurements.get(analysis[key])) if analysis[key] in measurements else None
-        if block is not None and not (block["first_h"] <= analysis["time_h"] <= block["last_h"]):
-            problems.append(f"Analysis {name!r}: time_h {analysis['time_h']} is outside the {analysis[key]} reads, {block['first_h']}–{block['last_h']} h")
+        label = measurements.get(analysis[key]) if analysis[key] in measurements else None
+        span = (spans or {}).get(label)
+        if span is None:
+            block = find_block(info, label) if label is not None else None
+            span = (block["first_h"], block["last_h"]) if block is not None else None
+        if span is not None and not (span[0] <= analysis["time_h"] <= span[1]):
+            problems.append(f"Analysis {name!r}: time_h {analysis['time_h']} is outside the {analysis[key]} reads, "
+                            f"{span[0]:.4g}–{span[1]:.4g} h")
     return problems
 
 
@@ -206,6 +242,7 @@ def check_config(config, folder):
         return problems, facts
     info = chosen[0]
     facts["info"] = info
+    facts["spans"] = channel_spans(chosen, list(config["measurements"].values()))
     for sheet in chosen:
         if sheet["reader_name"] == "UNKNOWN READER":
             problems.append(f"Sheet {sheet['sheet']!r} has unknown serial {sheet.get('serial')}. Ask which reader this "
@@ -213,8 +250,8 @@ def check_config(config, folder):
     if len({sheet.get("serial") for sheet in chosen}) > 1:
         problems.append("The chosen sheets come from different readers: "
                         + ", ".join(f"{sheet['sheet']} ({sheet.get('serial')})" for sheet in chosen))
-    if isinstance(config["sheet"], list) and info["parser"] != "old":
-        problems.append("Joining several sheets is only supported by the library's 'old' parser")
+    if isinstance(config["sheet"], list) and info["parser"] not in ("old", "plex"):
+        problems.append("Joining several sheets is only supported by the library's 'old' and 'plex' parsers")
     if config.get("reader_parser") not in (None, info["parser"]):
         problems.append(f"Config says reader_parser={config['reader_parser']!r}, but this sheet needs {info['parser']!r}")
 
@@ -346,6 +383,13 @@ def check_config(config, folder):
         if trait is not None and trait not in traits:
             problems.append(f"Trait {trait!r} is used by the config but is not in the plate map. Traits: {traits}")
 
+    segments = config["background"].get("segments_h", [])
+    if not (isinstance(segments, list) and all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in segments)):
+        problems.append(f"background.segments_h must be a list of times in hours, got {segments!r}")
+    elif segments and not control_wells and not config["background"].get("manual"):
+        problems.append("background.segments_h needs medium controls or a manual blank: a well's own start can't give "
+                        "the background after a break")
+
     for window in config.get("exclude_time_windows", []):
         if not (isinstance(window, list) and len(window) == 2 and window[0] < window[1]):
             problems.append(f"exclude_time_windows entries must be [start_h, end_h], got {window!r}")
@@ -403,7 +447,7 @@ def check_config(config, folder):
         if kind == "custom" and "code" not in analysis:
             problems.append(f"Analysis {name!r} needs code")
         if kind == "readthrough":
-            problems += readthrough_problems(analysis, name, config, traits, blocks, loaded, info)
+            problems += readthrough_problems(analysis, name, config, traits, blocks, loaded, info, facts.get("spans"))
         for trait, wanted in analysis.get("filter", {}).items():
             if trait not in traits:
                 continue
@@ -499,6 +543,9 @@ def background_markdown(config):
         parts.append(f"- Blank values given by the experimenter: `{background['manual']}`.")
     if background.get("control_decisions"):
         parts.append(f"- Experimenter's calls on flagged controls: `{background['control_decisions']}`.")
+    if background.get("segments_h"):
+        parts.append(f"- The run is split at `{background['segments_h']}` h (the plate was taken out), and each stretch "
+                     "gets its own constant from the same controls, after that stretch's own initial jump.")
     if config.get("exclude_time_windows"):
         parts.append(f"- Reads left out of all wells, in hours: `{config['exclude_time_windows']}`.")
     if background.get("exclude_wells"):
@@ -587,7 +634,7 @@ background = rb.compute_background(
     exp, control_wells=CONTROL_WELLS, match_traits=MATCH_TRAITS, od_measurement=OD_CHANNEL,
     measurements=list(MEASUREMENTS), control_decisions=CONTROL_DECISIONS,
     manual_background=MANUAL_BACKGROUND, exclude_wells=EXCLUDE_WELLS, accept_blank_drift=ACCEPT_BLANK_DRIFT,
-    accept_own_start=ACCEPT_OWN_START,
+    accept_own_start=ACCEPT_OWN_START, segments_h=BACKGROUND_SEGMENTS_H,
 )
 CORRECTED = rb.apply_background(exp, background, offset=BACKGROUND_OFFSET)
 
@@ -1074,6 +1121,7 @@ def build(config, facts):
         f"ACCEPT_BLANK_DRIFT = {py(background.get('accept_blank_drift', []))}  # channels where one constant is accepted despite a drifting blank",
         f"ACCEPT_OWN_START = {py(background.get('accept_own_start', []))}  # wells whose own start is accepted despite doubts",
         f"BACKGROUND_OFFSET = {py(offsets)}  # added after subtraction, per channel; 0 means plain subtraction",
+        f"BACKGROUND_SEGMENTS_H = {py(background.get('segments_h', []))}  # break times (h); each stretch gets its own constant",
         "",
         "# Plots and statistics",
         f"COLOR_TRAIT = {plots.get('color_trait')!r}",

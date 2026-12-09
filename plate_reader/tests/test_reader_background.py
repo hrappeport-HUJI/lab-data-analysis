@@ -294,3 +294,35 @@ def test_control_with_too_few_reads_cannot_be_verified():
     exp = FakeExperiment({"OD": {"A1": flat(0.09, n=5, seed=2), "A2": flat(0.088, n=5)}})
     result = rb.compute_background(exp, control_wells=["A2"], raise_if_unresolved=False)
     assert result.unresolved
+
+
+def test_segments_give_each_stretch_its_own_constant():
+    # The plate is taken out at 5 h (read 30): the blank of every well steps down by 12 in red,
+    # and the first read after the restart is disturbed.
+    red_blank = np.concatenate([flat(75, 30, noise=0.5), [40.0], flat(63, 29, noise=0.5, seed=3)])
+    red_cells = red_blank + 50
+    od = {"A1": growing(), "A2": flat(0.089)}
+    exp = FakeExperiment({"OD": od, "RFP": {"A1": red_cells, "A2": red_blank}})
+    result = rb.compute_background(exp, control_wells=["A2"], segments_h=[4.95], accept_blank_drift=["RFP"])
+    red = result.constants[result.constants["measurement"] == "RFP"].sort_values("segment")
+    assert red["background"].tolist() == pytest.approx([red_blank[:30].mean(), red_blank[31:].mean()])
+    assert "split at [4.95]" in rb.summarize(result)
+    rb.apply_background(exp, result)
+    corrected = exp.data[("RFP_bg", "A1")]
+    assert np.median(corrected[:30]) == pytest.approx(50, abs=0.5)
+    assert np.median(corrected[31:]) == pytest.approx(50, abs=0.5)
+    assert "4.95" not in rb.background_table(result).iloc[0]["background_segments"]
+
+    # Without the split, one constant leaves a step of 12 in the corrected trace.
+    single = rb.compute_background(exp, control_wells=["A2"], accept_blank_drift=["RFP"])
+    rb.apply_background(exp, single)
+    step = np.median(exp.data[("RFP_bg", "A1")][31:]) - np.median(exp.data[("RFP_bg", "A1")][:30])
+    assert step == pytest.approx(-12, abs=1)
+
+
+def test_segments_need_a_control_or_a_manual_blank():
+    exp = FakeExperiment({"OD": {"A1": growing(), "A2": growing(seed=4)}})
+    with pytest.raises(rb.BackgroundUnresolved, match="own start can't give the background"):
+        rb.compute_background(exp, segments_h=[5])
+    result = rb.compute_background(exp, segments_h=[5], manual_background={"OD": 0.09})
+    assert result.wells["background_segments"].iloc[0] == [0.09, 0.09]
