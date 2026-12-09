@@ -165,6 +165,16 @@ class ReaderExperiment:
           idx        : local index in filtered arrays
           r2         : local log-linear fit R^2
           intercept  : local fit intercept
+          baseline   : median of the first readings, the level the curve starts from
+          offset_fraction : baseline / y0, how much of the signal at the tangent point the
+                       starting level accounts for
+          mu_no_offset : mu with that share taken out, mu / (1 - offset_fraction)
+
+        A background left in y - a bubble, a scratch in the plate, a blank that doesn't suit this
+        well - adds a constant c to every reading. The local slope of log(A e^(mu t) + c) is
+        mu (1 - c/y), so a well whose fit sits at y0 reads low by about c/y0. offset_fraction uses
+        the well's own first readings as c, which bounds that error from above: those readings may
+        hold real cells, so mu_no_offset is a worst case, not a correction.
         """
         time = np.asarray(time, dtype=float)
         y = np.asarray(y, dtype=float)
@@ -187,6 +197,9 @@ class ReaderExperiment:
             "idx": None,
             "r2": np.nan,
             "intercept": np.nan,
+            "baseline": np.nan,
+            "offset_fraction": np.nan,
+            "mu_no_offset": np.nan,
         }
 
         if len(t) < min_fit_points or np.nanmax(yy) < min_max_signal:
@@ -272,7 +285,15 @@ class ReaderExperiment:
                     "idx": int(k),
                     "r2": float(r2),
                     "intercept": float(intercept),
+                    "baseline": float(baseline),
+                    "offset_fraction": np.nan,
+                    "mu_no_offset": np.nan,
                 }
+
+        if np.isfinite(best["mu"]) and best["y0"] > 0:
+            share = float(baseline) / best["y0"]
+            best["offset_fraction"] = share
+            best["mu_no_offset"] = best["mu"] / (1 - share) if share < 1 else np.nan
 
         return best
 

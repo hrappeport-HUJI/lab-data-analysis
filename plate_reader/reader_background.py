@@ -90,6 +90,12 @@ def _measured(y):
     return np.asarray(y, dtype=float)[np.isfinite(np.asarray(y, dtype=float))]
 
 
+def _nanmax(values):
+    """max over the values that are numbers; NaN when there are none."""
+    good = [v for v in values if np.isfinite(v)]
+    return float(max(good)) if good else np.nan
+
+
 def _running_median(z, width):
     return pd.Series(z).rolling(width, center=True, min_periods=max(1, width // 2 + 1)).median().to_numpy()
 
@@ -152,43 +158,71 @@ def well_start(y, is_od=True, settings=None):
 
 
 # ---------------------------------------------------------------------- controls
-def assess_medium_controls(exp, control_wells, match_traits=(), od_measurement="OD", settings=None):
+STATUS_RANK = {"clean": 0, "not_measured": 1, "unverified": 2, "suspect": 3, "contaminated": 4}
+
+
+def _judge_control_trace(z, s):
+    """Judge one stretch of a medium control's OD trace."""
+    out = {"start_od": np.nan, "jump_reads": np.nan, "rise_od": np.nan, "drop_od": np.nan}
+    if len(z) == 0:
+        return out | {"status": "not_measured", "reason": "no readings in the file"}
+    if len(z) <= s.baseline_reads:
+        return out | {"status": "unverified", "reason": f"only {len(z)} reads, too few to judge"}
+    start = well_start(z, True, s)
+    tail = z[start["jump_reads"]:]
+    smooth = _running_median(tail, s.rolling_reads)
+    rise = float(np.nanmax(smooth) - start["start"])
+    drop = float(start["start"] - np.nanmin(smooth))
+    out.update(start_od=start["start"], jump_reads=start["jump_reads"], rise_od=rise, drop_od=drop)
+    if start["start"] > s.od_max_start:
+        return out | {"status": "contaminated", "reason": f"starts at OD {start['start']:.3f}"}
+    if rise > s.od_contaminated_rise:
+        return out | {"status": "contaminated", "reason": f"rises by OD {rise:.3f}"}
+    if rise > s.od_suspect_change:
+        return out | {"status": "suspect", "reason": f"rises by OD {rise:.4f}"}
+    if drop > s.od_suspect_change:
+        return out | {"status": "suspect", "reason": f"falls by OD {drop:.4f}"}
+    return out | {"status": "clean", "reason": ""}
+
+
+def assess_medium_controls(exp, control_wells, match_traits=(), od_measurement="OD", settings=None, segments_h=None):
     """Classify each medium-control well as clean, suspect, contaminated, not_measured or unverified.
 
     Contamination is judged on OD, because that is what growth raises. A file with no
     OD channel can't be judged, so its controls come back ``unverified``.
+
+    With ``segments_h``, every stretch between the breaks is judged on its own and the worst
+    verdict stands. Judging a restarted run in one piece reads the step at the restart as the
+    blank rising or falling, and lets growth that starts only after the restart hide inside it.
     """
     s = settings or BackgroundSettings()
     traits = [_resolve_trait(exp, t) for t in match_traits]
     has_od = od_measurement is not None and (od_measurement, "time") in exp.data
+    breaks = sorted(float(b) for b in (segments_h or []))
+    edges = [-np.inf] + breaks + [np.inf]
+    spans = list(zip(edges[:-1], edges[1:]))
     rows = []
     for well in control_wells:
         row = {"well": well, "match": _match_key(exp, well, traits), "start_od": np.nan,
                "jump_reads": np.nan, "rise_od": np.nan, "drop_od": np.nan,
                "status": "unverified", "reason": "no OD channel to judge contamination"}
         if has_od:
-            z = _measured(exp.data[(od_measurement, well)])
-            if len(z) == 0:
-                row.update(status="not_measured", reason="no readings in the file")
-            elif len(z) <= s.baseline_reads:
-                row.update(status="unverified", reason=f"only {len(z)} reads, too few to judge")
-            else:
-                start = well_start(z, True, s)
-                tail = z[start["jump_reads"]:]
-                smooth = _running_median(tail, s.rolling_reads)
-                rise = float(np.nanmax(smooth) - start["start"])
-                drop = float(start["start"] - np.nanmin(smooth))
-                row.update(start_od=start["start"], jump_reads=start["jump_reads"], rise_od=rise, drop_od=drop)
-                if start["start"] > s.od_max_start:
-                    row.update(status="contaminated", reason=f"starts at OD {start['start']:.3f}")
-                elif rise > s.od_contaminated_rise:
-                    row.update(status="contaminated", reason=f"rises by OD {rise:.3f}")
-                elif rise > s.od_suspect_change:
-                    row.update(status="suspect", reason=f"rises by OD {rise:.4f}")
-                elif drop > s.od_suspect_change:
-                    row.update(status="suspect", reason=f"falls by OD {drop:.4f}")
-                else:
-                    row.update(status="clean", reason="")
+            time = np.asarray(exp.data[(od_measurement, "time")], dtype=float)
+            y = np.asarray(exp.data[(od_measurement, well)], dtype=float)[:len(time)]
+            verdicts = []
+            for low, high in spans:
+                inside = (time[:len(y)] >= low) & (time[:len(y)] < high)
+                verdict = _judge_control_trace(_measured(y[inside]), s)
+                verdict["where"] = _span_text(low, high) if breaks else ""
+                verdicts.append(verdict)
+            worst = max(verdicts, key=lambda v: STATUS_RANK.get(v["status"], 0))
+            # start_od describes the start of the run, which is what the controls are compared on.
+            row.update(start_od=verdicts[0]["start_od"], jump_reads=verdicts[0]["jump_reads"],
+                       rise_od=_nanmax([v["rise_od"] for v in verdicts]),
+                       drop_od=_nanmax([v["drop_od"] for v in verdicts]),
+                       status=worst["status"], reason=worst["reason"])
+            if breaks and worst["reason"] and worst["where"]:
+                row["reason"] = f"{worst['reason']} {worst['where']}"
         rows.append(row)
     table = pd.DataFrame(rows, columns=["well", "match", "start_od", "jump_reads", "rise_od", "drop_od", "status", "reason"])
 
@@ -306,7 +340,7 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
         return y[inside]
 
     has_od = od_measurement is not None and (od_measurement, "time") in exp.data
-    controls = assess_medium_controls(exp, control_wells, match_traits, od_measurement, s)
+    controls = assess_medium_controls(exp, control_wells, match_traits, od_measurement, s, segments_h=breaks)
     unresolved = []
 
     media = {_match_key(exp, well, traits) for well in exp.wells}
@@ -515,8 +549,11 @@ def background_trace(result, row, time):
     segments = get("background_segments", None)
     if not result.segments_h or not isinstance(segments, (list, tuple, np.ndarray)):
         return np.full(time.shape, float(get("background")))
-    index = np.searchsorted(np.asarray(result.segments_h, dtype=float), time, side="right")
-    return np.asarray(segments, dtype=float)[index]
+    known = np.isfinite(time)
+    # NaN sorts above every break, so searchsorted would quietly put an unknown time in the last
+    # stretch. Place it in the first one and blank it out instead.
+    index = np.searchsorted(np.asarray(result.segments_h, dtype=float), np.where(known, time, -np.inf), side="right")
+    return np.where(known, np.asarray(segments, dtype=float)[index], np.nan)
 
 
 def apply_background(exp, result, offset=None, suffix="_bg"):

@@ -298,3 +298,21 @@ def test_raw_recheck_leaves_out_the_excluded_reads(tmp_path):
     assert without.loc["Pipeline matches the raw sheet", "status"] == "FAIL"
     honoured = rt.sanity_checks(exp, corrected, background, design, samples, 20, exclude_time_windows=window, **args).set_index("check")
     assert honoured.loc["Pipeline matches the raw sheet", "status"] == "PASS"
+
+
+def test_an_error_bar_says_what_it_had_to_leave_out():
+    # Two host wells: their scatter enters se_percent. One: it can't, and the error bar is too small.
+    reporters = [row("A1", "delta", 0, 1, 8, 1100), row("A2", "delta", 0, 2, 12, 1100),
+                 row("A3", "intact", 0, 1, 500, 1100), row("A4", "intact", 0, 2, 520, 1100),
+                 row("A5", "tga", 0, 1, 28, 2100), row("A6", "tga", 0, 2, 32, 2100)]
+    design = rt.ReadthroughDesign(**DESIGN, green_autofluorescence="none")
+    two = table(reporters + [["H1", "none", rt.ROLE_GREEN_AUTOFLUORESCENCE, 0, 1, 1, 60, 0.5, 4],
+                             ["H2", "none", rt.ROLE_GREEN_AUTOFLUORESCENCE, 0, 2, 1, 140, 0.5, 4]])
+    one = table(reporters + [["H1", "none", rt.ROLE_GREEN_AUTOFLUORESCENCE, 0, 1, 1, 100, 0.5, 4]])
+    with_both, _ = rt.readthrough(two, design)
+    with_one, _ = rt.readthrough(one, design)
+    assert with_both.loc[0, "se_omits"] == ""
+    assert with_one.loc[0, "se_omits"] == "the host green (1 well)"
+    # Same readthrough either way (mean host green is 100 both times), but a smaller error bar.
+    assert with_one.loc[0, "readthrough_percent"] == pytest.approx(with_both.loc[0, "readthrough_percent"])
+    assert with_one.loc[0, "se_percent"] < with_both.loc[0, "se_percent"]

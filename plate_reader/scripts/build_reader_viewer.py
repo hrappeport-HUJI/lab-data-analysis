@@ -123,8 +123,11 @@ def well_rows(exp, background, corrected, config):
             good = y[np.isfinite(y)]
             row[f"{c}_max"] = _sig(good.max()) if len(good) else None
             row[f"{c}_end"] = _sig(np.median(good[-END_READS:])) if len(good) else None
-            if info is not None and isinstance(info["flags"], str) and info["flags"]:
-                flags += [f"{c}: {f}" for f in info["flags"].split(";") if f]
+            if info is not None:
+                # background.wells holds flags as a list; background_table() serialises them to a string.
+                found = info["flags"]
+                found = found.split(";") if isinstance(found, str) else list(found) if isinstance(found, (list, tuple)) else []
+                flags += [f"{c}: {f}" for f in found if f]
         row["bg_flags"] = "; ".join(flags) or "none"
         rows.append(row)
     return pd.DataFrame(rows)

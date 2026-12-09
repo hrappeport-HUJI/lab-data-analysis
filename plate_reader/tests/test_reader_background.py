@@ -326,3 +326,49 @@ def test_segments_need_a_control_or_a_manual_blank():
         rb.compute_background(exp, segments_h=[5])
     result = rb.compute_background(exp, segments_h=[5], manual_background={"OD": 0.09})
     assert result.wells["background_segments"].iloc[0] == [0.09, 0.09]
+
+
+def test_a_control_is_judged_one_stretch_at_a_time():
+    # The plate is taken out at 5 h (read 30) and comes back reading 0.009 OD higher. Judged in one
+    # piece that step reads as the blank rising, which is enough to make the control suspect.
+    stepped = np.concatenate([flat(0.089, 30), flat(0.098, 30, seed=5)])
+    exp = FakeExperiment({"OD": {"A1": growing(), "A2": stepped}})
+    whole = rb.assess_medium_controls(exp, ["A2"])
+    assert whole.loc[0, "status"] == "suspect"
+    per_stretch = rb.assess_medium_controls(exp, ["A2"], segments_h=[4.95])
+    assert per_stretch.loc[0, "status"] == "clean"
+    assert per_stretch.loc[0, "start_od"] == pytest.approx(0.089, abs=0.001)
+
+
+def test_growth_after_a_restart_is_still_caught():
+    t = np.arange(30, dtype=float)
+    creeping = np.concatenate([flat(0.089, 30), flat(0.089, 30, seed=6) + 0.0015 * t])
+    exp = FakeExperiment({"OD": {"A1": growing(), "A2": creeping}})
+    judged = rb.assess_medium_controls(exp, ["A2"], segments_h=[4.95])
+    assert judged.loc[0, "status"] == "contaminated"
+    assert "5-inf h" in judged.loc[0, "reason"] or "from 4.95 h" in judged.loc[0, "reason"]
+
+
+def test_an_unknown_time_gets_no_background_instead_of_the_last_stretch():
+    red_blank = np.concatenate([flat(75, 30, noise=0.5), flat(63, 30, noise=0.5, seed=3)])
+    exp = FakeExperiment({"OD": {"A1": growing(), "A2": flat(0.089)}, "RFP": {"A1": red_blank + 50, "A2": red_blank}})
+    result = rb.compute_background(exp, control_wells=["A2"], segments_h=[4.95], accept_blank_drift=["RFP"])
+    row = result.wells[(result.wells["measurement"] == "RFP") & (result.wells["well"] == "A1")].iloc[0]
+    trace = rb.background_trace(result, row, np.array([1.0, np.nan, 9.0]))
+    assert trace[0] == pytest.approx(75, abs=1)
+    assert np.isnan(trace[1])          # not quietly placed in the last stretch
+    assert trace[2] == pytest.approx(63, abs=1)
+
+
+def test_the_viewer_shows_the_background_flags():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_reader_viewer
+
+    y = np.concatenate([flat(0.098, 8), flat(0.089, 40, seed=2)])
+    exp = FakeExperiment({"OD": {"A1": y, "A2": growing(0.09, n=48)}})
+    result = rb.compute_background(exp, accept_own_start=["A1"])
+    corrected = rb.apply_background(exp, result)
+    assert "dips_below_background" in result.wells.set_index("well").loc["A1", "flags"]
+    rows = build_reader_viewer.well_rows(exp, result, corrected, {"measurements": {"OD": "OD"}, "background": {}})
+    shown = rows.set_index("well").loc["A1", "bg_flags"]
+    assert "dips_below_background" in shown        # flags are a list, not a ";"-joined string

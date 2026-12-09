@@ -149,7 +149,7 @@ def readthrough(table, design):
             row = {"reporter": test_value, "condition": condition, "n_test": len(test_ratio),
                    "n_in_frame": len(in_frame_ratio), "n_autofluorescence": len(blank),
                    "test_ratio": test_ratio.mean(), "in_frame_ratio": in_frame_ratio.mean(),
-                   "red_autofluorescence": blank.mean() if len(blank) else np.nan}
+                   "red_autofluorescence": blank.mean() if len(blank) else np.nan, "se_omits": ""}
             if design.green_autofluorescence is not None:
                 row.update(n_green_autofluorescence=len(host), green_autofluorescence=host.mean() if len(host) else np.nan)
             if len(test_ratio) == 0 or len(in_frame_ratio) == 0 or not row["in_frame_ratio"]:
@@ -166,18 +166,27 @@ def readthrough(table, design):
                 ratio = row["test_ratio"] / intact_mean
                 variance = test_se ** 2 + (ratio * in_frame_se) ** 2
                 test_ok, intact_ok = test[test["ratio"].notna()], in_frame[in_frame["ratio"].notna()]
+                # One well gives no standard error, so its term drops out of the sum and the error
+                # bar comes out too small. Name what was left out rather than hide it.
+                omits = []
                 if np.isfinite(blank_se):
                     # Both means use the same blank. Each usable well's R:G
                     # changes by -1/green per unit increase in that blank.
                     test_slope = (1 / test_ok["_green_used"]).mean()
                     intact_slope = (1 / intact_ok["_green_used"]).mean()
                     variance += (blank_se * (ratio * intact_slope - test_slope)) ** 2
-                if design.green_autofluorescence is not None and np.isfinite(host_se):
-                    # Both means use the same host green. Each usable well's R:G
-                    # changes by +R:G/green per unit increase in it.
-                    test_slope = (test_ok["ratio"] / test_ok["_green_used"]).mean()
-                    intact_slope = (intact_ok["ratio"] / intact_ok["_green_used"]).mean()
-                    variance += (host_se * (test_slope - ratio * intact_slope)) ** 2
+                elif len(blank):
+                    omits.append(f"the red autofluorescence ({len(blank)} well)")
+                if design.green_autofluorescence is not None:
+                    if np.isfinite(host_se):
+                        # Both means use the same host green. Each usable well's R:G
+                        # changes by +R:G/green per unit increase in it.
+                        test_slope = (test_ok["ratio"] / test_ok["_green_used"]).mean()
+                        intact_slope = (intact_ok["ratio"] / intact_ok["_green_used"]).mean()
+                        variance += (host_se * (test_slope - ratio * intact_slope)) ** 2
+                    elif len(host):
+                        omits.append(f"the host green ({len(host)} well)")
+                row["se_omits"] = ", ".join(omits)
                 row["se_percent"] = 100 / abs(intact_mean) * np.sqrt(variance)
             else:
                 row["se_percent"] = np.nan
@@ -334,6 +343,15 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
             f"Green of the `{design.green_autofluorescence}` wells is {100 * share.min():.0f}–{100 * share.max():.0f}% of the intact "
             "reporter's green, and is subtracted from green before R:G. The paper does not do this, so the number is not "
             "directly comparable to its values.")
+    incomplete = summary[summary.get("se_omits", "").astype(str) != ""] if "se_omits" in summary else summary.iloc[:0]
+    if len(incomplete):
+        left_out = sorted({part.strip() for text in incomplete["se_omits"] for part in str(text).split(",")})
+        add("Error bars complete", "WARN",
+            f"se_percent leaves out the uncertainty of {', '.join(left_out)}, because one well gives no standard error. "
+            "The error bars are smaller than the truth. Put two or more of those wells in each condition.")
+    else:
+        add("Error bars complete", "PASS", "Every term of se_percent has at least 2 wells behind it.")
+
     table = table[table["role"] != ROLE_GREEN_AUTOFLUORESCENCE]
     weak = table.loc[table["green"] <= 0, "well"].tolist()
     add("Green signal present", _status(not weak), f"No green signal above medium in: {weak}." if weak

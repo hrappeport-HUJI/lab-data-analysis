@@ -994,6 +994,12 @@ table[{metric!r}] = [fits[w]["mu"] for w in table["well"]]
 table["doubling_time_min"] = np.log(2) / table[{metric!r}] * 60
 table["fit_r2"] = [fits[w]["r2"] for w in table["well"]]
 table["fit_time_h"] = [fits[w]["t0"] for w in table["well"]]
+table["mu_no_offset_per_h"] = [fits[w]["mu_no_offset"] for w in table["well"]]
+table["offset_fraction"] = [fits[w]["offset_fraction"] for w in table["well"]]
+shaky = table.loc[table["offset_fraction"] > 0.10, "well"].astype(str).tolist()
+if shaky:
+    print(f"A background left in the signal (a bubble, a scratch, a blank that doesn't suit the well) could be "
+          f"holding the rate down by more than 10% in: {{', '.join(shaky)}}. Compare mu_no_offset_per_h.")
 table.to_csv({name + ".csv"!r}, index=False)
 stats = summarize_metric(table, {metric!r}, {py(groups)})
 stats.to_csv({name + "_summary.csv"!r}, index=False)

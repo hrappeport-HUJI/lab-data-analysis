@@ -234,3 +234,19 @@ def test_plex_sheets_of_one_interrupted_run_are_joined(tmp_path):
     assert np.allclose(data[("YFP", "time")] * 3600, [1, 61, 601, 661])
     with pytest.raises(ValueError):
         rf.ReaderExperiment.concatenate_reader_sheets(workbook, "OD", ["Sheet2", "Sheet3"], reader="synergy")
+
+
+def test_growth_rate_reports_how_much_a_residual_background_flattens_it():
+    t = np.arange(0, 8, 1 / 6)
+    clean = 0.004 * np.exp(0.9 * t)
+    fit = rf.ReaderExperiment.estimate_max_log_growth(t, clean)
+    assert fit["mu"] == pytest.approx(0.9, abs=0.02)
+    assert fit["offset_fraction"] < 0.05          # nothing much to warn about
+
+    # A bubble, a scratch or a blank that doesn't suit this well leaves a constant in the signal.
+    # log(y + c) is flatter than log(y), so the rate comes out low.
+    offset = rf.ReaderExperiment.estimate_max_log_growth(t, clean + 0.2)
+    assert offset["mu"] < 0.86
+    assert offset["baseline"] == pytest.approx(0.2, abs=0.01)
+    assert offset["offset_fraction"] > 0.05
+    assert offset["mu_no_offset"] == pytest.approx(0.9, abs=0.02)   # the bound recovers the true rate
