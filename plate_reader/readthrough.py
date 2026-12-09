@@ -7,7 +7,12 @@ The method is that of Hinnu et al. 2024, Sci Rep 14:6883 (doi:10.1038/s41598-024
 3. Take the red:green ratio (R:G) of each reporter well.
 4. Readthrough (%) = 100 x R:G of the mutant reporter / R:G of the intact reporter.
 
-The paper does not normalize to OD or subtract green autofluorescence, so this doesn't either.
+The paper does not normalize to OD or subtract green autofluorescence, so by default this doesn't
+either. ``green_autofluorescence`` names a plate-map value for cells without the reporter (the host
+alone); the mean green of those wells in each condition is then subtracted from every reporter well's
+green before R:G. That departs from the paper, so a number computed with it is not directly
+comparable to the paper's. It matters when the host's green is a sizeable part of the intact
+reporter's green, because it inflates the intact reporter's green more than the test reporter's.
 All values here have already had medium background subtracted (reader_background.py), which the
 paper does not describe but this lab always does.
 
@@ -23,6 +28,7 @@ import pandas as pd
 ROLE_IN_FRAME = "in_frame"
 ROLE_AUTOFLUORESCENCE = "autofluorescence"
 ROLE_TEST = "test"
+ROLE_GREEN_AUTOFLUORESCENCE = "green_autofluorescence"
 
 
 @dataclass
@@ -39,12 +45,17 @@ class ReadthroughDesign:
     replicate_trait: str
     od: str = None
     min_od: float = 0.1
+    green_autofluorescence: object = None
     roles: dict = field(init=False)
 
     def __post_init__(self):
         self.test = list(self.test)
         self.roles = {self.in_frame: ROLE_IN_FRAME, self.autofluorescence: ROLE_AUTOFLUORESCENCE}
         self.roles.update({value: ROLE_TEST for value in self.test})
+        if self.green_autofluorescence is not None:
+            if self.green_autofluorescence in self.roles:
+                raise ValueError(f"green_autofluorescence {self.green_autofluorescence!r} already has another role")
+            self.roles[self.green_autofluorescence] = ROLE_GREEN_AUTOFLUORESCENCE
 
 
 def window_mean(time, y, t, window_h):
@@ -84,6 +95,8 @@ def reporter_table(exp, corrected, design, wells, time_h, window_h=0.25):
 def add_ratios(table, design):
     """Subtract the mean autofluorescence of each condition from the red signal, then take R:G.
 
+    With ``design.green_autofluorescence``, the mean green of those wells in each condition is also
+    subtracted from green (column ``green_corrected``), and R:G uses that.
     A well gets no ratio if it has no green signal or, when OD is known, its OD is below min_od,
     because the ratio isn't meaningful there.
     """
@@ -91,11 +104,22 @@ def add_ratios(table, design):
     autofluorescence = table[table["role"] == ROLE_AUTOFLUORESCENCE].groupby("condition")["red"].agg(["mean", "std", "count"])
     table["red_autofluorescence"] = table["condition"].map(autofluorescence["mean"])
     table["red_corrected"] = table["red"] - table["red_autofluorescence"]
-    usable = table["green"] > 0
+    green = table["green"]
+    if design.green_autofluorescence is not None:
+        host = table[table["role"] == ROLE_GREEN_AUTOFLUORESCENCE].groupby("condition")["green"].mean()
+        table["green_autofluorescence"] = table["condition"].map(host)
+        table["green_corrected"] = table["green"] - table["green_autofluorescence"]
+        green = table["green_corrected"]
+    usable = green > 0
     if "od" in table:
         usable &= table["od"] >= design.min_od
-    table["ratio"] = (table["red_corrected"] / table["green"]).where(usable & (table["role"] != ROLE_AUTOFLUORESCENCE))
+    reporter = ~table["role"].isin([ROLE_AUTOFLUORESCENCE, ROLE_GREEN_AUTOFLUORESCENCE])
+    table["ratio"] = (table["red_corrected"] / green).where(usable & reporter)
     return table
+
+
+def _green_used(table, design):
+    return table["green_corrected"] if design.green_autofluorescence is not None else table["green"]
 
 
 def readthrough(table, design):
@@ -108,13 +132,17 @@ def readthrough(table, design):
     the test replicates, each divided by the mean in-frame R:G.
     """
     table = add_ratios(table, design)
+    table["_green_used"] = _green_used(table, design)
     summary, per_replicate = [], []
     autofluorescence = table[table["role"] == ROLE_AUTOFLUORESCENCE]
+    hosts = table[table["role"] == ROLE_GREEN_AUTOFLUORESCENCE]
     for condition, in_condition in table.groupby("condition", sort=True):
         in_frame = in_condition[in_condition["role"] == ROLE_IN_FRAME]
         in_frame_ratio = in_frame["ratio"].dropna()
         blank = autofluorescence[autofluorescence["condition"] == condition]["red"].dropna()
         blank_se = blank.std(ddof=1) / np.sqrt(len(blank)) if len(blank) > 1 else np.nan
+        host = hosts[hosts["condition"] == condition]["green"].dropna()
+        host_se = host.std(ddof=1) / np.sqrt(len(host)) if len(host) > 1 else np.nan
         for test_value in design.test:
             test = in_condition[in_condition["reporter"] == test_value]
             test_ratio = test["ratio"].dropna()
@@ -122,6 +150,8 @@ def readthrough(table, design):
                    "n_in_frame": len(in_frame_ratio), "n_autofluorescence": len(blank),
                    "test_ratio": test_ratio.mean(), "in_frame_ratio": in_frame_ratio.mean(),
                    "red_autofluorescence": blank.mean() if len(blank) else np.nan}
+            if design.green_autofluorescence is not None:
+                row.update(n_green_autofluorescence=len(host), green_autofluorescence=host.mean() if len(host) else np.nan)
             if len(test_ratio) == 0 or len(in_frame_ratio) == 0 or not row["in_frame_ratio"]:
                 row.update(readthrough_percent=np.nan, se_percent=np.nan, sd_replicates_percent=np.nan)
                 summary.append(row)
@@ -135,12 +165,19 @@ def readthrough(table, design):
                 intact_mean = row["in_frame_ratio"]
                 ratio = row["test_ratio"] / intact_mean
                 variance = test_se ** 2 + (ratio * in_frame_se) ** 2
+                test_ok, intact_ok = test[test["ratio"].notna()], in_frame[in_frame["ratio"].notna()]
                 if np.isfinite(blank_se):
                     # Both means use the same blank. Each usable well's R:G
                     # changes by -1/green per unit increase in that blank.
-                    test_slope = (1 / test.loc[test["ratio"].notna(), "green"]).mean()
-                    intact_slope = (1 / in_frame.loc[in_frame["ratio"].notna(), "green"]).mean()
+                    test_slope = (1 / test_ok["_green_used"]).mean()
+                    intact_slope = (1 / intact_ok["_green_used"]).mean()
                     variance += (blank_se * (ratio * intact_slope - test_slope)) ** 2
+                if design.green_autofluorescence is not None and np.isfinite(host_se):
+                    # Both means use the same host green. Each usable well's R:G
+                    # changes by +R:G/green per unit increase in it.
+                    test_slope = (test_ok["ratio"] / test_ok["_green_used"]).mean()
+                    intact_slope = (intact_ok["ratio"] / intact_ok["_green_used"]).mean()
+                    variance += (host_se * (test_slope - ratio * intact_slope)) ** 2
                 row["se_percent"] = 100 / abs(intact_mean) * np.sqrt(variance)
             else:
                 row["se_percent"] = np.nan
@@ -267,7 +304,7 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
         if not residual:
             continue
         signal = {design.od: "od", design.green: "green", design.red: "red"}[channel]
-        reference = table.loc[table["role"] != ROLE_AUTOFLUORESCENCE, signal].median()
+        reference = table.loc[~table["role"].isin([ROLE_AUTOFLUORESCENCE, ROLE_GREEN_AUTOFLUORESCENCE]), signal].median()
         fraction = max(residual) / abs(reference) if reference else np.inf
         add(f"Medium stays flat in {channel}", _status(fraction < 0.05, warn=True),
             f"After subtraction the medium controls are off by up to {max(residual):.4g}, which is {100 * fraction:.1f}% of the typical well.")
@@ -290,6 +327,14 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
     in_frame = table[table["role"] == ROLE_IN_FRAME]
     autofluor = table[table["role"] == ROLE_AUTOFLUORESCENCE]
     test = table[table["role"] == ROLE_TEST]
+    hosts = table[table["role"] == ROLE_GREEN_AUTOFLUORESCENCE]
+    if len(hosts):
+        share = hosts.groupby("condition")["green"].mean() / in_frame.groupby("condition")["green"].mean()
+        add("Green autofluorescence subtracted", "PASS" if share.max() < 0.1 else "WARN",
+            f"Green of the `{design.green_autofluorescence}` wells is {100 * share.min():.0f}–{100 * share.max():.0f}% of the intact "
+            "reporter's green, and is subtracted from green before R:G. The paper does not do this, so the number is not "
+            "directly comparable to its values.")
+    table = table[table["role"] != ROLE_GREEN_AUTOFLUORESCENCE]
     weak = table.loc[table["green"] <= 0, "well"].tolist()
     add("Green signal present", _status(not weak), f"No green signal above medium in: {weak}." if weak
         else f"All reporter wells have green above medium (lowest {table['green'].min():.0f}).")

@@ -110,7 +110,7 @@ ALLOWED_ANALYSIS = {
     "custom": COMMON | {"code"},
     "readthrough": COMMON | {"red", "green", "od", "reporter_trait", "in_frame", "autofluorescence", "test", "condition_trait",
                              "replicate_trait", "time_h", "window_h", "expected_percent", "time_course_step_h",
-                             "stability_times_h"},
+                             "stability_times_h", "green_autofluorescence"},
 }
 CONTROL_HINTS = {"ref", "ref_well", "blank", "control", "ctrl", "medium", "medium_control", "no_cells"}
 
@@ -182,7 +182,8 @@ def readthrough_problems(analysis, name, config, traits, blocks, loaded, info, s
         return problems
     if analysis["reporter_trait"] in traits:
         present = {map_well_values(blocks, analysis["reporter_trait"]).get(w) for w in loaded} - {None}
-        for value in [analysis["in_frame"], analysis["autofluorescence"], *analysis["test"]]:
+        for value in [analysis["in_frame"], analysis["autofluorescence"], *analysis["test"],
+                      *([analysis["green_autofluorescence"]] if "green_autofluorescence" in analysis else [])]:
             if value not in present:
                 problems.append(f"Analysis {name!r}: no wells have {analysis['reporter_trait']!r} = {value!r}. Values there: {sorted(present, key=str)}")
     expected = analysis.get("expected_percent")
@@ -1022,10 +1023,16 @@ def readthrough_cells(nb, analysis, config, title, note):
     condition = analysis["condition_trait"]
     design = {key: analysis[key] for key in ("red", "green", "reporter_trait", "in_frame", "autofluorescence", "test", "condition_trait", "replicate_trait")}
     design["od"] = analysis.get("od", config.get("od_channel", "OD" if "OD" in config["measurements"] else None))
+    host = analysis.get("green_autofluorescence")
+    if host is not None:
+        design["green_autofluorescence"] = host
+    green_text = (f"**Unlike the paper,** the mean green of the `{host}` wells (cells without the reporter) in each condition is also "
+                  "subtracted from every reporter well's green before R:G, so this number is not directly comparable to the paper's. "
+                  if host is not None else "The paper doesn't normalize to OD or subtract green autofluorescence, so neither does this. ")
     nb.md(f"## {title}\n\nMethod of [Hinnu et al. 2024](https://doi.org/10.1038/s41598-024-57597-8), on medium-subtracted signals, at {time_h} h "
           f"(mean of the reads within {window_h} h). In each condition, the mean red of the `{analysis['autofluorescence']}` wells is subtracted from the red of "
           f"every reporter well, and each well's red:green ratio (R:G) is taken. Then\n\n$$\\text{{readthrough (\\%)}} = 100 \\times \\frac{{\\text{{mean R:G of test reporter}}}}{{\\text{{mean R:G of intact reporter}}}}$$\n\n"
-          f"The paper doesn't normalize to OD or subtract green autofluorescence, so neither does this. Each biological replicate is a separate culture, so the standard error propagates the "
+          f"{green_text}Each biological replicate is a separate culture, so the standard error propagates the "
           f"between-replicate errors of both means and of the autofluorescence. {note}")
     nb.code(f'''
 RT_DESIGN = rt.ReadthroughDesign(**{py(design)})
@@ -1035,7 +1042,7 @@ rt_summary, rt_replicates = rt.readthrough(rt_wells, RT_DESIGN)
 rt.add_ratios(rt_wells, RT_DESIGN).to_csv({name + "_wells.csv"!r}, index=False)
 rt_summary.to_csv({name + ".csv"!r}, index=False)
 rt_replicates.to_csv({name + "_replicates.csv"!r}, index=False)
-display(rt_summary[["reporter", "condition", "readthrough_percent", "se_percent", "sd_replicates_percent", "n_test", "n_in_frame", "n_autofluorescence", "test_ratio", "in_frame_ratio", "red_autofluorescence"]].round(4))
+display(rt_summary[[c for c in ["reporter", "condition", "readthrough_percent", "se_percent", "sd_replicates_percent", "n_test", "n_in_frame", "n_autofluorescence", "test_ratio", "in_frame_ratio", "red_autofluorescence", "green_autofluorescence"] if c in rt_summary]].round(4))
 display(rt_replicates.round(4))
 ''')
     figures = bool(config.get("figures", False))

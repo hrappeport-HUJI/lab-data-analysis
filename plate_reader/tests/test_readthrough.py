@@ -239,3 +239,30 @@ def test_generated_readthrough_notebook_runs_and_gets_the_known_answer(tmp_path,
     df, spec = build_viewer.read_viewer_data(tmp_path / "results.html")
     assert df["rt_percent"].dropna().tolist() == pytest.approx([2.0] * int(df["rt_percent"].notna().sum()), abs=1e-3)
     assert {"name": "RG_rt", "expr": "mScarlet / GFP"}.items() <= spec["derived"][0].items()
+
+
+def test_host_green_is_subtracted_only_when_asked():
+    data = table([row("A1", "delta", 0, 1, 10, 1100), row("A2", "delta", 0, 2, 10, 1100),
+                  row("A3", "intact", 0, 1, 510, 1100), row("A4", "intact", 0, 2, 510, 1100),
+                  row("A5", "tga", 0, 1, 30, 2100), row("A6", "tga", 0, 2, 30, 2100),
+                  ["H1", "none", rt.ROLE_GREEN_AUTOFLUORESCENCE, 0, 1, 1, 90, 0.5, 4],
+                  ["H2", "none", rt.ROLE_GREEN_AUTOFLUORESCENCE, 0, 2, 1, 110, 0.5, 4]])
+    plain, _ = rt.readthrough(data[data["reporter"] != "none"], rt.ReadthroughDesign(**DESIGN))
+    # Paper: intact 500/1100, TGA 20/2100
+    assert plain.loc[0, "readthrough_percent"] == pytest.approx(100 * (20 / 2100) / (500 / 1100))
+    assert "green_autofluorescence" not in plain
+
+    design = rt.ReadthroughDesign(**DESIGN, green_autofluorescence="none")
+    host, _ = rt.readthrough(data, design)
+    # Host green 100: intact 500/1000, TGA 20/2000 -> 2%
+    assert host.loc[0, "readthrough_percent"] == pytest.approx(2.0)
+    assert host.loc[0, "green_autofluorescence"] == pytest.approx(100)
+    assert host.loc[0, "n_green_autofluorescence"] == 2
+    wells = rt.add_ratios(data, design)
+    assert wells.loc[wells["reporter"] == "none", "ratio"].isna().all()
+    assert wells.loc[wells["reporter"] == "intact", "green_corrected"].tolist() == pytest.approx([1000, 1000])
+
+
+def test_host_green_value_cannot_share_a_role():
+    with pytest.raises(ValueError, match="already has another role"):
+        rt.ReadthroughDesign(**DESIGN, green_autofluorescence="delta")
