@@ -27,6 +27,7 @@ pip install -r requirements.txt
 | `readthrough.py` | Stop-codon readthrough from a dual-fluorescent reporter, with sanity tests |
 | `scripts/inspect_reader.py` | Reports which reader was used and what it measured |
 | `scripts/make_plate_map.py` | Writes a plate map from a layout description |
+| `plate_layout_editor.html` | Draws a plate layout and saves the `layout.json` that `make_plate_map.py` reads. Opens by double-click, needs no network |
 | `scripts/preview_background.py` | Checks a config and shows what background each well gets |
 | `scripts/build_notebook.py` | Writes an experiment's notebook from its config. Figures only with `"figures": true`; its last cell writes the results page |
 | `scripts/build_reader_viewer.py` | Writes `results.html`, the interactive page of an experiment: every well's curves and numbers, filters by plate-map trait, observables added in the page |

@@ -1,0 +1,1211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Plate layout editor</title>
+<!--
+  Plate layout editor. Opens by double-click in any browser and needs no network.
+  It reads and writes the layout.json that plate_reader/scripts/make_plate_map.py turns into a
+  plate map. Keep the MODEL section free of DOM code: tests/test_layout_editor.py runs it in node.
+-->
+<style>
+:root{
+  color-scheme:light dark;
+  --plane:light-dark(#f6f6f4,#0e0e0e);
+  --surface:light-dark(#ffffff,#1a1a1a);
+  --sunk:light-dark(#ececea,#262626);
+  --ink:light-dark(#191919,#efefef);
+  --ink2:light-dark(#62625f,#a0a0a0);
+  --line:light-dark(#e4e4e1,#2f2f2f);
+  --edge:light-dark(#c4c4c0,#4a4a4a);
+  --c1:light-dark(#257de0,#338ced); --c2:light-dark(#f47230,#e76624);
+  --c3:light-dark(#00b894,#00a888); --c4:light-dark(#f2a600,#d28e05);
+  --c5:light-dark(#ee7fac,#e24d8b); --c6:light-dark(#008a17,#0aac23);
+  --c7:light-dark(#6a4ce2,#9887ef); --c8:light-dark(#ec4647,#eb6263);
+  --bad:#dc3c3d; --warn:#e9a20b;
+  --hatch:repeating-linear-gradient(45deg,transparent 0 3px,light-dark(rgba(0,0,0,.13),rgba(255,255,255,.16)) 3px 5px);
+}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--plane);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;overflow-x:clip;-webkit-text-size-adjust:100%}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;padding:0}
+button:disabled{opacity:.4;cursor:default}
+.pad{padding-left:max(2.2vw,14px,env(safe-area-inset-left,0px));padding-right:max(2.2vw,14px,env(safe-area-inset-right,0px))}
+
+/* header */
+header{position:sticky;top:0;z-index:30;background:var(--plane);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top,0px)}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-block:9px}
+h1{font-size:17px;font-weight:650;letter-spacing:-.01em;margin:0 6px 0 0;white-space:nowrap}
+.field{background:var(--surface);border:1px solid var(--edge);border-radius:8px;padding:6px 9px;font-size:14px}
+#name{width:220px;max-width:100%}
+.file{font-size:12.5px;color:var(--ink2);white-space:nowrap}
+.file b{font-weight:600;color:var(--ink)}
+.file .dirty{color:var(--warn)}
+.grow{flex:1 1 0}
+.btn{background:var(--surface);border:1px solid var(--edge);border-radius:8px;padding:6px 11px;font-size:14px;font-weight:500;white-space:nowrap}
+.btn:not(:disabled):hover{border-color:var(--ink2)}
+.btn.key{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+.btn.sm{padding:4px 9px;font-size:13px}
+.tog{display:inline-flex;border:1px solid var(--edge);border-radius:8px;overflow:hidden;background:var(--surface)}
+.tog button{padding:6px 11px;font-size:13.5px;font-weight:500;white-space:nowrap}
+.tog button+button{border-left:1px solid var(--edge)}
+.tog button[aria-pressed=true]{background:var(--ink);color:var(--surface)}
+.menuwrap{position:relative}
+.menu{position:absolute;right:0;top:calc(100% + 6px);background:var(--surface);border:1px solid var(--edge);border-radius:10px;padding:5px;min-width:220px;box-shadow:0 8px 28px rgba(0,0,0,.16);z-index:40}
+.menu button{display:block;width:100%;text-align:left;padding:8px 10px;border-radius:7px;font-size:14px}
+.menu button:hover{background:var(--sunk)}
+.menu hr{border:0;border-top:1px solid var(--line);margin:5px 2px}
+
+/* layout */
+.work{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;padding-block:12px 40px;align-items:start}
+@media(min-width:1060px){.work{grid-template-columns:minmax(0,1fr) 330px}}
+.readout{display:flex;gap:4px 12px;align-items:baseline;flex-wrap:wrap;min-height:26px;font-size:13.5px;margin-bottom:8px}
+.readout .who{font-weight:650;font-size:14.5px}
+.readout .kv{white-space:nowrap;color:var(--ink2)}
+.readout .kv i{font-style:normal;color:var(--ink);font-weight:550}
+.readout .tip{color:var(--ink2)}
+.legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--ink2);margin:0 0 8px}
+.keywell{display:inline-flex;flex-direction:column;width:16px;height:22px;border-radius:4px;overflow:hidden;border:1px solid var(--edge);vertical-align:middle}
+.keywell i{flex:1;border-top:1px solid var(--surface)}
+.keywell i:first-child{border-top:0}
+.legend .order{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap}
+.legend .order span{background:var(--sunk);border-radius:5px;padding:1px 6px;color:var(--ink)}
+
+/* plates */
+#stage{touch-action:none;user-select:none;-webkit-user-select:none}
+.scroll{overflow-x:auto;padding-bottom:2px}
+.plate{background:var(--surface);border:1px solid var(--edge);border-radius:12px;padding:8px 10px 10px;display:inline-block;min-width:100%}
+.grid{display:grid;gap:3px}
+.hd{font-size:10.5px;font-weight:650;color:var(--ink2);display:flex;align-items:center;justify-content:center;border-radius:4px;min-height:14px}
+.hd:hover{background:var(--sunk);color:var(--ink)}
+.w{position:relative;border-radius:22%;border:1.5px solid var(--edge);display:flex;flex-direction:column;overflow:hidden;background:transparent}
+.split .w{aspect-ratio:1}
+.w.sample{border-color:transparent;background:var(--sunk)}
+.w.blank{border-color:var(--ink2);border-style:dashed;background:var(--hatch),var(--surface)}
+.strip{flex:1 1 0;display:flex;align-items:center;justify-content:center;overflow:hidden;white-space:nowrap;font-weight:600;line-height:1;letter-spacing:-.01em;border-top:1px solid var(--surface)}
+.strip:first-child{border-top:0}
+.strip.miss{background:var(--surface);box-shadow:inset 0 0 0 1.5px var(--bad)}
+.strip.tag{color:var(--ink2);font-weight:600}
+.w.sel{outline:2.5px solid var(--ink);outline-offset:1px;z-index:2}
+.w.prev{outline:2px dashed var(--ink);outline-offset:1px;z-index:2}
+.w.bad::after{content:"";position:absolute;right:2px;top:2px;width:6px;height:6px;border-radius:50%;background:var(--bad);box-shadow:0 0 0 1.5px var(--surface)}
+.panels{display:grid;gap:14px}
+.panel h3{display:flex;gap:8px;align-items:baseline;margin:0 0 6px;font-size:14.5px;font-weight:650}
+.panel h3 small{font:11.5px ui-monospace,Menlo,monospace;color:var(--ink2);font-weight:400}
+.panel .w{border-radius:5px;aspect-ratio:1.2;align-items:center;justify-content:center;text-align:center}
+.panel .w .txt{font-weight:600;line-height:1.05;padding:0 2px;overflow:hidden;overflow-wrap:anywhere;max-height:100%}
+.panel .w.miss{background:var(--surface);border:1.5px solid var(--bad)}
+.panel .w.off{background:var(--hatch),var(--surface);border:1px dashed var(--edge);color:var(--ink2)}
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chip{border:1px solid var(--edge);border-radius:999px;padding:4px 10px;font-size:13px;font-weight:500;display:inline-flex;align-items:center;gap:6px;min-height:30px;background:var(--surface)}
+.chip .sw{width:11px;height:11px;border-radius:3px;flex:none}
+.chip:hover{border-color:var(--ink2)}
+.chip.brush{outline:2px solid var(--ink);outline-offset:1px}
+.chip.unused{border-style:dashed;color:var(--ink2)}
+.panel .chips{margin-top:7px}
+
+/* inspector */
+.side{display:grid;gap:12px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}
+.card h2{font-size:12.5px;font-weight:650;color:var(--ink2);margin:0 0 9px;letter-spacing:.01em}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.seg button{border:1px solid var(--edge);border-radius:8px;padding:8px 4px;font-size:13.5px;font-weight:500;background:var(--surface)}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px;align-items:center}
+.hint{font-size:12.5px;color:var(--ink2);margin-top:8px}
+.trow{padding:9px 0;border-top:1px solid var(--line)}
+.trow:first-of-type{border-top:0;padding-top:2px}
+.thead{display:flex;align-items:center;gap:6px;margin-bottom:7px}
+.tname{font-weight:650;font-size:14px;flex:1;text-align:left;padding:2px 4px;border-radius:6px}
+.tname:hover{background:var(--sunk)}
+.tname small{font:11.5px ui-monospace,Menlo,monospace;font-weight:400;color:var(--ink2);margin-left:6px}
+.icn{min-width:28px;height:28px;border-radius:7px;display:grid;place-items:center;border:1px solid transparent;font-size:13px;color:var(--ink2);padding:0 5px}
+.icn:hover{background:var(--sunk);color:var(--ink)}
+.icn[aria-pressed=true]{color:var(--ink)}
+.icn[aria-pressed=false]{opacity:.45}
+.newval{border:1px dashed var(--edge);border-radius:999px;padding:4px 10px;font-size:13px;width:96px;background:transparent}
+.edit{display:grid;gap:8px;background:var(--sunk);border-radius:9px;padding:9px;margin-bottom:8px}
+.edit .row{margin-top:0}
+.x{margin-left:2px;color:var(--ink2);font-size:12px}
+.addtrait{display:flex;gap:6px;margin-top:6px}
+.addtrait input{flex:1}
+.clipthumb{display:inline-grid;gap:1.5px;padding:5px;background:var(--sunk);border-radius:7px;vertical-align:middle}
+.clipthumb i{width:11px;height:11px;border-radius:3px;border:1px solid var(--edge)}
+.cliprow{display:flex;gap:12px;align-items:center}
+.issue{display:flex;gap:8px;align-items:flex-start;font-size:13px;padding:7px 0;border-top:1px solid var(--line)}
+.issue:first-of-type{border-top:0;padding-top:0}
+.dot{width:9px;height:9px;border-radius:50%;margin-top:5px;flex:none}
+.issue p{margin:0;flex:1}
+.matchline{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.matchline .chip[aria-pressed=false]{border-style:dashed;color:var(--ink2)}
+
+/* overlay, toast */
+.ovl{position:fixed;inset:0;background:rgba(0,0,0,.42);z-index:50;display:grid;place-items:center;padding:16px}
+.sheet{background:var(--plane);border-radius:14px;max-width:min(760px,96vw);max-height:88vh;overflow:auto;padding:18px;width:100%}
+.sheet h2{font-size:19px;margin:0 0 6px}
+.sheet p{color:var(--ink2);font-size:14px;margin:0 0 10px}
+.form{display:grid;gap:10px;margin-top:6px}
+.form label{display:flex;gap:10px;align-items:center;font-size:14px}
+.form label>span{min-width:96px}
+textarea{width:100%;min-height:120px;resize:vertical}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:11px;overflow:auto;font-size:12px;max-height:55vh}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--plane);padding:9px 16px;border-radius:999px;font-size:13.5px;z-index:60;max-width:92vw}
+.drop{position:fixed;inset:10px;border:3px dashed var(--ink2);border-radius:16px;background:color-mix(in srgb,var(--plane) 80%,transparent);z-index:70;display:grid;place-items:center;font-size:18px;font-weight:600}
+.example{font-size:12.5px;color:var(--ink2);margin-top:8px}
+</style>
+</head>
+<body>
+<header class="pad">
+  <div class="bar">
+    <h1>Plate layout</h1>
+    <select id="size" class="field" aria-label="Plate size"></select>
+    <input id="name" class="field" placeholder="Experiment name" autocomplete="off" aria-label="Experiment name">
+    <span class="file" id="file"></span>
+    <span class="grow"></span>
+    <span class="tog" role="group" aria-label="View">
+      <button id="vSplit" aria-pressed="true" title="Every well split into one strip per trait">Wells</button>
+      <button id="vPlates" aria-pressed="false" title="One plate per trait, like the Excel plate map">Plate per trait</button>
+    </span>
+    <button class="btn" id="undo" title="Undo (⌘Z)" aria-label="Undo">↶</button>
+    <button class="btn" id="redo" title="Redo (⇧⌘Z)" aria-label="Redo">↷</button>
+    <button class="btn" id="open">Open…</button>
+    <button class="btn key" id="save">Save</button>
+    <span class="menuwrap"><button class="btn" id="more" aria-haspopup="true" aria-label="More">⋯</button></span>
+  </div>
+</header>
+
+<main class="work pad">
+  <section>
+    <div class="readout" id="readout"></div>
+    <div id="stage"></div>
+    <div class="example" id="example"></div>
+  </section>
+  <aside class="side" id="side"></aside>
+</main>
+<input type="file" id="filein" accept=".json,application/json" hidden>
+
+<script>
+// ==== MODEL START ====
+const PlateModel = (() => {
+  const rowName = r => String.fromCharCode(65 + r);
+  const wid = (r, c) => rowName(r) + (c + 1);
+  function parseWell(id) {
+    const m = /^([A-Z])(\d{1,2})$/.exec(String(id).trim().toUpperCase());
+    return m ? [m[1].charCodeAt(0) - 65, Number(m[2]) - 1] : null;
+  }
+  function blankState(rows, cols) {
+    return { rows, cols, name: '', notes: '', status: {}, traits: [], vals: {}, match: [], seq: 1 };
+  }
+  function allWells(S) {
+    const out = [];
+    for (let r = 0; r < S.rows; r++) for (let c = 0; c < S.cols; c++) out.push(wid(r, c));
+    return out;
+  }
+  const inPlate = (S, r, c) => r >= 0 && c >= 0 && r < S.rows && c < S.cols;
+  const statusOf = (S, w) => S.status[w] || 'empty';
+  const valOf = (S, t, w) => (S.vals[t.id] || {})[w];
+  const isNumber = v => v !== '' && v !== null && v !== undefined && isFinite(Number(v));
+
+  // "B2:D4", "E10", or a list of these, as make_plate_map.py reads them
+  function expand(spec, rows, cols) {
+    if (Array.isArray(spec)) return spec.flatMap(s => expand(s, rows, cols));
+    const parts = String(spec).trim().toUpperCase().split(':');
+    if (parts.length > 2) throw new Error('Bad well range: ' + spec);
+    const corners = parts.map(p => {
+      const w = parseWell(p);
+      if (!w) throw new Error('Bad well name in ' + spec);
+      if (w[0] >= rows || w[1] >= cols) throw new Error(p + ' is outside the ' + rows + ' x ' + cols + ' plate');
+      return w;
+    });
+    const a = corners[0], b = corners[corners.length - 1];
+    if (b[0] < a[0] || b[1] < a[1]) throw new Error('Range ' + spec + ' runs backwards');
+    const out = [];
+    for (let r = a[0]; r <= b[0]; r++) for (let c = a[1]; c <= b[1]; c++) out.push(wid(r, c));
+    return out;
+  }
+
+  // the fewest rectangles, greedily, in plate order
+  function ranges(wells, rows, cols) {
+    const set = new Set(wells), used = new Set(), out = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const id = wid(r, c);
+      if (!set.has(id) || used.has(id)) continue;
+      let c2 = c;
+      while (c2 + 1 < cols && set.has(wid(r, c2 + 1)) && !used.has(wid(r, c2 + 1))) c2++;
+      let r2 = r;
+      grow: while (r2 + 1 < rows) {
+        for (let cc = c; cc <= c2; cc++) if (!set.has(wid(r2 + 1, cc)) || used.has(wid(r2 + 1, cc))) break grow;
+        r2++;
+      }
+      for (let rr = r; rr <= r2; rr++) for (let cc = c; cc <= c2; cc++) used.add(wid(rr, cc));
+      out.push(r === r2 && c === c2 ? id : id + ':' + wid(r2, c2));
+    }
+    return out;
+  }
+
+  function slug(s) {
+    return String(s).trim().toLowerCase().replace(/\s*\/\s*/g, '_per_').replace(/%/g, 'pct')
+      .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'trait';
+  }
+  function uniqueKey(S, name, skipId) {
+    const base = slug(name);
+    let key = base, n = 2;
+    while (S.traits.some(t => t.key === key && t.id !== skipId) || key === 'well' || key === 'well_status') key = base + '_' + (n++);
+    return key;
+  }
+  function addTrait(S, name, key) {
+    const t = { id: 't' + (S.seq++), name: String(name).trim(), key: key || uniqueKey(S, name), order: [], show: true };
+    S.traits.push(t);
+    S.vals[t.id] = {};
+    return t;
+  }
+  function removeTrait(S, t) {
+    S.traits = S.traits.filter(x => x.id !== t.id);
+    delete S.vals[t.id];
+    S.match = S.match.filter(id => id !== t.id);
+  }
+  // values in use, then any kept in t.order; numbers sort as numbers
+  function values(S, t) {
+    const seen = [], m = S.vals[t.id] || {};
+    for (const v of t.order || []) if (!seen.includes(v)) seen.push(v);
+    for (const w of allWells(S)) { const v = m[w]; if (v !== undefined && !seen.includes(v)) seen.push(v); }
+    return seen.length && seen.every(isNumber) ? seen.sort((a, b) => Number(a) - Number(b)) : seen;
+  }
+  const numeric = (S, t) => { const vs = values(S, t); return vs.length > 0 && vs.every(isNumber); };
+  // A graded colour scale suits a dose, not a clone or replicate number. Unless the trait says,
+  // numbers get one when they are not simply 1, 2, 3 ...
+  function graded(S, t) {
+    if (t.scale === 'graded') return numeric(S, t);
+    if (t.scale === 'distinct') return false;
+    if (!numeric(S, t)) return false;
+    const vs = values(S, t).map(Number);
+    return !vs.every((v, i) => v === i + 1);
+  }
+  const remember = (t, v) => { t.order = t.order || []; if (!t.order.includes(v)) t.order.push(v); };
+
+  function setStatus(S, wells, st) {
+    for (const w of wells) {
+      if (st === 'empty') { delete S.status[w]; for (const t of S.traits) delete S.vals[t.id][w]; }
+      else S.status[w] = st;
+    }
+  }
+  function assign(S, t, v, wells) {
+    S.vals[t.id] = S.vals[t.id] || {};
+    for (const w of wells) {
+      if (v === null) { delete S.vals[t.id][w]; continue; }
+      S.vals[t.id][w] = v;
+      if (statusOf(S, w) === 'empty') S.status[w] = 'sample';
+    }
+    if (v !== null) remember(t, v);
+  }
+  function dropValue(S, t, v) {
+    t.order = (t.order || []).filter(x => x !== v);
+    for (const w of Object.keys(S.vals[t.id] || {})) if (S.vals[t.id][w] === v) delete S.vals[t.id][w];
+  }
+  function box(wells) {
+    let r1 = Infinity, c1 = Infinity, r2 = -1, c2 = -1;
+    for (const w of wells) { const [r, c] = parseWell(w); r1 = Math.min(r1, r); c1 = Math.min(c1, c); r2 = Math.max(r2, r); c2 = Math.max(c2, c); }
+    if (r2 < 0) return null;
+    const h = r2 - r1 + 1, w = c2 - c1 + 1;
+    return { r1, c1, r2, c2, h, w, full: h * w === new Set(wells).size };
+  }
+  // one value per group of `group` columns (or rows), cycling through the list
+  function series(S, t, list, dir, group, wells) {
+    const b = box(wells);
+    if (!b || !list.length) return;
+    for (const w of wells) {
+      const [r, c] = parseWell(w);
+      const g = Math.floor((dir === 'cols' ? c - b.c1 : r - b.r1) / Math.max(1, group));
+      assign(S, t, list[g % list.length], [w]);
+    }
+    for (const v of list) remember(t, v);
+  }
+
+  // ---- clipboard: cells keep their offset from the block's top-left corner, values by trait key
+  function copyCells(S, wells) {
+    const b = box(wells);
+    if (!b) return null;
+    const cells = wells.map(w => {
+      const [r, c] = parseWell(w), cell = { dr: r - b.r1, dc: c - b.c1, st: statusOf(S, w), v: {} };
+      for (const t of S.traits) { const v = valOf(S, t, w); if (v !== undefined) cell.v[t.key] = v; }
+      return cell;
+    });
+    const names = {}, orders = {};
+    for (const t of S.traits) { names[t.key] = t.name; orders[t.key] = values(S, t); }
+    return { h: b.h, w: b.w, cells, names, orders };
+  }
+  const flipH = k => ({ ...k, cells: k.cells.map(c => ({ ...c, dc: k.w - 1 - c.dc })) });
+  const flipV = k => ({ ...k, cells: k.cells.map(c => ({ ...c, dr: k.h - 1 - c.dr })) });
+  const transpose = k => ({ ...k, h: k.w, w: k.h, cells: k.cells.map(c => ({ ...c, dr: c.dc, dc: c.dr })) });
+
+  function pasteAt(S, k, r0, c0) {
+    for (const key of Object.keys(k.names)) {
+      if (!S.traits.some(t => t.key === key) && k.cells.some(c => c.v[key] !== undefined)) {
+        const t = addTrait(S, k.names[key], key);
+        t.order = (k.orders[key] || []).slice();
+      }
+    }
+    const pasted = [];
+    let dropped = 0;
+    for (const cell of k.cells) {
+      const r = r0 + cell.dr, c = c0 + cell.dc;
+      if (!inPlate(S, r, c)) { dropped++; continue; }
+      const w = wid(r, c);
+      pasted.push(w);
+      if (cell.st === 'empty') { setStatus(S, [w], 'empty'); continue; }
+      S.status[w] = cell.st;
+      for (const t of S.traits) {
+        const v = cell.v[t.key];
+        if (v === undefined) delete S.vals[t.id][w];
+        else { S.vals[t.id][w] = v; remember(t, v); }
+      }
+    }
+    return { pasted, dropped };
+  }
+  // Paste at the top-left of the selection. A rectangular selection that is a whole multiple of
+  // the block, in both directions, is filled by repeating it, as in a spreadsheet.
+  function pasteInto(S, k, target) {
+    const b = box(target);
+    if (!b) return { pasted: [], dropped: 0, copies: 0 };
+    if (b.full && b.h % k.h === 0 && b.w % k.w === 0 && (b.h > k.h || b.w > k.w)) {
+      const pasted = [];
+      let copies = 0;
+      for (let r = b.r1; r <= b.r2; r += k.h) for (let c = b.c1; c <= b.c2; c += k.w) { pasted.push(...pasteAt(S, k, r, c).pasted); copies++; }
+      return { pasted, dropped: 0, copies };
+    }
+    const res = pasteAt(S, k, b.r1, b.c1);
+    return { ...res, copies: 1 };
+  }
+
+  // ---- make_plate_map.py's format, plus an "editor" block that it ignores
+  function exportLayout(S) {
+    const empty = [], ctrl = [];
+    for (const w of allWells(S)) { const s = statusOf(S, w); if (s === 'empty') empty.push(w); else if (s === 'blank') ctrl.push(w); }
+    const out = { plate: { rows: S.rows, cols: S.cols }, well_status: {}, traits: {}, match_traits: [] };
+    if (empty.length) out.well_status.empty = ranges(empty, S.rows, S.cols);
+    if (ctrl.length) out.well_status.medium_control = ranges(ctrl, S.rows, S.cols);
+    for (const t of S.traits) {
+      const by = new Map();
+      for (const w of allWells(S)) {
+        if (statusOf(S, w) === 'empty') continue;     // a blank may carry any trait; it needs only the matched ones
+        const v = valOf(S, t, w);
+        if (v === undefined) continue;
+        if (!by.has(v)) by.set(v, []);
+        by.get(v).push(w);
+      }
+      if (!by.size) continue;
+      out.traits[t.key] = {};
+      for (const v of values(S, t)) if (by.has(v)) out.traits[t.key][v] = ranges(by.get(v), S.rows, S.cols);
+    }
+    out.match_traits = S.traits.filter(t => S.match.includes(t.id) && out.traits[t.key]).map(t => t.key);
+    const names = {}, order = {};
+    for (const t of S.traits) { names[t.key] = t.name; order[t.key] = values(S, t); }
+    const scales = {};
+    for (const t of S.traits) if (t.scale) scales[t.key] = t.scale;
+    out.editor = { name: S.name || '', notes: S.notes || '', trait_names: names, value_order: order,
+                   strips_hidden: S.traits.filter(t => t.show === false).map(t => t.key), colour_scales: scales };
+    return out;
+  }
+  // Wells the file doesn't mark empty or medium_control are samples, as make_plate_map.py reads it.
+  function importLayout(J) {
+    if (!J || typeof J !== 'object' || !J.plate || !(J.plate.rows > 0) || !(J.plate.cols > 0)) throw new Error('Not a layout file: it has no "plate" with rows and cols.');
+    const rows = Number(J.plate.rows), cols = Number(J.plate.cols);
+    if (rows > 26 || cols > 99) throw new Error('Plates up to 26 rows and 99 columns only.');
+    const S = blankState(rows, cols);
+    for (const w of allWells(S)) S.status[w] = 'sample';
+    const ws = J.well_status || {};
+    for (const [st, spec] of Object.entries(ws)) {
+      if (st !== 'empty' && st !== 'medium_control') throw new Error('Unknown well_status ' + st);
+      for (const w of expand(spec, rows, cols)) { if (st === 'empty') delete S.status[w]; else S.status[w] = 'blank'; }
+    }
+    const ed = J.editor || {}, names = ed.trait_names || {}, order = ed.value_order || {}, hidden = ed.strips_hidden || [];
+    for (const [key, assignments] of Object.entries(J.traits || {})) {
+      const t = addTrait(S, names[key] || key.trim(), key);
+      t.show = !hidden.includes(key);
+      if ((ed.colour_scales || {})[key]) t.scale = ed.colour_scales[key];
+      t.order = (order[key] || Object.keys(assignments)).map(String);
+      for (const [v, spec] of Object.entries(assignments)) for (const w of expand(spec, rows, cols)) S.vals[t.id][w] = String(v);
+    }
+    S.match = (J.match_traits || []).map(k => (S.traits.find(t => t.key === k) || {}).id).filter(Boolean);
+    S.name = ed.name || '';
+    S.notes = ed.notes || '';
+    return S;
+  }
+
+  function checks(S) {
+    const issues = [], bad = new Set();
+    const samples = allWells(S).filter(w => statusOf(S, w) === 'sample');
+    const blanks = allWells(S).filter(w => statusOf(S, w) === 'blank');
+    const matched = S.traits.filter(t => S.match.includes(t.id));
+    if (!samples.length) issues.push({ lv: 'warn', msg: 'No sample wells yet. Give a well a value and it becomes a sample.' });
+    if (!S.traits.length && samples.length) issues.push({ lv: 'warn', msg: 'No traits yet. Add what differs between wells: strain, medium, a dose.' });
+    const missing = samples.filter(w => S.traits.some(t => valOf(S, t, w) === undefined));
+    const blankMissing = blanks.filter(w => matched.some(t => valOf(S, t, w) === undefined));
+    for (const w of missing.concat(blankMissing)) bad.add(w);
+    if (missing.length) issues.push({ lv: 'bad', msg: missing.length + ' sample well' + (missing.length > 1 ? 's lack' : ' lacks') + ' a value for some trait.', wells: missing });
+    if (blankMissing.length) issues.push({ lv: 'bad', msg: blankMissing.length + ' blank' + (blankMissing.length > 1 ? 's lack' : ' lacks') + ' a value for a trait the blanks are matched on.', wells: blankMissing });
+    if (blanks.length && matched.length) {
+      const key = w => matched.map(t => String(valOf(S, t, w))).join('|');
+      const bk = new Set(blanks.map(key)), sk = new Set(samples.map(key));
+      const lonelyBlanks = blanks.filter(w => !sk.has(key(w)) && !blankMissing.includes(w));
+      const lonelySamples = samples.filter(w => !bk.has(key(w)) && !missing.includes(w));
+      if (lonelyBlanks.length) issues.push({ lv: 'warn', msg: 'No sample well matches blank ' + lonelyBlanks.join(', ') + '.', wells: lonelyBlanks });
+      if (lonelySamples.length) issues.push({ lv: 'warn', msg: lonelySamples.length + ' sample well' + (lonelySamples.length > 1 ? 's have' : ' has') + ' no matching blank, so the background will come from the well’s own first reads.', wells: lonelySamples });
+    }
+    if (!blanks.length && samples.length) issues.push({ lv: 'warn', msg: 'No medium blanks. The background will come from each well’s own first reads.' });
+    return { issues, bad };
+  }
+
+  return { rowName, wid, parseWell, blankState, allWells, statusOf, valOf, isNumber, expand, ranges, slug, uniqueKey,
+           addTrait, removeTrait, values, numeric, graded, setStatus, assign, dropValue, box, series,
+           copyCells, flipH, flipV, transpose, pasteAt, pasteInto, exportLayout, importLayout, checks };
+})();
+// ==== MODEL END ====
+
+{
+const M = PlateModel;
+const SIZES = [[96, 8, 12], [24, 4, 6], [384, 16, 24], [48, 6, 8], [12, 3, 4], [6, 2, 3]];
+const CATS = ['--c1', '--c2', '--c3', '--c4', '--c5', '--c6', '--c7', '--c8'];
+const LIGHT_TEXT_ON = new Set(['--c4']);        // yellow takes dark text
+const SEQ = ['#84b9f3', '#519ced', '#257de0', '#2370cd', '#1b64be', '#1757ac', '#0f4a96', '#0e3d7e'];
+const DRAFT = 'plateLayoutEditor.draft';
+const $ = s => document.querySelector(s);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+
+let S, sel = new Set(), clip = null, brush = null, last = null, drag = null, preview = null;
+let view = 'split', undoStack = [], redoStack = [], dirty = false, fileHandle = null, fileName = '', isExample = false;
+let editing = null, lastWidth = 0;
+
+/* ---------- history ---------- */
+function change(fn) {
+  undoStack.push(JSON.stringify(S));
+  if (undoStack.length > 80) undoStack.shift();
+  redoStack.length = 0;
+  fn();
+  dirty = true; isExample = false;
+  render();
+}
+function undo() { if (!undoStack.length) return; redoStack.push(JSON.stringify(S)); S = JSON.parse(undoStack.pop()); dirty = true; render(); }
+function redo() { if (!redoStack.length) return; undoStack.push(JSON.stringify(S)); S = JSON.parse(redoStack.pop()); dirty = true; render(); }
+
+/* ---------- colours and text ---------- */
+function colorOf(t, v) {
+  const vs = M.values(S, t), i = vs.indexOf(v);
+  if (i < 0) return null;
+  if (M.graded(S, t) && vs.length > 1) {
+    const step = Math.round(i * (SEQ.length - 1) / (vs.length - 1));
+    return { bg: SEQ[step], fg: step >= 2 ? '#fff' : '#0b0b0b' };
+  }
+  const slot = CATS[i % CATS.length];
+  return { bg: 'var(' + slot + ')', fg: LIGHT_TEXT_ON.has(slot) ? '#0b0b0b' : '#fff' };
+}
+function fit(v, n) {
+  const s = String(v);
+  if (n < 1) return '';
+  if (s.length <= n) return s;
+  if (M.isNumber(s)) { const x = Number(s); if (Math.abs(x) >= 1000) { const k = String(+(x / 1000).toPrecision(3)) + 'k'; if (k.length <= n) return k; } }
+  return n <= 1 ? s[0] : s.slice(0, n - 1) + '…';
+}
+
+/* ---------- geometry ---------- */
+function minCell(mode) {
+  const n = S.rows * S.cols;
+  if (mode === 'split') return n > 96 ? 24 : n > 48 ? 46 : n > 24 ? 54 : 64;
+  return n > 96 ? 17 : n > 48 ? 30 : 40;
+}
+function cellWidth(avail, mode) {
+  const gaps = 3 * S.cols, frame = 22 + 26;
+  return Math.max(minCell(mode), (avail - frame - gaps) / S.cols);
+}
+
+/* ---------- render ---------- */
+function render() {
+  saveDraft();
+  const { issues, bad } = M.checks(S);
+  renderStage(bad);
+  renderReadout();
+  renderSide(issues);
+  renderHeader();
+}
+function renderHeader() {
+  $('#undo').disabled = !undoStack.length;
+  $('#redo').disabled = !redoStack.length;
+  $('#vSplit').setAttribute('aria-pressed', String(view === 'split'));
+  $('#vPlates').setAttribute('aria-pressed', String(view === 'plates'));
+  const f = $('#file');
+  f.textContent = '';
+  if (fileName) { f.append('file '); f.append(el('b', '', fileName)); }
+  if (dirty && (fileName || !isExample)) f.append(el('span', 'dirty', '  • not saved'));
+  $('#example').textContent = isExample ? 'This is an example plate. Change anything and it becomes yours, or start a blank one from ⋯.' : '';
+}
+
+function headers(grid, panelTrait) {
+  grid.appendChild(Object.assign(el('button', 'hd', '◳'), { title: 'All wells' })).dataset.all = '1';
+  for (let c = 0; c < S.cols; c++) grid.appendChild(el('button', 'hd', String(c + 1))).dataset.col = c;
+}
+
+function plateGrid(mode, cw, bad, panelTrait) {
+  const plate = el('div', 'plate ' + mode);
+  const grid = el('div', 'grid');
+  grid.style.gridTemplateColumns = '22px repeat(' + S.cols + ',' + cw.toFixed(1) + 'px)';
+  headers(grid);
+  const shown = S.traits.filter(t => t.show !== false);
+  for (let r = 0; r < S.rows; r++) {
+    grid.appendChild(el('button', 'hd', M.rowName(r))).dataset.row = r;
+    for (let c = 0; c < S.cols; c++) {
+      const w = M.wid(r, c);
+      grid.appendChild(mode === 'split' ? splitWell(w, cw, shown, bad) : panelWell(w, cw, panelTrait, bad));
+    }
+  }
+  plate.appendChild(grid);
+  const sc = el('div', 'scroll');
+  sc.appendChild(plate);
+  return sc;
+}
+
+function splitWell(w, cw, shown, bad) {
+  const st = M.statusOf(S, w), d = el('div', 'w ' + (st === 'empty' ? '' : st));
+  d.dataset.w = w;
+  if (st === 'empty') return mark(d, w, bad);
+  const parts = st === 'blank' ? [{ tag: 'blank' }].concat(shown) : shown;
+  if (!parts.length) return mark(d, w, bad);
+  const stripH = cw / parts.length;
+  const fs = Math.max(7, Math.min(13, cw / 4.6, stripH * 0.78));
+  const chars = Math.floor((cw - 4) / (fs * 0.58));
+  const text = stripH >= 8;
+  for (const t of parts) {
+    const s = el('div', 'strip');
+    s.style.fontSize = fs.toFixed(1) + 'px';
+    if (t.tag) { s.classList.add('tag'); if (text) s.textContent = fit('blank', chars); }
+    else {
+      const v = M.valOf(S, t, w);
+      if (v === undefined) s.classList.add(st === 'blank' && !S.match.includes(t.id) ? 'tag' : 'miss');
+      else { const col = colorOf(t, v); s.style.background = col.bg; s.style.color = col.fg; if (text) s.textContent = fit(v, chars); }
+    }
+    d.appendChild(s);
+  }
+  return mark(d, w, bad);
+}
+
+function panelWell(w, cw, t, bad) {
+  const st = M.statusOf(S, w), d = el('div', 'w ' + (st === 'empty' ? '' : st));
+  d.dataset.w = w;
+  const fs = Math.max(7, Math.min(13, cw / 4.4));
+  const chars = Math.max(1, Math.floor((cw - 4) / (fs * 0.58)));
+  const put = s => { const x = el('div', 'txt', fit(s, chars * 2)); x.style.fontSize = fs.toFixed(1) + 'px'; d.appendChild(x); };
+  if (!t) {                                     // the status plate
+    if (st === 'blank') put('blank');
+    else if (st === 'sample') put('');
+    return mark(d, w, bad);
+  }
+  if (st === 'empty') return mark(d, w, bad);
+  const v = M.valOf(S, t, w);
+  if (v === undefined) { d.classList.add(st === 'blank' && !S.match.includes(t.id) ? 'off' : 'miss'); return mark(d, w, bad); }
+  const col = colorOf(t, v);
+  d.style.background = st === 'blank' ? 'var(--hatch),' + col.bg : col.bg;
+  d.style.color = col.fg;
+  d.style.borderColor = 'transparent';
+  put(v);
+  return mark(d, w, bad);
+}
+
+function mark(d, w, bad) {
+  if (bad.has(w)) d.classList.add('bad');
+  if (sel.has(w)) d.classList.add('sel');
+  if (preview && preview.has(w)) d.classList.add('prev');
+  return d;
+}
+
+function renderStage(bad) {
+  const stage = $('#stage');
+  const avail = stage.clientWidth || 800;
+  lastWidth = avail;
+  stage.textContent = '';
+  if (view === 'split') {
+    const shown = S.traits.filter(t => t.show !== false);
+    const lg = el('div', 'legend');
+    if (shown.length) {
+      const kw = el('span', 'keywell');
+      for (const t of shown) { const i = el('i'); i.style.background = 'var(--sunk)'; kw.appendChild(i); }
+      lg.append(kw, 'Each well, top to bottom:');
+      const order = el('span', 'order');
+      shown.forEach(t => order.appendChild(el('span', '', t.name)));
+      lg.appendChild(order);
+      const hiddenN = S.traits.length - shown.length;
+      if (hiddenN) lg.append(el('span', '', '· ' + hiddenN + ' hidden'));
+    } else lg.textContent = S.traits.length ? 'Every trait is hidden from the wells. Show one with its eye in Traits.' : 'Add a trait on the right, then give wells values.';
+    stage.append(lg, plateGrid('split', cellWidth(avail, 'split'), bad, null));
+  } else {
+    const panels = el('div', 'panels');
+    const minPanel = S.rows * S.cols > 96 ? 560 : S.rows * S.cols > 24 ? 430 : 300;
+    const n = Math.max(1, Math.floor((avail + 14) / (minPanel + 14)));
+    panels.style.gridTemplateColumns = 'repeat(' + n + ',minmax(0,1fr))';
+    const pw = (avail - 14 * (n - 1)) / n;
+    const cw = cellWidth(pw, 'plates');
+    const list = [null].concat(S.traits);
+    for (const t of list) {
+      const p = el('div', 'panel');
+      const h = el('h3', '', t ? t.name : 'Status');
+      if (t) h.appendChild(el('small', '', t.key));
+      p.append(h, plateGrid('plates', cw, bad, t));
+      const chips = el('div', 'chips');
+      if (t) for (const v of M.values(S, t)) chips.appendChild(valueChip(t, v));
+      else for (const [lab, cls] of [['sample', 'sample'], ['blank', 'blank'], ['empty', '']]) {
+        const c = el('span', 'chip'), sw = el('span', 'sw');
+        sw.style.background = cls === 'sample' ? 'var(--sunk)' : cls === 'blank' ? 'var(--hatch),var(--surface)' : 'transparent';
+        sw.style.border = '1px solid var(--edge)';
+        c.append(sw, lab);
+        chips.appendChild(c);
+      }
+      p.appendChild(chips);
+      panels.appendChild(p);
+    }
+    stage.appendChild(panels);
+  }
+}
+
+// selection changes repaint classes only, so dragging stays quick on a 384-well plate
+function paintSelection() {
+  for (const d of document.querySelectorAll('#stage .w')) {
+    const w = d.dataset.w;
+    d.classList.toggle('sel', sel.has(w));
+    d.classList.toggle('prev', !!(preview && preview.has(w)));
+  }
+}
+function selectionChanged() { paintSelection(); renderReadout(); renderSide(M.checks(S).issues); }
+
+function renderReadout() {
+  const r = $('#readout');
+  r.textContent = '';
+  const n = sel.size;
+  const w = n === 1 ? [...sel][0] : n ? null : last;
+  r.appendChild(el('span', 'who', n > 1 ? n + ' wells selected' : w ? w : 'No wells selected'));
+  if (w) {
+    const kv = (k, v) => { const s = el('span', 'kv', k + ' '); s.appendChild(el('i', '', v)); r.appendChild(s); };
+    kv('status', M.statusOf(S, w) === 'blank' ? 'medium blank' : M.statusOf(S, w));
+    for (const t of S.traits) { const v = M.valOf(S, t, w); if (v !== undefined) kv(t.name, v); }
+  } else if (n > 1) {
+    const b = M.box([...sel]);
+    r.appendChild(el('span', 'tip', (b.full ? b.h + ' × ' + b.w + ' block. ' : '') + 'Click a value to give it to all of them. ⌘C copies.'));
+  } else r.appendChild(el('span', 'tip', 'Drag across the plate to select. Click a row letter or column number for the whole line.'));
+}
+
+/* ---------- inspector ---------- */
+function renderSide(issues) {
+  const side = $('#side');
+  side.textContent = '';
+  side.append(selectionCard());
+  if (clip) side.append(clipCard());
+  side.append(traitsCard());
+  const blanks = M.allWells(S).some(w => M.statusOf(S, w) === 'blank');
+  if (blanks && S.traits.length) side.append(blanksCard());
+  side.append(checksCard(issues));
+}
+function card(title) { const c = el('div', 'card'); c.appendChild(el('h2', '', title)); return c; }
+function button(txt, fn, cls, title) { const b = el('button', cls || 'btn sm', txt); b.onclick = fn; if (title) b.title = title; return b; }
+
+function selectionCard() {
+  const c = card(sel.size ? 'Selected wells are' : 'Wells');
+  const seg = el('div', 'seg');
+  const states = [...sel].map(w => M.statusOf(S, w));
+  for (const [st, lab] of [['sample', 'Sample'], ['blank', 'Medium blank'], ['empty', 'Empty']]) {
+    const b = el('button', '', lab);
+    b.setAttribute('aria-pressed', String(sel.size > 0 && states.every(s => s === st)));
+    b.disabled = !sel.size;
+    b.onclick = () => change(() => M.setStatus(S, [...sel], st));
+    seg.appendChild(b);
+  }
+  c.appendChild(seg);
+  const row = el('div', 'row');
+  row.append(button('Copy', doCopy, null, '⌘C'), button('Cut', doCut, null, '⌘X'),
+             button('Paste', doPaste, null, '⌘V'), button('Fill series…', seriesDialog));
+  for (const b of row.children) b.disabled = b.textContent === 'Paste' ? !(clip && (sel.size || last)) : !sel.size;
+  c.appendChild(row);
+  c.appendChild(el('div', 'hint', sel.size ? 'Empty also clears the values. ⌫ does the same.' : 'A new plate is all empty, like a sterile one. Giving a well a value makes it a sample.'));
+  return c;
+}
+
+function clipCard() {
+  const c = card('Copied block');
+  const line = el('div', 'cliprow');
+  const th = el('span', 'clipthumb');
+  th.style.gridTemplateColumns = 'repeat(' + clip.w + ',11px)';
+  const first = Object.keys(clip.names).find(k => clip.cells.some(x => x.v[k] !== undefined));
+  const firstT = first && S.traits.find(t => t.key === first);
+  const at = new Map(clip.cells.map(x => [x.dr + ',' + x.dc, x]));
+  for (let r = 0; r < clip.h; r++) for (let q = 0; q < clip.w; q++) {
+    const x = at.get(r + ',' + q), i = el('i');
+    if (!x) i.style.visibility = 'hidden';
+    else if (x.st === 'blank') i.style.background = 'var(--hatch),var(--surface)';
+    else if (x.st === 'sample') { const v = firstT ? x.v[first] : undefined, col = v !== undefined && firstT ? colorOf(firstT, v) : null; i.style.background = col ? col.bg : 'var(--edge)'; i.style.borderColor = 'transparent'; }
+    th.appendChild(i);
+  }
+  if (clip.h * clip.w > 60) th.style.display = 'none';
+  const txt = el('div');
+  txt.append(el('div', '', clip.h + ' × ' + clip.w + (clip.cells.length < clip.h * clip.w ? ', ' + clip.cells.length + ' wells' : '')));
+  txt.append(el('div', 'hint', 'Select where its top-left well goes and press ⌘V. Select a block twice its size, or more, and it repeats.'));
+  line.append(th, txt);
+  c.appendChild(line);
+  const row = el('div', 'row');
+  row.append(button('Flip ↔', () => { clip = M.flipH(clip); renderSide(M.checks(S).issues); }, null, 'Mirror left to right'),
+             button('Flip ↕', () => { clip = M.flipV(clip); renderSide(M.checks(S).issues); }, null, 'Mirror top to bottom'),
+             button('Transpose', () => { clip = M.transpose(clip); renderSide(M.checks(S).issues); }, null, 'Rows become columns'),
+             button('Forget', () => { clip = null; renderSide(M.checks(S).issues); }));
+  c.appendChild(row);
+  return c;
+}
+
+function valueChip(t, v) {
+  const col = colorOf(t, v), used = M.allWells(S).some(w => M.valOf(S, t, w) === v && M.statusOf(S, w) !== 'empty');
+  const b = el('button', 'chip' + (brush && brush.t === t.id && brush.v === v ? ' brush' : '') + (used ? '' : ' unused'));
+  const sw = el('span', 'sw');
+  sw.style.background = col ? col.bg : 'var(--edge)';
+  b.append(sw, String(v));
+  b.title = sel.size ? 'Give ' + sel.size + ' selected well' + (sel.size > 1 ? 's' : '') + ' this value' : 'Paint this value: drag over wells. Esc stops.';
+  b.onclick = () => {
+    if (sel.size) change(() => M.assign(S, t, v, [...sel]));
+    else { brush = brush && brush.t === t.id && brush.v === v ? null : { t: t.id, v }; render(); }
+  };
+  return b;
+}
+
+function traitsCard() {
+  const c = card('Traits');
+  for (const t of S.traits) c.appendChild(traitRow(t));
+  if (brush) {
+    const t = S.traits.find(x => x.id === brush.t);
+    c.appendChild(el('div', 'hint', 'Painting ' + (t ? t.name : '') + ' = ' + brush.v + '. Drag over wells; Esc or click the value again to stop.'));
+  }
+  const add = el('div', 'addtrait');
+  const inp = el('input', 'field');
+  inp.placeholder = S.traits.length ? 'Add a trait' : 'Add a trait, e.g. strain or aTc (ng/mL)';
+  inp.id = 'newtrait';
+  const go = () => {
+    const n = inp.value.trim();
+    if (!n) return;
+    change(() => { const t = M.addTrait(S, n); if (/^(medium|media|broth)$/i.test(n)) S.match.push(t.id); });
+    setTimeout(() => { const x = $('#newtrait'); if (x) x.focus(); }, 0);
+  };
+  inp.onkeydown = e => { if (e.key === 'Enter') go(); };
+  add.append(inp, button('Add', go));
+  c.appendChild(add);
+  return c;
+}
+
+function traitRow(t) {
+  const row = el('div', 'trow');
+  if (editing === t.id) row.appendChild(traitEditor(t));
+  const head = el('div', 'thead');
+  const nm = el('button', 'tname', t.name);
+  nm.appendChild(el('small', '', t.key));
+  nm.title = 'Rename, reorder or delete';
+  nm.onclick = () => { editing = editing === t.id ? null : t.id; renderSide(M.checks(S).issues); };
+  const eye = el('button', 'icn', '👁');
+  eye.textContent = t.show === false ? '◌' : '●';
+  eye.setAttribute('aria-pressed', String(t.show !== false));
+  eye.title = t.show === false ? 'Hidden from the wells: click to show' : 'Shown as a strip in every well: click to hide';
+  eye.onclick = () => { t.show = t.show === false; dirty = true; render(); };
+  head.append(nm, eye);
+  row.appendChild(head);
+  const chips = el('div', 'chips');
+  for (const v of M.values(S, t)) chips.appendChild(valueChip(t, v));
+  const inp = el('input', 'newval');
+  inp.placeholder = '+ value';
+  inp.setAttribute('aria-label', 'New value of ' + t.name);
+  inp.onkeydown = e => {
+    if (e.key !== 'Enter') return;
+    const v = inp.value.trim();
+    if (!v) return;
+    if (sel.size) change(() => M.assign(S, t, v, [...sel]));
+    else { change(() => { t.order = (t.order || []).concat(t.order && t.order.includes(v) ? [] : [v]); }); brush = { t: t.id, v }; render(); }
+  };
+  chips.appendChild(inp);
+  row.appendChild(chips);
+  if (sel.size && [...sel].some(w => M.valOf(S, t, w) !== undefined)) {
+    const b = button('Clear ' + t.name + ' in the selection', () => change(() => M.assign(S, t, null, [...sel])));
+    b.style.marginTop = '7px';
+    row.appendChild(b);
+  }
+  return row;
+}
+
+function traitEditor(t) {
+  const box = el('div', 'edit');
+  const name = el('input', 'field');
+  name.value = t.name;
+  name.setAttribute('aria-label', 'Trait name');
+  const key = el('div', 'hint', 'Saved as ' + t.key);
+  key.style.marginTop = '0';
+  name.oninput = () => { key.textContent = 'Saved as ' + M.uniqueKey(S, name.value || t.name, t.id); };
+  const idx = S.traits.indexOf(t);
+  const r1 = el('div', 'row');
+  r1.append(button('Rename', () => change(() => { const n = name.value.trim(); if (n) { t.name = n; t.key = M.uniqueKey(S, n, t.id); } editing = null; })),
+            button('↑ Up', () => change(() => { S.traits.splice(idx, 1); S.traits.splice(Math.max(0, idx - 1), 0, t); }), null, 'Strip order in the wells'),
+            button('↓ Down', () => change(() => { S.traits.splice(idx, 1); S.traits.splice(Math.min(S.traits.length, idx + 1), 0, t); })),
+            button('Delete trait', () => { if (confirm('Delete "' + t.name + '" and its values in every well?')) { editing = null; change(() => M.removeTrait(S, t)); } }));
+  const vals = el('div', 'chips');
+  for (const v of M.values(S, t)) {
+    const b = el('button', 'chip', String(v));
+    b.appendChild(el('span', 'x', '✕'));
+    b.title = 'Remove this value from every well';
+    b.onclick = () => change(() => M.dropValue(S, t, v));
+    vals.appendChild(b);
+  }
+  box.append(name, key, r1);
+  if (M.numeric(S, t)) {
+    const r2 = el('div', 'row'), now = M.graded(S, t);
+    r2.append(el('span', 'hint', 'Colours:'));
+    r2.lastChild.style.marginTop = '0';
+    const g = button('Graded, like a dose', () => change(() => { t.scale = 'graded'; }));
+    const d = button('Distinct, like clone numbers', () => change(() => { t.scale = 'distinct'; }));
+    (now ? g : d).classList.add('key');
+    r2.append(g, d);
+    box.appendChild(r2);
+  }
+  if (M.values(S, t).length) { box.appendChild(el('div', 'hint', 'Remove a value:')); box.lastChild.style.marginTop = '0'; box.appendChild(vals); }
+  return box;
+}
+
+function blanksCard() {
+  const c = card('Medium blanks');
+  c.appendChild(el('div', '', 'A blank is the background for the wells that match it on:'));
+  c.lastChild.style.fontSize = '13.5px';
+  const line = el('div', 'matchline');
+  for (const t of S.traits) {
+    const on = S.match.includes(t.id);
+    const b = el('button', 'chip', (on ? '✓ ' : '') + t.name);
+    b.setAttribute('aria-pressed', String(on));
+    b.onclick = () => change(() => { S.match = on ? S.match.filter(x => x !== t.id) : S.match.concat(t.id); });
+    line.appendChild(b);
+  }
+  c.appendChild(line);
+  const names = S.traits.filter(t => S.match.includes(t.id)).map(t => t.name);
+  c.appendChild(el('div', 'hint', names.length ? 'So each blank needs a value of ' + names.join(' and ') + ', and serves the wells with the same. Other traits are optional on a blank.' : 'Nothing ticked: every blank serves every well.'));
+  return c;
+}
+
+function checksCard(issues) {
+  const c = card(issues.length ? 'Before you save' : 'Ready to save');
+  if (!issues.length) c.appendChild(el('div', 'hint', 'Every sample well has a value for every trait, and every blank has a match.'));
+  for (const is of issues) {
+    const d = el('div', 'issue'), dot = el('span', 'dot');
+    dot.style.background = is.lv === 'bad' ? 'var(--bad)' : 'var(--warn)';
+    d.append(dot, el('p', '', is.msg));
+    if (is.wells && is.wells.length) d.appendChild(button('Select', () => { sel = new Set(is.wells); last = is.wells[0]; selectionChanged(); }));
+    c.appendChild(d);
+  }
+  return c;
+}
+
+/* ---------- copy, cut, paste ---------- */
+function doCopy() {
+  if (!sel.size) return;
+  clip = M.copyCells(S, [...sel]);
+  toast('Copied ' + clip.h + ' × ' + clip.w + '. Select where it goes and press ⌘V.');
+  renderSide(M.checks(S).issues);
+}
+function doCut() {
+  if (!sel.size) return;
+  clip = M.copyCells(S, [...sel]);
+  change(() => M.setStatus(S, [...sel], 'empty'));
+  toast('Cut ' + clip.h + ' × ' + clip.w + '.');
+}
+function doPaste() {
+  if (!clip) return;
+  const target = sel.size ? [...sel] : last ? [last] : [];
+  if (!target.length) { toast('Select where the block goes first'); return; }
+  let res;
+  change(() => { res = M.pasteInto(S, clip, target); });
+  sel = new Set(res.pasted);
+  paintSelection(); renderReadout(); renderSide(M.checks(S).issues);
+  toast((res.copies > 1 ? 'Pasted ' + res.copies + ' copies' : 'Pasted') + (res.dropped ? ' — ' + res.dropped + ' wells fell off the plate' : ''));
+}
+
+/* ---------- pointer ---------- */
+const stage = $('#stage');
+function wellAt(x, y) { const e = document.elementFromPoint(x, y); const d = e && e.closest && e.closest('[data-w]'); return d ? d.dataset.w : null; }
+function rect(a, b) { const [r1, c1] = M.parseWell(a), [r2, c2] = M.parseWell(b); const o = []; for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) o.push(M.wid(r, c)); return o; }
+stage.addEventListener('pointerdown', e => {
+  const hd = e.target.closest('.hd');
+  const add = e.shiftKey || e.metaKey || e.ctrlKey || e.pointerType !== 'mouse';
+  if (hd) {
+    let wells = [];
+    if (hd.dataset.all) wells = M.allWells(S);
+    else if (hd.dataset.row !== undefined) for (let c = 0; c < S.cols; c++) wells.push(M.wid(+hd.dataset.row, c));
+    else if (hd.dataset.col !== undefined) for (let r = 0; r < S.rows; r++) wells.push(M.wid(r, +hd.dataset.col));
+    if (!wells.length) return;
+    if (!add) sel = new Set();
+    const all = wells.every(w => sel.has(w));
+    for (const w of wells) all ? sel.delete(w) : sel.add(w);
+    last = wells[0];
+    selectionChanged();
+    return;
+  }
+  const w = wellAt(e.clientX, e.clientY);
+  if (!w) return;
+  e.preventDefault();
+  drag = { from: w, x: e.clientX, y: e.clientY, add, touch: e.pointerType !== 'mouse', moved: false, paint: !!brush, painted: new Set() };
+  if (brush) {
+    const t = S.traits.find(x => x.id === brush.t);
+    if (t) { undoStack.push(JSON.stringify(S)); redoStack.length = 0; M.assign(S, t, brush.v, [w]); drag.painted.add(w); dirty = true; isExample = false; render(); }
+  } else { preview = new Set([w]); paintSelection(); }
+  stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener('pointermove', e => {
+  if (!drag) return;
+  if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) drag.moved = true;
+  const w = wellAt(e.clientX, e.clientY);
+  if (!w) return;
+  if (drag.paint) {
+    if (drag.painted.has(w)) return;
+    const t = S.traits.find(x => x.id === brush.t);
+    if (t) { M.assign(S, t, brush.v, [w]); drag.painted.add(w); render(); }
+    return;
+  }
+  preview = new Set(rect(drag.from, w));
+  paintSelection();
+});
+function endDrag(e) {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  const over = e && wellAt(e.clientX, e.clientY);
+  preview = null;
+  if (d.paint) { render(); return; }
+  const wells = rect(d.from, over || d.from);
+  if (!d.moved && wells.length === 1) {
+    const one = wells[0];
+    if (d.add) sel.has(one) ? sel.delete(one) : sel.add(one);
+    else sel = sel.size === 1 && sel.has(one) ? new Set() : new Set([one]);
+    last = one;
+  } else {
+    if (!d.add) sel = new Set();
+    for (const x of wells) sel.add(x);
+    last = wells[0];
+  }
+  selectionChanged();
+}
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', () => { drag = null; preview = null; paintSelection(); });
+
+/* ---------- dialogs ---------- */
+let ovl = null;
+function overlay(fill) {
+  closeOverlay();
+  ovl = el('div', 'ovl');
+  const sheet = el('div', 'sheet');
+  ovl.appendChild(sheet);
+  ovl.addEventListener('pointerdown', e => { if (e.target === ovl) closeOverlay(); });
+  document.body.appendChild(ovl);
+  fill(sheet);
+}
+function closeOverlay() { if (ovl) { ovl.remove(); ovl = null; } }
+function footer(sheet, ...buttons) { const r = el('div', 'row'); r.style.justifyContent = 'flex-end'; r.style.marginTop = '14px'; r.append(...buttons); sheet.appendChild(r); }
+function toast(msg) { const t = el('div', 'toast', msg); document.body.appendChild(t); setTimeout(() => t.remove(), 2800); }
+
+function seriesDialog() {
+  if (!sel.size) return;
+  if (!S.traits.length) { toast('Add a trait first'); return; }
+  const b = M.box([...sel]);
+  overlay(sheet => {
+    sheet.append(el('h2', '', 'Fill a series'), el('p', '', 'Over the ' + sel.size + ' selected wells, ' + b.h + ' rows × ' + b.w + ' columns.'));
+    const f = el('div', 'form');
+    const tr = el('select', 'field');
+    for (const t of S.traits) { const o = el('option', '', t.name); o.value = t.id; tr.appendChild(o); }
+    const vals = el('input', 'field'); vals.placeholder = '0, 1, 10, 100'; vals.style.flex = '1';
+    const dir = el('select', 'field');
+    dir.append(Object.assign(el('option', '', 'across columns'), { value: 'cols' }), Object.assign(el('option', '', 'down rows'), { value: 'rows' }));
+    if (b.h > b.w) dir.value = 'rows';
+    const grp = el('input', 'field'); grp.type = 'number'; grp.min = '1'; grp.value = '1'; grp.style.width = '80px';
+    const lab = (t, x) => { const l = el('label'); l.append(el('span', '', t), x); return l; };
+    f.append(lab('Trait', tr), lab('Values', vals), lab('Direction', dir), lab('Every', grp));
+    sheet.append(f, el('p', 'hint', '“Every” is how many columns (or rows) share one value: 2 when each condition takes a pair of columns.'));
+    const go = button('Apply', () => {
+      const list = vals.value.split(',').map(s => s.trim()).filter(Boolean);
+      const t = S.traits.find(x => x.id === tr.value);
+      if (!list.length || !t) return;
+      change(() => M.series(S, t, list, dir.value, Math.max(1, Number(grp.value) || 1), [...sel]));
+      closeOverlay();
+    }, 'btn key');
+    footer(sheet, button('Cancel', closeOverlay, 'btn'), go);
+    setTimeout(() => vals.focus(), 30);
+  });
+}
+
+function showJSON() {
+  overlay(sheet => {
+    sheet.append(el('h2', '', 'layout.json'), el('p', '', 'This is what Save writes and make_plate_map.py reads.'));
+    sheet.appendChild(el('pre', '', JSON.stringify(M.exportLayout(S), null, 2)));
+    footer(sheet, button('Copy', async () => { try { await navigator.clipboard.writeText(JSON.stringify(M.exportLayout(S), null, 2)); toast('Copied'); } catch (e) { toast('Select the text and copy it'); } }, 'btn'), button('Close', closeOverlay, 'btn key'));
+  });
+}
+function notesDialog() {
+  overlay(sheet => {
+    sheet.append(el('h2', '', 'Notes'), el('p', '', 'Saved in the file with the layout: what the wells hold, volumes, anything the trait values don’t say.'));
+    const ta = el('textarea', 'field');
+    ta.value = S.notes || '';
+    sheet.appendChild(ta);
+    footer(sheet, button('Cancel', closeOverlay, 'btn'), button('Done', () => { const v = ta.value; closeOverlay(); if (v !== (S.notes || '')) change(() => { S.notes = v; }); }, 'btn key'));
+    setTimeout(() => ta.focus(), 30);
+  });
+}
+
+/* ---------- files ---------- */
+const canPick = 'showSaveFilePicker' in window;
+const fileOptions = { types: [{ description: 'Plate layout', accept: { 'application/json': ['.json'] } }] };
+function text() { return JSON.stringify(M.exportLayout(S), null, 2) + '\n'; }
+async function save(asNew) {
+  S.name = $('#name').value.trim();
+  if (canPick) {
+    try {
+      if (!fileHandle || asNew) fileHandle = await window.showSaveFilePicker({ suggestedName: fileName || 'layout.json', ...fileOptions });
+      const w = await fileHandle.createWritable();
+      await w.write(text());
+      await w.close();
+      fileName = fileHandle.name; dirty = false; renderHeader();
+      toast('Saved to ' + fileName);
+      return;
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  download();
+}
+function download() {
+  const a = el('a');
+  a.href = URL.createObjectURL(new Blob([text()], { type: 'application/json' }));
+  a.download = fileName || 'layout.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  dirty = false; renderHeader();
+  toast('Downloaded ' + a.download + '. Move it into the experiment folder.');
+}
+async function open() {
+  if (dirty && !isExample && !confirm('Open another layout? Changes not saved here will be lost.')) return;
+  if ('showOpenFilePicker' in window) {
+    try {
+      const [h] = await window.showOpenFilePicker(fileOptions);
+      load(await (await h.getFile()).text(), h.name, h);
+    } catch (e) { if (e && e.name !== 'AbortError') toast('Could not open: ' + e.message); }
+    return;
+  }
+  $('#filein').click();
+}
+$('#filein').onchange = async e => { const f = e.target.files[0]; if (f) load(await f.text(), f.name, null); e.target.value = ''; };
+function load(txt, name, handle) {
+  try {
+    const next = M.importLayout(JSON.parse(txt));
+    undoStack.push(JSON.stringify(S)); redoStack.length = 0;
+    S = next; fileHandle = handle; fileName = name; dirty = false; isExample = false;
+    sel = new Set(); clip = clip; brush = null; editing = null; last = null;
+    $('#name').value = S.name || '';
+    syncSize();
+    render();
+    toast('Opened ' + name);
+  } catch (e) { toast('Could not read ' + name + ': ' + e.message); }
+}
+addEventListener('dragover', e => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); if (!$('.drop')) document.body.appendChild(el('div', 'drop', 'Drop a layout.json to open it')); } });
+addEventListener('dragleave', e => { if (e.relatedTarget === null) { const d = $('.drop'); if (d) d.remove(); } });
+addEventListener('drop', async e => { e.preventDefault(); const d = $('.drop'); if (d) d.remove(); const f = e.dataTransfer.files[0]; if (f) load(await f.text(), f.name, null); });
+
+function saveDraft() { try { localStorage.setItem(DRAFT, JSON.stringify({ S, fileName, isExample, view })); } catch (e) {} }
+function readDraft() { try { const t = localStorage.getItem(DRAFT); return t ? JSON.parse(t) : null; } catch (e) { return null; } }
+
+/* ---------- header wiring ---------- */
+const sizeSel = $('#size');
+SIZES.forEach(([n, r, c], i) => {
+  if (i === 2) { const sep = el('option', '', '──────'); sep.disabled = true; sizeSel.appendChild(sep); }
+  const o = el('option', '', n + '-well  (' + r + ' × ' + c + ')');
+  o.value = String(n);
+  sizeSel.appendChild(o);
+});
+function syncSize() { sizeSel.value = String(S.rows * S.cols); }
+sizeSel.onchange = () => {
+  const [n, r, c] = SIZES.find(s => String(s[0]) === sizeSel.value);
+  const used = M.allWells(S).some(w => M.statusOf(S, w) !== 'empty');
+  if (used && !isExample && !confirm('Change to a ' + n + '-well plate? Wells beyond row ' + M.rowName(r - 1) + ' or column ' + c + ' are lost.')) { syncSize(); return; }
+  change(() => {
+    if (isExample) { const keep = { name: S.name }; S = M.blankState(r, c); S.name = keep.name; return; }
+    S.rows = r; S.cols = c;
+    const inside = w => { const p = M.parseWell(w); return p && p[0] < r && p[1] < c; };
+    for (const w of Object.keys(S.status)) if (!inside(w)) delete S.status[w];
+    for (const id of Object.keys(S.vals)) for (const w of Object.keys(S.vals[id])) if (!inside(w)) delete S.vals[id][w];
+  });
+  sel = new Set(); last = null;
+  render();
+};
+$('#name').oninput = () => { S.name = $('#name').value; dirty = true; isExample = false; saveDraft(); renderHeader(); };
+$('#undo').onclick = undo;
+$('#redo').onclick = redo;
+$('#save').onclick = () => save(false);
+$('#open').onclick = open;
+$('#vSplit').onclick = () => { view = 'split'; render(); };
+$('#vPlates').onclick = () => { view = 'plates'; render(); };
+
+let menu = null;
+$('#more').onclick = e => {
+  e.stopPropagation();
+  if (menu) { menu.remove(); menu = null; return; }
+  menu = el('div', 'menu');
+  const mk = (t, fn) => { const b = el('button', '', t); b.onclick = () => { menu.remove(); menu = null; fn(); }; menu.appendChild(b); };
+  if (canPick) mk('Save as…', () => save(true));
+  mk('Download a copy', download);
+  mk('Show the JSON', showJSON);
+  mk('Notes…', notesDialog);
+  menu.appendChild(el('hr'));
+  mk('Select the inner wells', () => { sel = new Set(); for (let r = 1; r < S.rows - 1; r++) for (let c = 1; c < S.cols - 1; c++) sel.add(M.wid(r, c)); last = M.wid(1, 1); selectionChanged(); });
+  mk('Select all wells', () => { sel = new Set(M.allWells(S)); selectionChanged(); });
+  menu.appendChild(el('hr'));
+  mk('New blank plate', () => {
+    if (dirty && !isExample && !confirm('Start a blank plate? Changes not saved here will be lost.')) return;
+    change(() => { S = M.blankState(S.rows, S.cols); });
+    fileHandle = null; fileName = ''; dirty = false; sel = new Set(); last = null; $('#name').value = ''; render();
+  });
+  $('#more').parentElement.appendChild(menu);
+};
+document.addEventListener('pointerdown', e => { if (menu && !menu.contains(e.target) && e.target !== $('#more')) { menu.remove(); menu = null; } });
+
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,textarea,select')) return;
+  const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
+  if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if (mod && k === 'y') { e.preventDefault(); redo(); return; }
+  if (mod && k === 'c' && sel.size) { e.preventDefault(); doCopy(); return; }
+  if (mod && k === 'x' && sel.size) { e.preventDefault(); doCut(); return; }
+  if (mod && k === 'v' && clip) { e.preventDefault(); doPaste(); return; }
+  if (mod && k === 'a') { e.preventDefault(); sel = new Set(M.allWells(S)); selectionChanged(); return; }
+  if (mod && k === 's') { e.preventDefault(); save(e.shiftKey); return; }
+  if (k === 'escape') { if (ovl) closeOverlay(); else if (brush) { brush = null; render(); } else if (sel.size) { sel = new Set(); selectionChanged(); } return; }
+  if ((k === 'backspace' || k === 'delete') && sel.size) { e.preventDefault(); change(() => M.setStatus(S, [...sel], 'empty')); }
+});
+
+new ResizeObserver(() => { if (Math.abs(stage.clientWidth - lastWidth) > 8) render(); }).observe(stage);
+
+/* ---------- start ---------- */
+function example() {
+  // a readthrough-style plate: outer ring empty, five sets of two columns, one dose per set
+  const X = M.blankState(8, 12);
+  const strain = M.addTrait(X, 'reporter'), clone = M.addTrait(X, 'clone'), dose = M.addTrait(X, 'aTc (ng/mL)');
+  const even = [['none', '1'], ['blank', null], ['intact', '1'], ['intact', '2'], ['delta', '1'], ['delta', '2']];
+  const odd = [['delta', '3'], ['delta', '4'], ['tga', '1'], ['tga', '2'], ['tga', '3'], ['tga', '4']];
+  ['0', '1', '10', '100', '0'].forEach((d, s) => {
+    for (let r = 0; r < 6; r++) for (const [col, spec] of [[2 * s + 1, even[r]], [2 * s + 2, odd[r]]]) {
+      const w = M.wid(r + 1, col);
+      if (spec[0] === 'blank') { X.status[w] = 'blank'; M.assign(X, dose, d, [w]); continue; }
+      M.assign(X, strain, spec[0], [w]); M.assign(X, clone, spec[1], [w]); M.assign(X, dose, d, [w]);
+    }
+  });
+  X.match = [dose.id];
+  return X;
+}
+const draft = readDraft();
+if (draft && draft.S && draft.S.rows) { S = draft.S; fileName = draft.fileName || ''; isExample = !!draft.isExample; view = draft.view || 'split'; dirty = !isExample; }
+else { S = example(); isExample = true; }
+if (location.hash === '#plates') view = 'plates';
+$('#name').value = S.name || '';
+syncSize();
+render();
+}
+</script>
+</body>
+</html>
