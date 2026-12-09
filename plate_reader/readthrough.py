@@ -260,7 +260,7 @@ def _status(ok, warn=False):
 
 def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.25, expected_percent=(0.1, 10.0),
                   control_wells=(), measurements=None, reader_file=None, sheet=None, stability_times=None,
-                  od_jump=0.05):
+                  od_jump=0.05, exclude_time_windows=()):
     """Checks that the readthrough number can be trusted. Returns a table of check, status, detail.
 
     FAIL means don't interpret the number until it is explained. WARN means look at it and report it.
@@ -409,6 +409,12 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
                 series = raw_well_series(reader_file, sheet, measurements[channel], well)
                 if series is None:
                     continue
+                if exclude_time_windows:
+                    # The pipeline blanks these reads in every well, so the recheck must too.
+                    values = np.array(series[1], dtype=float)
+                    for start, end in exclude_time_windows:
+                        values[(series[0] >= start) & (series[0] <= end)] = np.nan
+                    series = (series[0], values)
                 entry = wells_table[(wells_table["measurement"] == channel) & (wells_table["well"] == well)].iloc[0]
                 at = np.array([time_h], dtype=float)
                 expected = (window_mean(series[0], series[1], time_h, window_h)[0]

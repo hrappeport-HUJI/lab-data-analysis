@@ -266,3 +266,35 @@ def test_host_green_is_subtracted_only_when_asked():
 def test_host_green_value_cannot_share_a_role():
     with pytest.raises(ValueError, match="already has another role"):
         rt.ReadthroughDesign(**DESIGN, green_autofluorescence="delta")
+
+
+def test_raw_recheck_leaves_out_the_excluded_reads(tmp_path):
+    import reader_background as rb
+    import reader_functions as rf
+
+    controls = write_plate(tmp_path / "run.xlsx", 1.0)
+    # A disturbed read at 20 h in every well, as after a plate is put back in the reader.
+    book = openpyxl.load_workbook(tmp_path / "run.xlsx")
+    sheet = book["Sheet2"]
+    column = None
+    for row in sheet.iter_rows():
+        if row[0].value == "Time [s]":
+            column = next(c.column for c in row[1:] if c.value == 20 * 3600)
+        elif column and isinstance(row[0].value, str) and row[0].value[:1] in "ABC" and row[0].value[1:].isdigit():
+            row[column - 1].value = row[column - 1].value * 1.5
+    book.save(tmp_path / "run.xlsx")
+    window = [[19.9, 20.1]]
+    measurements = {"OD": "OD", "GFP": "GFP", "mScarlet": "mScarlet"}
+    exp = rf.ReaderExperiment(str(tmp_path / "run.xlsx"), str(tmp_path / "map.xlsx"), measurements, reader="plex", sheet_name="Sheet2")
+    rb.blank_time_windows(exp, window)
+    background = rb.compute_background(exp, control_wells=controls, match_traits=["dose"], od_measurement="OD")
+    corrected = rb.apply_background(exp, background)
+    design = rt.ReadthroughDesign(red="mScarlet", green="GFP", od="OD", reporter_trait="plasmid", in_frame="intact", autofluorescence="delta",
+                                  test=["tga"], condition_trait="dose", replicate_trait="rep")
+    samples = [w for w in exp.wells if w not in controls]
+    args = dict(control_wells=controls, measurements=measurements, reader_file=str(tmp_path / "run.xlsx"), sheet="Sheet2",
+                stability_times=[16, 20, 23])
+    without = rt.sanity_checks(exp, corrected, background, design, samples, 20, **args).set_index("check")
+    assert without.loc["Pipeline matches the raw sheet", "status"] == "FAIL"
+    honoured = rt.sanity_checks(exp, corrected, background, design, samples, 20, exclude_time_windows=window, **args).set_index("check")
+    assert honoured.loc["Pipeline matches the raw sheet", "status"] == "PASS"

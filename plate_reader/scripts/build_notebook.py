@@ -1071,7 +1071,7 @@ rt_course.to_csv({name + "_time_course.csv"!r}, index=False)''' + course_out)
 rt_sanity = rt.sanity_checks(
     exp, CORRECTED, background, RT_DESIGN, SAMPLE_WELLS, RT_TIME_H, RT_WINDOW_H, expected_percent=RT_EXPECTED,
     control_wells=[w for w in CONTROL_WELLS if w not in EXCLUDE_WELLS], measurements=MEASUREMENTS, reader_file=READER_FILE, sheet=SHEET,
-    stability_times={stability_code},
+    stability_times={stability_code}, exclude_time_windows=EXCLUDE_TIME_WINDOWS,
 )
 rt_sanity.to_csv({name + "_sanity.csv"!r}, index=False)
 with pd.option_context("display.max_colwidth", None):
