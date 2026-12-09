@@ -41,7 +41,6 @@ import json
 import warnings
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from scanlag.io.matlab_import import ColonyStatus

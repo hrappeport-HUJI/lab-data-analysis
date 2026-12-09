@@ -44,8 +44,9 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from scipy import ndimage as ndi
 from skimage.measure import label as connected_labels, regionprops
-from skimage.morphology import convex_hull_image
 from skimage.registration import phase_cross_correlation
+
+from microscopy.colony import _solidity
 
 
 @dataclass
@@ -259,36 +260,6 @@ def estimate_frame_shift(
     return 0.0, 0.0, err_f, False
 
 
-def estimate_field_shifts(
-    phase_frames: Sequence[np.ndarray],
-    cfg: TrackerConfig | None = None,
-) -> dict[int, tuple[float, float]]:
-    """Estimate per-frame stage shifts ``{frame_idx: (dy, dx)}`` for a stack."""
-    cfg = cfg or TrackerConfig()
-    shifts: dict[int, tuple[float, float]] = {}
-    if len(phase_frames) < 2:
-        return shifts
-    prev_bin, scale = _central_binned(phase_frames[0], cfg.drift_bin)
-    for f in range(1, len(phase_frames)):
-        curr_bin, _ = _central_binned(phase_frames[f], cfg.drift_bin)
-        if curr_bin.shape != prev_bin.shape or float(np.std(prev_bin)) < 1e-6 or float(np.std(curr_bin)) < 1e-6:
-            shifts[f] = (0.0, 0.0)
-        else:
-            shift, err, _ = phase_cross_correlation(
-                prev_bin, curr_bin, upsample_factor=cfg.drift_upsample, normalization=None
-            )
-            dy = float(scale * shift[0])
-            dx = float(scale * shift[1])
-            err_f = float(err) if np.isfinite(err) else 1.0
-            shifts[f] = (
-                (dy, dx)
-                if (err_f <= cfg.drift_max_err and float(np.hypot(dy, dx)) <= cfg.drift_max_jump)
-                else (0.0, 0.0)
-            )
-        prev_bin = curr_bin
-    return shifts
-
-
 def compute_focus_score(phase_image: np.ndarray) -> float:
     """Compute robust background-normalized Laplacian median sharpness."""
     h, w = phase_image.shape[:2]
@@ -439,15 +410,6 @@ def _major_axis_length(mask: np.ndarray) -> float:
     common = float(np.sqrt((yy - xx) ** 2 + 4.0 * yx * yx))
     lam_max = 0.5 * (yy + xx + common)
     return float(4.0 * np.sqrt(max(lam_max, 0.0)))
-
-
-def _solidity(mask: np.ndarray) -> float:
-    area = int(mask.sum())
-    if area == 0:
-        return 1.0
-    if area <= 4:
-        return 1.0
-    return float(area / max(1, int(convex_hull_image(mask).sum())))
 
 
 def compute_notch_ratio(mask: np.ndarray) -> float:

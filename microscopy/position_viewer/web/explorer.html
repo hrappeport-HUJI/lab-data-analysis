@@ -202,7 +202,7 @@ td.name { font-family: var(--sans); font-size: 12px; }
         </span></span>
       </div>
       <div id="cdf-plot"></div>
-      <p class="hint" id="cdf-hint">Fraction of each group's rows whose value is still above x, one curve per group (the "Colour by" choice, split by the second grouping if one is set). Uses every row that passes the filters and has a value, including rows with no Y value and far outliers; rows you removed are left out. n per group is in the legend.</p>
+      <p class="hint" id="cdf-hint">Fraction of each group's rows whose value is still above x, one curve per group (the "Colour by" choice, split by the second grouping if one is set). Uses every row that passes the filters and has a value, including rows with no Y value and far outliers; rows you removed are left out. n per group is in the legend. Each dot is one row: click it to pick it, as in the scatter plot.</p>
     </div>
 
     <div class="tables">
@@ -1124,14 +1124,26 @@ function bootViewer(B, opts = {}) {
     for (let i = 0; i < n; i++) { if (i + 1 < n && v[i + 1] === v[i]) continue; x.push(v[i]); y.push((n - i - 1) / n); }
     return { x, y, n };
   };
+  // One clickable point per row, at the top of the step its value makes: x = value, y = fraction of the group's
+  // rows with a value >= it (always > 0, so it also shows on a log y axis). Tied rows share a point.
+  CDF.points = (rows, col) => {
+    const s = rows.slice().sort((a, b) => a[col] - b[col]), n = s.length, pts = [];
+    for (let i = 0; i < n; i++) {
+      if (i && s[i][col] === s[i - 1][col]) { pts[pts.length - 1].tied++; continue; }
+      pts.push({ r: s[i], x: s[i][col], y: (n - i) / n, tied: 0 });
+    }
+    return pts;
+  };
   CDF.draw = () => {
     if (!CDF.cfg || !CDF.col || !window.Plotly) return;
     document.querySelectorAll("[data-cdf-scale]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.cdfScale === CDF.scale[b.dataset.cdfAxis])));
     const ink = css("--ink"), muted = css("--muted"), line = css("--line"), col = CDF.col, logY = CDF.scale.y === "log", logX = CDF.scale.x === "log";
     const traces = [];
-    let minPos = 1, hiddenX = 0;
+    let minPos = 1, hiddenX = 0, pickedPt = null;
+    const clickHint = autoJumpEl.checked ? "click to focus in viewer" : "click to inspect";
     for (const g of groupsShown()) {
-      const vals = ROWS.filter(r => groupKey(r) === g && passFilters(r) && !state.excluded.has(r.id) && ok(r[col])).map(r => r[col]);
+      const rows = ROWS.filter(r => groupKey(r) === g && passFilters(r) && !state.excluded.has(r.id) && ok(r[col]));
+      const vals = rows.map(r => r[col]);
       const c = CDF.curve(vals); if (!c.n) continue;
       minPos = Math.min(minPos, 1 / c.n);
       const keep = c.y.map((y, i) => (!logY || y > 0) && (!logX || c.x[i] > 0));
@@ -1141,9 +1153,23 @@ function bootViewer(B, opts = {}) {
         type: "scatter", mode: "lines", line: { shape: "hv", color: st.color, dash: st.dash, width: 2 },
         name: `${g} (${c.n})`, legendgroup: g,
         x: c.x.filter((_, i) => keep[i]), y: c.y.filter((_, i) => keep[i]),
-        hovertemplate: `<b>${g}</b><br>${short(col)} %{x:.4g}<br>above: %{y:.3g}<extra></extra>`,
+        hoverinfo: "skip",
       });
+      const pts = CDF.points(rows, col).filter(p => !logX || p.x > 0);
+      traces.push({
+        type: "scatter", mode: "markers", legendgroup: g, showlegend: false,
+        marker: { color: st.color, size: 6, opacity: .75, line: { color: css("--panel"), width: .5 } },
+        x: pts.map(p => p.x), y: pts.map(p => p.y), customdata: pts.map(p => p.r.i),
+        hovertext: pts.map(p => `<b>${label(p.r)}</b><br>${short(col)} ${fmt(p.x)}<br>at or above: ${fmt(p.y)}`
+          + (p.tied ? `<br>+${p.tied} more with the same value` : "") + `<br><i>${clickHint}</i>`),
+        hoverinfo: "text",
+      });
+      if (picked && rows.includes(picked)) pickedPt = pts.find(p => p.x === picked[col]) || null;
     }
+    if (pickedPt) traces.push({
+      type: "scatter", mode: "markers", x: [pickedPt.x], y: [pickedPt.y], hoverinfo: "skip", showlegend: false,
+      marker: { size: 18, color: "rgba(0,0,0,0)", line: { color: css("--accent"), width: 3 } },
+    });
     const yLabel = CDF.cfg.y_label || `Fraction with ${short(col)} above x`;
     const axis = { gridcolor: line, linecolor: muted, showline: true, zeroline: false, ticks: "outside", tickcolor: muted, exponentformat: "power" };
     const layout = {
@@ -1157,6 +1183,13 @@ function bootViewer(B, opts = {}) {
     Plotly.react("cdf-plot", traces, layout, {
       responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
       toImageButtonOptions: { format: "svg", filename: `one_minus_cdf_${col}` },
+    });
+    const el = document.getElementById("cdf-plot");
+    if (typeof el.removeAllListeners === "function") el.removeAllListeners("plotly_click");
+    el.on("plotly_click", ev => {
+      const p = ev.points && ev.points[0];
+      if (!p || p.customdata == null) return;
+      showPick(ROWS[p.customdata], true, false);
     });
     const hint = document.getElementById("cdf-hint"); hint.dataset.base = hint.dataset.base || hint.textContent;
     hint.textContent = hint.dataset.base + (hiddenX ? ` ${hiddenX} value${hiddenX > 1 ? "s" : ""} at or below 0 cannot be drawn on the log x axis (still counted).` : "");

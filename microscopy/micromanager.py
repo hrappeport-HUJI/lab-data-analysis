@@ -48,6 +48,13 @@ def read_position(metadata_path, *, z_slice=None):
             "wall_time": entry.get("Time", ""),
             "pixel_size_um": entry.get("PixelSizeUm", ""),
         }
+        for key_src, col_dst in (("XPositionUm", "x_um"), ("YPositionUm", "y_um")):
+            val = entry.get(key_src)
+            if val is not None and val != "":
+                try:
+                    row[col_dst] = float(val)
+                except (TypeError, ValueError):
+                    pass
         for name, value in entry.items():
             m = LEVEL_KEY.match(name)
             if m:
@@ -58,6 +65,28 @@ def read_position(metadata_path, *, z_slice=None):
     if z_slice is not None and z_slice not in slices:
         raise ValueError(f"Requested Z slice {z_slice} missing in {metadata_path}")
     return rows
+
+
+def _overlapping_positions(rows, min_separation_um=100.0):
+    """Find distinct positions whose stage coordinates are closer than ``min_separation_um``."""
+    coords = {}
+    for r in rows:
+        x, y = r.get("x_um"), r.get("y_um")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            coords.setdefault(r["field"], []).append((float(x), float(y)))
+    medians = []
+    for field, pts in sorted(coords.items(), key=lambda kv: int(kv[0])):
+        xs = sorted(p[0] for p in pts)
+        ys = sorted(p[1] for p in pts)
+        medians.append((field, xs[len(xs) // 2], ys[len(ys) // 2]))
+    overlaps = []
+    for i, (f1, x1, y1) in enumerate(medians):
+        for f2, x2, y2 in medians[i + 1 :]:
+            dist = ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5
+            if dist < min_separation_um:
+                overlaps.append({"a": f1, "b": f2, "distance_um": round(dist, 1)})
+    overlaps.sort(key=lambda o: o["distance_um"])
+    return overlaps
 
 
 def build_table(acquisition, output, *, z_slice=None):
@@ -89,4 +118,5 @@ def build_table(acquisition, output, *, z_slice=None):
         "channels": {c: sum(r["channel"] == c for r in rows) for c in channels},
         "frames_per_position": max(r["frame"] for r in rows) + 1,
         "exposure_ms": sorted({r["exposure_ms"] for r in rows}),
+        "overlapping_positions": _overlapping_positions(rows),
     }

@@ -25,7 +25,7 @@ import tifffile
 
 from scanlag.io.matlab_import import ColonyStatus, MatlabPlate, load_plate
 from scanlag.store import ResultsStore
-from scanlag.testset.regenerate import LegacyReplay, check_parity, read_rgb
+from scanlag.testset.regenerate import LegacyReplay, check_parity
 
 IGNORE = np.iinfo(np.uint16).max
 ROI_SUFFIX = re.compile(r"_\d+\.tiff?$")

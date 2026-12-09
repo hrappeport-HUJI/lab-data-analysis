@@ -79,6 +79,14 @@ CSV_METRIC_SPECS = {
     "f0_refractility0": {"label": "Initial refractility", "short": "refractility", "scale": "linear"},
     "f0_baseline_yfp_net": {"label": "Initial YFP (net ADU)", "short": "initial YFP", "scale": "log", "zone": 100},
     "f0_doublet_score": {"label": "Doublet score", "short": "doublet score", "scale": "linear"},
+    "max_length_px": {"label": "Max cell length (px)", "short": "max length", "scale": "linear"},
+    "filament_duration_h": {"label": "Filament duration (h)", "short": "filament duration", "scale": "linear"},
+    "elongation_rate_per_h": {"label": "Elongation rate (/h)", "short": "elongation rate", "scale": "linear"},
+    "septum_prom": {"label": "Septum prominence", "short": "septum prom", "scale": "linear"},
+    "septum_peak": {"label": "Septum peak (depth units)", "short": "septum peak", "scale": "linear"},
+    "own_snr": {"label": "Cell phase SNR", "short": "cell SNR", "scale": "linear"},
+    "loc_fg_bright": {"label": "Local bright-foreground fraction", "short": "local bright frac", "scale": "linear"},
+    "frames_long": {"label": "Frames above filament length", "short": "frames long", "scale": "linear"},
 }
 
 CSV_SKIP_COLUMNS = {
@@ -718,7 +726,51 @@ def build_explorer_bundle(
     non_excluded_types = [t for t in ftype_vals if t != "excluded"] or ftype_vals
     non_excluded_outcomes = [o for o in outcome_vals if o != "exclusion"] or outcome_vals
 
+    is_filament = any(
+        isinstance(t, dict) and t.get("preset") == "filament_tracks"
+        for t in tracking_by_pos.values()
+    )
+
     views = []
+    if is_filament and "max_length_px" in columns and "filament_duration_h" in columns:
+        views.append({
+            "name": "Filament length vs duration",
+            "x": "filament_duration_h",
+            "x_scale": "linear",
+            "y": "max_length_px",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "filters": {
+                **({"outcome": non_excluded_outcomes} if "outcome" in filters else {}),
+            },
+            "band": True,
+            "outliers": True,
+        })
+    if is_filament and "max_length_px" in columns and "septum_prom" in columns:
+        views.append({
+            "name": "Septum prominence vs max length",
+            "x": "septum_prom",
+            "x_scale": "linear",
+            "y": "max_length_px",
+            "y_scale": "linear",
+            "color_by": "outcome",
+            "band": False,
+            "outliers": True,
+        })
+    if is_filament and "max_length_px" in columns and "elongation_rate_per_h" in columns:
+        views.append({
+            "name": "Elongation rate vs max length",
+            "x": "elongation_rate_per_h",
+            "x_scale": "linear",
+            "y": "max_length_px",
+            "y_scale": "linear",
+            "color_by": default_color,
+            "filters": {
+                **({"outcome": non_excluded_outcomes} if "outcome" in filters else {}),
+            },
+            "band": True,
+            "outliers": True,
+        })
     if "pi_0" in columns and "lag_h" in columns:
         views.append({
             "name": "Initial PI vs lag",
@@ -798,10 +850,18 @@ def build_explorer_bundle(
             "trend": False,
         })
 
-    hover_cols = [c for c in ("condition", "strain", "position", "outcome", "founder_type", "lag_h", "pi_0", "pi_max") if c in columns]
+    hover_cols = [
+        c for c in (
+            ("condition", "strain", "position", "outcome", "max_length_px", "filament_duration_h", "septum_prom")
+            if is_filament
+            else ("condition", "strain", "position", "outcome", "founder_type", "lag_h", "pi_0", "pi_max")
+        )
+        if c in columns
+    ]
     hollow_vals = [v for v in outcome_vals if v != "division"]
 
-    subtitle_parts = [f"{n} founders across {len(pos_vals)} position{'s' if len(pos_vals) != 1 else ''}"]
+    unit_name = "tracks" if is_filament else "founders"
+    subtitle_parts = [f"{n} {unit_name} across {len(pos_vals)} position{'s' if len(pos_vals) != 1 else ''}"]
     if len(strain_vals) > 1:
         subtitle_parts.append(f"{len(strain_vals)} strains")
     if csv_matched:
@@ -812,7 +872,10 @@ def build_explorer_bundle(
     data = {k: [r.get(k) for r in rows] for k in data_keys}
     ids = [r["id"] for r in rows]
 
-    cdf_col = "lag_h" if "lag_h" in columns else (num_keys[0] if num_keys else None)
+    if is_filament:
+        cdf_col = next((c for c in ("max_length_px", "filament_duration_h", "event_h") if c in columns), num_keys[0] if num_keys else None)
+    else:
+        cdf_col = "lag_h" if "lag_h" in columns else (num_keys[0] if num_keys else None)
     features = {"position_bridge": {"enabled": True}}
     if cdf_col is not None:
         features["cdf"] = {

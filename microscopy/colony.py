@@ -39,7 +39,9 @@ def _solidity(mask):
     from skimage.morphology import convex_hull_image
 
     area = int(mask.sum())
-    return area / max(1, int(convex_hull_image(mask).sum()))
+    if area <= 4:
+        return 1.0
+    return float(area / max(1, int(convex_hull_image(mask).sum())))
 
 
 def _centroids(labels):

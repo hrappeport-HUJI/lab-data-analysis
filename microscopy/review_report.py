@@ -22,6 +22,7 @@ import sys
 
 from .events import summarize
 from .position_viewer._format import component, natural_key
+from .position_viewer.explorer import _time_at
 from .position_viewer.review_store import StandaloneReviewStore, apply_standalone_review
 from .review import materialize
 from .storage import Project
@@ -47,22 +48,6 @@ def _canon(decision, pi_status=None):
     if key == "no_division" and str(pi_status or "").strip() == "probably_dead":
         return "pi_positive_death"
     return key
-
-
-def _time_at(times, frame_idx):
-    if frame_idx is None or times is None:
-        return None
-    try:
-        idx = int(frame_idx)
-    except (TypeError, ValueError):
-        return None
-    if isinstance(times, list) and 0 <= idx < len(times):
-        val = times[idx]
-        return float(val) if val is not None else None
-    if isinstance(times, dict):
-        val = times.get(str(idx), times.get(idx))
-        return float(val) if val is not None else None
-    return None
 
 
 def _collect_from_project(project_dir, run_id=None):

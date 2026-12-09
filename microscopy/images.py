@@ -1,7 +1,6 @@
 """Validated raw-image access shared by algorithms and the viewer."""
 
 from functools import lru_cache
-from pathlib import Path
 import numpy as np
 import tifffile
 from scipy import ndimage

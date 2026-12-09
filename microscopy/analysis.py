@@ -1,9 +1,7 @@
 """Frozen result snapshots, founder summaries, descriptive plots, planned tests."""
 
-from pathlib import Path
 from itertools import combinations
 from math import comb
-import json
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata, spearmanr

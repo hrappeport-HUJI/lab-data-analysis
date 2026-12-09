@@ -18,10 +18,12 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import os
+import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Concatenate, Iterator, Mapping, ParamSpec, Sequence, TypeVar
@@ -384,6 +386,29 @@ def _with_gpu_session(
     return run
 
 
+def _ensure_writable_numba_cache() -> Path:
+    """Guarantee a writable NUMBA_CACHE_DIR before importing Omnipose/Numba.
+
+    Shared read-only GPU environments on Windows can stall for minutes when Numba
+    attempts to compile and cache kernels next to site-packages.
+    """
+    existing = os.environ.get("NUMBA_CACHE_DIR", "").strip()
+    if existing:
+        cand = Path(existing)
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / f".probe_{os.getpid()}"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
+            return cand
+        except OSError:
+            pass
+    fallback = Path(tempfile.gettempdir()) / "lab_microscopy_numba_cache"
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.environ["NUMBA_CACHE_DIR"] = str(fallback)
+    return fallback
+
+
 class FastOmniposeRunner:
     """GPU Stop-on-Event Packed Active-ROI Omnipose + Online FounderTracker."""
 
@@ -442,6 +467,7 @@ class FastOmniposeRunner:
         if self._model is not None:
             return 0.0
         t0 = time.perf_counter()
+        _ensure_writable_numba_cache()
         import torch
         from cellpose_omni import models, transforms
         import omnipose.core
