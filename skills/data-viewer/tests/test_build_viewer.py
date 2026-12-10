@@ -419,3 +419,15 @@ def test_observables_in_the_browser(tmp_path):
     assert got["chips"] == ["last", "Aw", "Ax", "rise2", "growth", "amax2", "dep"]
     assert got["saved"] == got["chips"] and got["viewCarries"] == got["chips"]
     assert got["awGone"] and got["drawnPerRow"] == 40
+
+
+def test_a_blank_category_is_a_value_of_its_own(tmp_path):
+    # A row with no value in a filtered or colour column passed no filter, so it vanished from every plot.
+    df, spec = toy()
+    df.loc[[7, 8], "grp"] = None
+    b = bv.bundle(df, spec)
+    assert b["data"]["grp"][7] == bv.NO_VALUE
+    assert b["spec"]["columns"]["grp"]["order"][-1] == bv.NO_VALUE
+    bv.write_viewer(df, spec, tmp_path / "v.html")
+    back, _ = bv.read_viewer_data(tmp_path / "v.html")
+    assert back.grp[[7, 8]].isna().all() and back.grp[0] == "a"

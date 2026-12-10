@@ -39,7 +39,7 @@ Options of `write_viewer`:
 
 Groups: rows are grouped by the "Colour by" category, and optionally split by a second one ("Then split by"), so day × condition gives four groups. The split groups differ by shade of their colour, by style (marker, line dash, bar pattern), or by a colour each; every plot, table, module and statistic uses the combined groups. Set defaults with `split_by` and `split_style` in the spec or a view.
 
-Writing the spec: start from the questions the person asked. Give each preset view a name that says what it answers ("Initial PI vs lag"), set `hollow_when`/`ring_when` for censored or estimated rows, write `missing` for every column that can be blank, and put the operational definitions in `notes`. Leave out columns nobody will plot or filter on.
+Writing the spec: start from the questions the person asked. Give each preset view a name that says what it answers ("Initial PI vs lag"), set `hollow_when`/`ring_when` for censored or estimated rows, write `missing` for every column that can be blank (a blank category shows as its own value, `(no value)`, in filters and colour groups, so those rows stay on the plot), and put the operational definitions in `notes`. Leave out columns nobody will plot or filter on.
 
 Reading a page back: `read_viewer_data(path)` returns `(DataFrame, spec)`; `python build_viewer.py dump page.html out.csv` writes the table.
 

@@ -279,6 +279,9 @@ def _num(v):
     return float(f"{float(v):.4g}")
 
 
+NO_VALUE = "(no value)"
+
+
 def bundle(df, spec):
     """The page's data: {spec, ids, data: {column: [values]}, n}. Column-wise keeps it small and fast."""
     check_spec(df, spec)
@@ -289,9 +292,12 @@ def bundle(df, spec):
         if meta.get("kind", "number") == "number":
             data[name] = [_num(v) for v in pd.to_numeric(s, errors="coerce")]
         else:
-            data[name] = [None if pd.isna(v) else str(v) for v in s]
-            seen = {v for v in data[name] if v is not None}
-            meta["order"] = [str(v) for v in meta.get("order", [])] + sorted(seen - {str(v) for v in meta.get("order", [])})
+            # A blank category gets a value of its own: a row without one would pass no filter and join
+            # no colour group, so it would silently vanish from every plot.
+            data[name] = [NO_VALUE if pd.isna(v) else str(v) for v in s]
+            seen = set(data[name])
+            order = [str(v) for v in meta.get("order", [])]
+            meta["order"] = order + sorted(seen - set(order) - {NO_VALUE}) + ([NO_VALUE] if NO_VALUE in seen and NO_VALUE not in order else [])
     ids = [str(v) for v in df[spec["id"]]] if spec.get("id") else [str(i) for i in range(len(df))]
     return {"spec": spec, "ids": ids, "data": data, "n": len(df)}
 
@@ -305,7 +311,8 @@ def agent_guide(b, data_note):
         f"Title: {s.get('title', '')}. {s.get('subtitle', '')}".strip(),
         f"Rows: {b['n']}, each one {s.get('row_meaning', 'record')}. Row id column: {s.get('id') or '(row number)'}.",
         f"Data: {data_note}",
-        "  Shape: {spec, ids: [row ids], data: {column: [one value per row]}, n}. null = missing.",
+        "  Shape: {spec, ids: [row ids], data: {column: [one value per row]}, n}. null = missing number; "
+        f"a category with no value is the string {NO_VALUE!r}.",
         "  From Python: build_viewer.read_viewer_data(path) returns (DataFrame, spec).",
         "Columns:",
     ]
@@ -415,6 +422,9 @@ def read_viewer_data(path):
             return read_viewer_data(side)
     b = json.loads(raw)
     df = pd.DataFrame(b["data"])
+    for name, meta in b["spec"].get("columns", {}).items():   # the page's label for a blank category is a blank again
+        if meta.get("kind", "number") != "number" and name in df:
+            df[name] = df[name].where(df[name] != NO_VALUE, None)
     df.insert(0, "_id", b["ids"])
     return df, b["spec"]
 
