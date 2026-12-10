@@ -307,6 +307,9 @@ def sanity_checks(exp, corrected, background, design, wells, time_h, window_h=0.
             f"Not used: {unused}." if unused else f"All {len(background.controls)} controls passed the contamination check.")
     else:
         add("Medium controls clean", "WARN", "This plate has no medium controls.")
+    if len(background.controls):   # a control that failed its check says nothing about how flat the blank stays
+        clean = set(background.controls.loc[background.controls["used"], "well"])
+        control_wells = [w for w in control_wells if w in clean]
     for channel in [c for c in (design.od, design.green, design.red) if c]:
         residual = [window_mean(exp.data[(corrected[channel], "time")], exp.data[(corrected[channel], w)], time_h, window_h)[0] for w in control_wells]
         residual = [abs(v) for v in residual if np.isfinite(v)]

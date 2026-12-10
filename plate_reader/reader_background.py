@@ -436,7 +436,18 @@ def compute_background(exp, control_wells=None, match_traits=(), od_measurement=
             elif well in excluded:
                 row.update(method="excluded")
             elif well in dropped:
+                # Not a blank for any well, but still worth seeing (a contaminated control is a result).
+                # It is drawn against the clean controls of its medium, or else against its own start.
                 row.update(method="control_not_used")
+                row["flags"].append("control_not_used")
+                match = constants[(constants["measurement"] == m) & (constants["match"] == key)]
+                if len(match):
+                    row["background"] = float(match["background"].iloc[0])
+                    if breaks:
+                        by_segment = dict(zip(match["segment"], match["background"]))
+                        row["background_segments"] = [float(by_segment.get(i, np.nan)) for i in range(len(spans))]
+                elif not breaks and np.isfinite(start["start"]):
+                    row["background"] = start["start"]
             elif traits and any(not part for part in key.split("|")):
                 row.update(method="unresolved")
                 if well not in no_trait:
@@ -560,7 +571,8 @@ def apply_background(exp, result, offset=None, suffix="_bg"):
     """Add a background-subtracted copy of each channel to ``exp.data``; raw data stay as they are.
 
     ``offset`` is {channel: value}, added after subtraction, and defaults to 0.
-    Controls that were not used and unmeasured wells come out as NaN.
+    Unmeasured wells come out as NaN. A control that was not used is subtracted like the wells of its
+    medium, or by its own start when its medium has no clean control, so that it can still be looked at.
     Returns {channel: corrected channel name}.
     """
     if result.unresolved:

@@ -86,7 +86,23 @@ def test_contaminated_control_is_dropped_and_clean_one_sets_the_constant():
     corrected = rb.apply_background(exp, result)
     assert corrected == {"OD": "OD_bg"}
     assert exp.data[("OD_bg", "A1")] == pytest.approx(exp.data[("OD", "A1")] - clean.mean())
-    assert np.isnan(exp.data[("OD_bg", "A3")]).all()
+    # the contaminated control is no one's blank, but it is drawn against the clean one so it can be looked at
+    assert exp.data[("OD_bg", "A3")] == pytest.approx(exp.data[("OD", "A3")] - clean.mean())
+    assert "control_not_used" in result.wells.set_index("well").loc["A3", "flags"]
+
+
+def test_a_dropped_control_with_no_clean_one_in_its_medium_is_drawn_against_its_own_start():
+    # Cell-free indicator wells that turned out to grow: their medium has no other control.
+    odd = growing(0.112, seed=4)
+    exp = FakeExperiment({"OD": {"A1": growing(), "A2": flat(0.0890), "A3": odd}},
+                         traits={"medium": {"A1": "lb", "A2": "lb", "A3": "lb_phenol_red"}})
+    result = rb.compute_background(exp, control_wells=["A2", "A3"], match_traits=["medium"])
+    assert not result.unresolved
+    rb.apply_background(exp, result)
+    row = result.wells.set_index("well").loc["A3"]
+    assert row["method"] == "control_not_used"
+    assert row["background"] == pytest.approx(np.median(odd[:5]))
+    assert np.isfinite(exp.data[("OD_bg", "A3")]).all()
 
 
 def test_control_constant_skips_each_controls_jump():
