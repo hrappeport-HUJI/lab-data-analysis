@@ -174,7 +174,8 @@ def main() -> None:
     out.write_table(stats, "summary.csv")
     for r in stats.itertuples():  # control: is appearance time partly growth rate?
         print(f"control, {r.condition}: appearance vs radial growth rate, Spearman rho {r.appearance_vs_growth_rho:+.2f} "
-              f"(p {r.appearance_vs_growth_p:.1g}, n {r.appearance_vs_growth_n})")
+              f"(p {r.appearance_vs_growth_p:.1g}, n {r.appearance_vs_growth_n}); extrapolated lag vs growth rate, "
+              f"rho {r.extrapolated_lag_vs_growth_rho:+.2f} (n {r.extrapolated_lag_vs_growth_n})")
     out.write_json(settings(cfg, layout), "settings.json")  # with the layout used
 
     frame_step = data.tracks.groupby("scanner").time_min.apply(lambda t: pd.Series(t.unique()).sort_values().diff().median())
@@ -183,6 +184,9 @@ def main() -> None:
     print(f"time bin width {time_bin:g} min" if time_bin else "time bin width auto")
     figures = [histograms(data.colonies, data.conditions, "appearance_min", "Appearance time",
                           "appearance time (min)", "min", width=time_bin)]
+    figures.append(histograms(data.colonies, data.conditions, "extrapolated_lag_min",
+                              f"Extrapolated lag (sqrt(area) fit over frames {cfg.fit_first}-{cfg.fit_last} traced back to zero)",
+                              "extrapolated lag (min)", "min", width=time_bin))
     if args.growth in ("radial", "both"):
         figures.append(histograms(data.colonies, data.conditions, "radial_growth_sqrtpx_per_h",
                                   f"Radial growth rate (sqrt(area) fit over frames {cfg.fit_first}-{cfg.fit_last} "
@@ -196,7 +200,8 @@ def main() -> None:
     write_html(figures, page, f"ScanLag {results.name}")
     if not args.no_open:
         webbrowser.open(page.as_uri())
-    print(stats[["condition", "n_plates", "n_colonies", "appearance_min_median", "radial_growth_sqrtpx_per_h_median",
+    print(stats[["condition", "n_plates", "n_colonies", "appearance_min_median", "extrapolated_lag_min_median",
+                 "radial_growth_sqrtpx_per_h_median",
                  "doubling_time_min_median"]].round(3).to_string(index=False))
     print(f"written to {out.root}")
 

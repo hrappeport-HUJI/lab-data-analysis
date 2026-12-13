@@ -122,7 +122,7 @@ Report the number of tiles per category, and offer to open them for correction (
 python CODE/scripts/scanlag_analysis.py RESULTS --growth both --no-open
 ```
 
-It reads `RESULTS/conditions.csv` and writes `RESULTS/analysis/`: `histograms.html` (appearance time, radial growth rate and doubling time per condition), `summary.csv` per condition, and per-condition colony tables. Defaults: radial growth is the slope of sqrt(area) over each colony's first 12 frames, stopping at its first merge; doubling time is 20 → 80 px. Change them only if the experimenter asks (`--fit-frames`, `--doubling-range`, `--merged-growth split`).
+It reads `RESULTS/conditions.csv` and writes `RESULTS/analysis/`: `histograms.html` (appearance time, extrapolated lag, radial growth rate and doubling time per condition), `summary.csv` per condition, and per-condition colony tables. Defaults: radial growth is the slope of sqrt(area) over each colony's first 12 frames, stopping at its first merge; doubling time is 20 → 80 px. Change them only if the experimenter asks (`--fit-frames`, `--doubling-range`, `--merged-growth split`).
 
 Before reporting, check:
 
@@ -130,6 +130,7 @@ Before reporting, check:
 - How many included colonies per condition have no growth rate or doubling time (NaN in `analysis/<condition>/colonies.csv`), and why: mostly merges before enough frames, or never reaching 80 px. If a condition loses many more than the others, its growth histogram is biased, so say so.
 - Appearance times start after time zero plus the first scans, and conditions differ in the direction the experimenter expects or the difference is pointed out.
 - **The appearance-vs-growth control** (printed per condition, and `appearance_vs_growth_rho`, `_p`, `_n` in `analysis/summary.csv`). Appearance time is the first scan in which a colony is detected (a blob of about 10 px), not the end of its lag: on the developers' pilot, colonies were first seen at about 12 px, 1.5-2 h after the start back-extrapolated from their own growth, and the delay is shorter for fast growers. A clearly negative Spearman rho means appearance times partly reflect growth rate, so a difference in appearance between conditions can be a difference in growth rate; say so whenever conditions differ in both. Compare with the per-plate values in `qc/qc.csv` (`lag_growth_rho`): a pooled rho much stronger than the per-plate ones comes partly from differences between plates (pilot: -0.29 pooled, -0.09 to -0.18 per plate).
+- **The extrapolated lag** (`extrapolated_lag_h` in the colony tables, `extrapolated_lag_min_*` and `extrapolated_lag_vs_growth_rho` in `analysis/summary.csv`): each colony's sqrt(area) growth line traced back to zero, a naive single-cell lag. Report its median per condition next to the appearance time, say that it assumes linear radial growth from a single cell (it ignores the early exponential phase, so it is model-dependent), and compare its correlation with growth rate to appearance time's: a much weaker one means it removed most of the detection delay. Check for values before time zero or after the appearance time; they mark poor fits.
 - Every number you report comes from `analysis/summary.csv` or the colony tables.
 
 ## 7. Interactive viewer
@@ -149,7 +150,7 @@ They must have been analysed with the same fit settings (the script checks), and
 By default it writes `RESULTS/analysis/viewer.html`; a local setup may say where an experiment's main page goes (`--out`). It is one page that opens by double-click and can be sent to others (it needs internet for Plotly; add `--plotly inline` for a page that works offline). It is built with the data-viewer (`skills/data-viewer` in the `lab-data-analysis` repo, whose principles it follows; elsewhere set `DATA_VIEWER_DIR` to a copy). One point per included colony. The page holds:
 
 - **Show** and **Groups**: condition, each extra grouping column of `conditions.csv`, scanner, plate, merged or not, flagged-and-kept or not. Unticking a plate or a condition updates every plot and statistic. Groups are the "Colour by" category, optionally split by a second one ("Then split by", e.g. condition × day = four groups), told apart by shade, by marker/line/bar style, or by a colour each. Set the natural split for the experiment with `--split-by` and `--split-style`.
-- Preset views: **Lag histograms (all colonies)** (the top histograms, one lane per group), **Lag vs growth rate** (scatter, growth-rate histograms on the side, Spearman rho and permutation p per group, live), **Lag vs doubling time**, and **Lag vs growth rate, by plate**. Colonies without a growth value sit in a labelled band rather than being dropped.
+- Preset views: **Lag histograms (all colonies)** (the top histograms, one lane per group), **Lag vs growth rate** (scatter, growth-rate histograms on the side, Spearman rho and permutation p per group, live), **Lag vs doubling time**, **Lag vs growth rate, by plate**, and, for results analysed with the extrapolated lag, **Estimated lag histograms** and **Estimated lag vs growth rate** (the 1 − CDF card can switch to it too). Colonies without a growth value sit in a labelled band rather than being dropped.
 - A **1 − CDF** card under the plot: the fraction of each group's colonies not yet appeared by time x, with x and y each switchable between linear and log (log y by default, so the late tail is visible). Its menu switches it to growth rate or doubling time.
 - Tables of the within-group correlations and the between-group comparisons (Mann-Whitney, Kruskal-Wallis, Holm-corrected), recomputed on what is shown.
 
@@ -159,7 +160,7 @@ Before handing it over, open it yourself or check it with a headless browser: ev
 
 ## Report
 
-Report: scanners, time zero and the run time and device, excluded plates and why, the layout, the QC notes and what was done about them, per condition the plates, colonies, median appearance time and growth rate, colonies without growth estimates, whole-plate counts and possible doublets, bad frames, flagged colonies left unreviewed, the appearance-vs-growth control, the training tiles exported, and the paths of `viewer.html`, `histograms.html`, `qc/index.html` and the tables.
+Report: scanners, time zero and the run time and device, excluded plates and why, the layout, the QC notes and what was done about them, per condition the plates, colonies, median appearance time, extrapolated lag and growth rate, colonies without growth estimates, whole-plate counts and possible doublets, bad frames, flagged colonies left unreviewed, the appearance-vs-growth control, the training tiles exported, and the paths of `viewer.html`, `histograms.html`, `qc/index.html` and the tables.
 
 Pitfalls: read the colony tables' flag column as `df["flags"]` (`df.flags` is a pandas attribute); review decisions live in `colonies.parquet` (`status`, `flags_reviewed`), and `review.json` is only their log.
 

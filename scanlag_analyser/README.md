@@ -691,6 +691,7 @@ Open it in Excel or a text editor, fill in the `condition` column, save as CSV a
 |---|---|---|
 | Appearance time | `appearance_min`, `appearance_h`, `appearance_frame` | Time of the first frame in which the tracker assigns the colony a blob (for a new colony this requires a blob of ≥ 10 px). Measured from time zero (section 3). |
 | Radial growth rate | `radial_growth_sqrtpx_per_h`, `radial_fit_r2`, `radial_fit_points` | Slope of a least-squares straight line through **sqrt(area in px)** against time (h), using the colony's frames `--fit-frames` counted from appearance, and only frames **before its first merge** (unless `--merged-growth split`). Frames where the colony is not detected simply contribute no point. Needs at least 4 points (else empty). R² and the number of points are stored. |
+| Extrapolated lag | `extrapolated_lag_min`, `extrapolated_lag_h` | Naive single-cell lag: the time at which the radial growth line above reaches sqrt(area) = 0 (−intercept / slope), from time zero. It assumes the colony's radius grew linearly from one cell at the fitted rate, so it ignores the early exponential phase of a microcolony and any change of rate before the fitted frames; read it as a rough, model-dependent estimate. Empty without a growth rate or with a slope ≤ 0. |
 | Radial growth in µm/h | `radial_growth_um_per_h` | The same slope converted to the growth of the radius of a disc of equal area: slope / √π × 84.67 µm/px (300 dpi). |
 | Doubling time | `doubling_time_min`, `doubling_time_h` | Time from the first frame with area ≥ LB to the first frame with area ≥ UB (default 20 → 80 px: the radius doubles; MATLAB `getAppearanceGrowth`). Only frames where the colony is not merged count. Empty (NaN) if the colony merged before reaching UB, never reached UB, or crossed both thresholds between two scans. |
 
@@ -702,8 +703,9 @@ the Spearman rank correlation of appearance time with radial growth rate: per co
 `summary.csv`), per plate and per scanner in the QC report. A clearly negative rho means that a difference in
 appearance times between conditions may be a difference in growth rate. Pilot: rho −0.29 (p 1e-36, n 1764) on
 the dense scanner, −0.13 (p 0.02, n 305) on the sparse one. Spearman, not Pearson: a few odd tracks dominate
-Pearson's r on small plates (−0.70 against +0.07 on one pilot plate). See `TODO.md` for the planned
-back-extrapolated lag.
+Pearson's r on small plates (−0.70 against +0.07 on one pilot plate). The extrapolated lag gets the same
+control (`extrapolated_lag_vs_growth_rho`, `_p`, `_n`): if it removes the detection delay, its correlation with
+growth rate should be weaker than appearance time's. Refinements of the estimate are in `TODO.md`.
 
 **Merges:** a colony is merged in a frame when it shares a detected blob with another colony. By default
 (`--merged-growth exclude`) merged frames are excluded from both growth metrics, and the old MATLAB rule
@@ -719,12 +721,12 @@ growth values. `first_merged_min` gives the time of the first merge.
 | `<condition>/area_tracks.csv` | Area per colony and frame, long format: `condition, scanner, plate, colony_id, frame, time_min, time_h, area_px, x, y, merged`. |
 | `<condition>/area_matrix.csv` | One row per colony (`condition, scanner, plate, colony_id`), one column per frame (`frame_0`, `frame_1`, ...), area in px, 0 when absent. Frame numbers are only comparable within a scanner (each scanner has its own scan times; use `area_tracks.csv` for times). |
 | `all_colonies.csv` | All conditions together. |
-| `summary.csv` | Per condition: `n_scanners`, `n_plates`, `n_colonies`, and for `appearance_min`, `radial_growth_sqrtpx_per_h`, `radial_growth_um_per_h`, `doubling_time_min` the `_n`, `_mean`, `_median`, `_std`; and the control `appearance_vs_growth_rho`, `_p`, `_n` (below). |
+| `summary.csv` | Per condition: `n_scanners`, `n_plates`, `n_colonies`, and for `appearance_min`, `extrapolated_lag_min`, `radial_growth_sqrtpx_per_h`, `radial_growth_um_per_h`, `doubling_time_min` the `_n`, `_mean`, `_median`, `_std`; and the controls `appearance_vs_growth_rho`, `_p`, `_n` and `extrapolated_lag_vs_growth_rho`, `_p`, `_n` (below). |
 | `settings.json` | `fit`: the fit settings (`fit_first`, `fit_last`, `min_points`, `lb`, `ub`, `merged_growth`); `layout`: the layout used. |
 | `histograms.html` | Interactive histograms (opens in the browser; self-contained, works offline). |
 
 Columns of `colonies.csv` / `all_colonies.csv`: `condition, scanner, plate, colony_id, appearance_frame,
-appearance_min, appearance_h, radial_growth_sqrtpx_per_h, radial_growth_um_per_h, radial_fit_r2,
+appearance_min, appearance_h, extrapolated_lag_min, extrapolated_lag_h, radial_growth_sqrtpx_per_h, radial_growth_um_per_h, radial_fit_r2,
 radial_fit_points, doubling_time_min, doubling_time_h, first_merged_min, final_area_px, seed_x, seed_y,
 n_flags, flags`.
 
@@ -733,7 +735,7 @@ would get the same folder, the script stops with `conditions that would share an
 
 ### Reading the histograms
 
-`histograms.html` contains one figure per metric: **appearance time (min)** always, then the **radial
+`histograms.html` contains one figure per metric: **appearance time (min)** and **extrapolated lag (min)** always, then the **radial
 growth rate** (`--growth radial`, default), the **doubling time (min)** (`--growth doubling`), or both.
 
 * One panel per condition, stacked, in the order of the layout, sharing the same bins and x axis.

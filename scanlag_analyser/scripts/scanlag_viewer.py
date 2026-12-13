@@ -135,6 +135,9 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
     nums = {
         "appearance_h": {"label": "Lag: appearance time (h)", "short": "Lag", "never_outlier": True,
                          "description": "Time from time zero to the first scan in which the colony is detected (a blob of about 10 px)."},
+        "extrapolated_lag_h": {"label": "Estimated lag: growth fit traced back to zero (h)", "short": "Est. lag",
+                               "missing": "no estimate (no growth rate)",
+                               "description": "Naive single-cell lag: the time at which the sqrt(area) line of the growth-rate fit reaches zero, from time zero. Assumes the radius grew linearly from one cell at the fitted rate."},
         "radial_growth_um_per_h": {"label": "Radial growth rate (µm/h)", "short": "Growth rate",
                                    "missing": "no growth rate (merged early or too few frames)",
                                    "description": "Slope of sqrt(area) against time over the first frames after appearance, before any merge, as the radius of a disc of equal area."},
@@ -143,6 +146,10 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
         "final_area_px": {"label": "Final area (px)", "short": "Final area", "scale": "log", "never_outlier": True},
         "radial_fit_r2": {"label": "Growth fit R²", "short": "Fit R²"},
     }
+    has_est = "extrapolated_lag_h" in df and df["extrapolated_lag_h"].notna().any()
+    if not has_est:  # results analysed before the estimate existed
+        nums.pop("extrapolated_lag_h")
+        df = df.drop(columns="extrapolated_lag_h", errors="ignore")
     fit_txt = (f" Growth rate fit: frames {fit.get('fit_first')}-{fit.get('fit_last')} after appearance, merged frames "
                f"{'split' if fit.get('merged_growth') == 'split' else 'excluded'}; doubling time {fit.get('lb')} → {fit.get('ub')} px.") if fit else ""
     groups_txt = f" Groups from conditions.csv: {', '.join(extra)}." if extra else ""
@@ -152,7 +159,10 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
              "the colony is detected, measured from the run's time zero. It is a detection time, not the end of the lag, and a fast "
              "grower is detected earlier, so check the lag vs growth correlation before reading a lag difference as a lag effect." + fit_txt
              + " Colonies without a growth value sit in the band at the top of the lag vs growth views; the lag histograms and the "
-             "1 - CDF curves use every colony." + groups_txt)
+             "1 - CDF curves use every colony."
+             + (" Estimated lag is the growth-rate line traced back to zero size: a naive single-cell lag that ignores the "
+                "early exponential phase of a microcolony, so read it as a rough, model-dependent estimate." if has_est else "")
+             + groups_txt)
     first = color_by or "condition"
     for opt, v in (("--color-by", first), ("--split-by", split_by)):
         if v and v not in cats:
@@ -174,8 +184,11 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
             {"name": "Lag vs growth rate", "x": "appearance_h", "y": "radial_growth_um_per_h", "band": True, **common},
             {"name": "Lag vs doubling time", "x": "appearance_h", "y": "doubling_time_h", "band": True, **common},
             {"name": "Lag vs growth rate, by plate", "x": "appearance_h", "y": "radial_growth_um_per_h", "band": True, **common, "color_by": "plate_id", "split_by": None},
-        ],
-        "features": {"cdf": {"column": "appearance_h", "columns": ["appearance_h", "radial_growth_um_per_h", "doubling_time_h"],
+        ] + ([
+            {"name": "Estimated lag histograms", "x": "extrapolated_lag_h", "y": "final_area_px", "y_scale": "log", "band": False, "trend": False, **common},
+            {"name": "Estimated lag vs growth rate", "x": "extrapolated_lag_h", "y": "radial_growth_um_per_h", "band": True, **common},
+        ] if has_est else []),
+        "features": {"cdf": {"column": "appearance_h", "columns": ["appearance_h", *(["extrapolated_lag_h"] if has_est else []), "radial_growth_um_per_h", "doubling_time_h"],
                              "scale": "log", "title": "1 − CDF: fraction of colonies above x (for lag: not yet appeared)"}},
         "columns": {**cats, **nums},
     }

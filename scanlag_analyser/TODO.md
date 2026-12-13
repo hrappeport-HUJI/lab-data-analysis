@@ -10,8 +10,11 @@ Collected while analysing the pilot `2026_10_15_MGR_glucose` (November 2026). Mo
   start back-extrapolated from their own growth (sqrt(area) line to 0), and the delay depends on the
   growth rate, so appearance times partly measure growth rate (Spearman rho -0.29, p 1e-36, n 1764 on
   1-4.2u). Options to compare on the pilot and on a plate with known lag differences:
-  - back-extrapolated lag: the time where the sqrt(area) fit (the radial growth fit) reaches 0, or a
-    fixed seed size, as an extra column `lag_extrap_h`
+  - back-extrapolated lag: done naively (2026-12-07) as `extrapolated_lag_h`, the radial growth fit traced
+    to sqrt(area) = 0. Refinements still open: extrapolate to a single cell's size instead of zero; fit the
+    early, exponential phase of the microcolony (area doubling at the cell division rate) and switch to the
+    linear radial phase only above a size; per-colony uncertainty from the fit; check against plates with
+    known lag differences
   - time to reach a fixed size (e.g. 20 px, the doubling-time lower bound) minus a growth-rate correction
   - keep detection time but report it with the growth rate, and test conditions on both
 - [ ] The appearance-vs-growth control (`qc.py`, `conditions.summary`) is computed on every run; decide

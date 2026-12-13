@@ -17,6 +17,11 @@ Per colony (included colonies only):
   over the colony's frames ``fit_frames`` (counted from appearance, 1 = the appearance frame; default
   1-12), up to the frame before it first merges (see ``merged_growth``)
   (also ``radial_growth_um_per_h``: the same slope as the radius of a disc, sqrt(area / pi), in um)
+* ``extrapolated_lag_min`` (and ``_h``): naive single-cell lag estimate, the time at which that same
+  sqrt(area) line reaches zero (-intercept / slope), from time zero. It assumes the radius grew
+  linearly from a single cell at that rate, so it ignores the early exponential phase of a
+  microcolony and any change of rate before the fitted frames (README, section 6). NaN without a
+  growth rate or with a slope <= 0
 * ``doubling_time_min`` (and ``_h``): time from the first frame >= lb px to the first frame >= ub px (default 20 and
   80: the radius doubles; MATLAB getAppearanceGrowth); NaN if the colony merged before reaching ub
   (unless ``merged_growth`` is "split"), never reached ub, or passed both thresholds between two scans
@@ -131,7 +136,8 @@ def doubling_time(tracks: pd.DataFrame, lb: float, ub: float, use_merged: bool =
 
 def radial_growth(tracks: pd.DataFrame, cfg: FitConfig, use_merged: bool = False) -> pd.DataFrame:
     """Per colony: slope of sqrt(area) vs time (px^0.5 / h) over its frames fit_first..fit_last
-    (counted from appearance), stopping before the colony first merges (unless ``use_merged``)."""
+    (counted from appearance), stopping before the colony first merges (unless ``use_merged``), and
+    ``lag_h``, the time at which the fitted line reaches zero (the naive extrapolated lag)."""
     t = tracks[tracks.area_px > 0]
     first_merge = t[t.merged & (not use_merged)].groupby(KEY).frame.min().rename("first_merge")
     appear = t.groupby(KEY).frame.min().rename("appear")
@@ -143,14 +149,15 @@ def radial_growth(tracks: pd.DataFrame, cfg: FitConfig, use_merged: bool = False
     def fit(g: pd.DataFrame) -> pd.Series:
         n = len(g)
         if n < cfg.min_points or g.time_h.nunique() < 2:
-            return pd.Series({"slope": np.nan, "r2": np.nan, "n": n})
+            return pd.Series({"slope": np.nan, "r2": np.nan, "n": n, "lag_h": np.nan})
         slope, intercept = np.polyfit(g.time_h, g.y, 1)
         resid = g.y - (slope * g.time_h + intercept)
         r2 = 1 - resid.var() / g.y.var() if g.y.var() > 0 else np.nan
-        return pd.Series({"slope": slope, "r2": r2, "n": n})
+        lag = -intercept / slope if slope > 0 else np.nan  # where the line reaches sqrt(area) = 0
+        return pd.Series({"slope": slope, "r2": r2, "n": n, "lag_h": lag})
 
     if t.empty:
-        return pd.DataFrame(columns=KEY + ["slope", "r2", "n"])
+        return pd.DataFrame(columns=KEY + ["slope", "r2", "n", "lag_h"])
     return t.groupby(KEY)[["time_h", "y"]].apply(fit).reset_index()
 
 
@@ -186,10 +193,12 @@ def collect(results: Path, layout: pd.DataFrame, cfg: FitConfig = FitConfig()) -
             radial_growth_um_per_h=(slope / np.sqrt(np.pi) * UM_PER_PX).to_numpy(),
             radial_fit_r2=col.colony_id.map(growth.r2).to_numpy(),
             radial_fit_points=col.colony_id.map(growth.n).fillna(0).astype(int).to_numpy(),
+            extrapolated_lag_h=col.colony_id.map(growth.lag_h).to_numpy(),
             doubling_time_h=col.colony_id.map(doubling_time(tr, cfg.lb, cfg.ub, use_merged)).to_numpy(),
         )
         col = col.assign(
             doubling_time_min=col.doubling_time_h * 60,
+            extrapolated_lag_min=col.extrapolated_lag_h * 60,
         )
         colonies.append(col)
         tracks.append(tr.assign(condition=r.condition))
@@ -197,7 +206,7 @@ def collect(results: Path, layout: pd.DataFrame, cfg: FitConfig = FitConfig()) -
         raise FileNotFoundError(f"none of the layout plates were found in {results}")
     colonies = pd.concat(colonies, ignore_index=True)
     colonies = colonies[["condition", "scanner", "plate", "colony_id", "appearance_frame", "appearance_min",
-                         "appearance_h", "radial_growth_sqrtpx_per_h", "radial_growth_um_per_h", "radial_fit_r2",
+                         "appearance_h", "extrapolated_lag_min", "extrapolated_lag_h", "radial_growth_sqrtpx_per_h", "radial_growth_um_per_h", "radial_fit_r2",
                          "radial_fit_points", "doubling_time_min", "doubling_time_h", "first_merged_min", "final_area_px", "seed_x",
                          "seed_y", "n_flags", "flags"]]
     tracks = pd.concat(tracks, ignore_index=True)
@@ -237,11 +246,14 @@ def summary(colonies: pd.DataFrame, conditions: list[str]) -> pd.DataFrame:
         d = colonies[colonies.condition == c]
         row = {"condition": c, "n_scanners": d.scanner.nunique(),
                "n_plates": d[["scanner", "plate"]].drop_duplicates().shape[0], "n_colonies": len(d)}
-        for m in ["appearance_min", "radial_growth_sqrtpx_per_h", "radial_growth_um_per_h", "doubling_time_min"]:
+        for m in ["appearance_min", "extrapolated_lag_min", "radial_growth_sqrtpx_per_h", "radial_growth_um_per_h",
+                  "doubling_time_min"]:
             v = d[m].dropna()
             row |= {f"{m}_n": len(v), f"{m}_mean": v.mean(), f"{m}_median": v.median(), f"{m}_std": v.std()}
         rho, p, n = appearance_growth_correlation(d.appearance_min, d.radial_growth_sqrtpx_per_h)
         row |= {"appearance_vs_growth_rho": rho, "appearance_vs_growth_p": p, "appearance_vs_growth_n": n}
+        rho, p, n = appearance_growth_correlation(d.extrapolated_lag_min, d.radial_growth_sqrtpx_per_h)
+        row |= {"extrapolated_lag_vs_growth_rho": rho, "extrapolated_lag_vs_growth_p": p, "extrapolated_lag_vs_growth_n": n}
         rows.append(row)
     return pd.DataFrame(rows)
 
