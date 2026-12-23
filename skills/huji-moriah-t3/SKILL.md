@@ -1,11 +1,15 @@
 ---
 name: huji-moriah-t3
-description: Set up, reconnect or diagnose T3 Code on HUJI’s Moriah Slurm cluster from macOS or Linux. Includes a local Start Moriah action, SSH with two-factor login, private lab storage, Codex sign-in and recovery from a slow runtime download.
+description: Set up, reconnect or troubleshoot T3 Code on HUJI’s Moriah Slurm cluster from macOS or Linux. Covers the Start Moriah action, SSH and OTP, private storage, Codex, slow startup, SQLite stalls and sharing a T3 project across environments without merging unrelated projects.
 ---
 
 # HUJI Moriah in T3 Code
 
-**Already set up?** In a thread in your **local** project, choose **Start Moriah** in the details panel or command palette. Complete the SSH prompts in the integrated terminal. At the Glacier prompt, reconnect **HUJI Moriah** in T3. Keep the terminal session alive. You can hide the panel.
+**Already set up?** After an allocation expires, use the same SSH environment again.
+
+1. Open a thread on **your computer**. In a shared project, check the thread's environment first. A cluster-only project goes offline with its node.
+2. Choose **Start Moriah** in the thread details panel or command palette. Complete the SSH prompts in the integrated terminal. Wait for the Glacier shell prompt and keep that terminal open. You can hide the panel.
+3. Reconnect **HUJI Moriah** in T3. Resume a cluster thread or choose **HUJI Moriah** as the environment for a new thread. Your local thread stays local.
 
 **First time?** Give your agent this folder and ask it to “Set up T3 for Moriah and add Start Moriah to my local project.” For manual installation, run the commands below from the extracted skill folder on your own computer, except where marked. Replace words in angle brackets with your values.
 
@@ -35,7 +39,7 @@ Confirm the lab directory, usually `/sci/labs/<PI>/<cs-username>`. Some accounts
 
 ## 2. Add Start Moriah and reserve a node
 
-In the **local** project's **Settings → Projects → Actions**, add a manual Play action called **Start Moriah**. Use this command.
+In **Settings → Projects**, select the project and the checkout on your own computer. Under **Actions**, add a manual Play action called **Start Moriah**. Use this command.
 
 ```sh
 "$HOME/bin/moriah-t3"
@@ -78,10 +82,15 @@ Cancel only the forward just created, after sign-in completes. If the port is oc
 
 In [T3 desktop](https://t3.codes/docs/remote-access) choose **Settings → Environments → Add environment → SSH**, enter only `moriah-t3`, and connect. Rename it **HUJI Moriah**. Add your personal project folder on lab storage. Use the same alias after every allocation, even when the node changes. A separate agent-to-agent link is optional.
 
+**Want one sidebar entry for both machines?** Follow [Share a project across environments](references/shared-projects.md) before changing Git settings. T3 can group checkouts with the same Git remote. Grouping does not transfer files, install actions on the other host or move running threads. Check nested T3 projects first, even if Git ignores their contents.
+
 Start one short thread with the user's consent. Ask it to report `hostname`, the Slurm cgroup from `/proc/self/cgroup` and `pwd`. Confirm an answer arrives in T3 and matches the node and project. An HTTP health check and provider login alone cannot verify a turn. If the user only requested setup, report exactly which checks passed and leave the first prompt to them.
 
 ## If something stalls
 
+- **Start Moriah is missing.** Check the environment and path of the current thread. Open a local thread in the project where the action was installed. If necessary, run `~/bin/moriah-t3` on your own computer. Keep the action local so it works while the cluster is offline.
+- **Another project appeared under this one.** In **Settings → Projects → [grouped project] → Checkouts**, expand the environment if needed. Set **Keep separate** only on the unrelated folder's path. Leave the intended pair grouped. [Verify the result](references/shared-projects.md#verify-the-sidebar).
+- **Home is full.** On the node check `quota -s`, `du -sh ~/.cache/pip` and `python3 -m pip cache info`. Confirm the cache path belongs to the user. With explicit permission, run `python3 -m pip cache purge`, recheck space and retry the write. This removes cached downloads and wheels. Leave installed packages, other caches and T3 state alone.
 - **SSH fails.** Check `ssh -O check moriah`, `ssh -O check moriah-t3` and the allocation in `squeue --me`. Reconnect the launcher before retrying T3. Check VPN versus Bava, OTP and password prompts. A stale node name alone does not grant access.
 - **Runtime download timed out.** Let the desktop attempt stop. On Linux x64 Glacier with a stable desktop release, run `bash scripts/retry-runtime.sh <desktop-version>` locally, e.g. `0.1.17`. It downloads the matching official release on your computer, checks its published SHA-256 before and after transfer, tests the executable and leaves existing installations alone. Retry the same SSH entry. If T3 changes the release layout, follow its current installer.
 - **Starting Codex takes minutes.** Check provider login, then compare event times in `~/.t3/userdata/logs/provider/` with COMMIT durations in `~/.t3/userdata/logs/server.trace.ndjson` on the node. Read timing and status only. Logs may contain private content. Distinguish a delayed UI from a failed turn before sending again. Never copy an open SQLite database or discard its WAL. If delays recur, discuss a durable storage plan before relocating state.
@@ -91,7 +100,7 @@ See [HUJI's remote IDE workflow](https://wiki.rcs.huji.ac.il/en/hurcs/guides/vsc
 
 ## Optional workaround for repeated 30-second database stalls
 
-On x86-64 Glacier, we observed T3 waiting for Linux NFS writeback while locking `statev2.sqlite-shm`. This is separate from allocation queueing or a slow provider. Check the T3 trace for repeated multi-second COMMIT or BEGIN events. During a stall, run the following **on the node**.
+On x86-64 Glacier, we observed T3 waiting for Linux NFS writeback while locking `statev2.sqlite-shm`. Several waits can add up to minutes on **Starting Codex**. Check the T3 trace for repeated multi-second COMMIT or BEGIN events. Use a second terminal with `ssh moriah-t3` to observe the node while the affected thread is waiting. A new agent on the same server may be waiting on the same database. During a stall, run the following **on the node**.
 
 ```sh
 pid=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.t3/userdata/server-runtime.json")))["pid"])')
