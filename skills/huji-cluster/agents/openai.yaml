@@ -1,0 +1,4 @@
+interface:
+  display_name: "HUJI Cluster"
+  short_description: "Run Codex, Claude Code or T3 on Phoenix or Moriah"
+  default_prompt: "Use $huji-cluster to check which clusters and clients I use, set up the matching launcher and verify my remote workspace."
