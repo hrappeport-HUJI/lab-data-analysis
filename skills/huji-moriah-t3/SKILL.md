@@ -1,123 +1,113 @@
 ---
 name: huji-moriah-t3
-description: Set up, reconnect or troubleshoot T3 Code on HUJI’s Moriah Slurm cluster from macOS or Linux. Covers the Start Moriah action, SSH and OTP, private storage, Codex, slow startup, SQLite stalls and sharing a T3 project across environments without merging unrelated projects.
+description: Set up, reconnect or troubleshoot T3 Code on HUJI’s Moriah or Phoenix Slurm cluster from macOS or Linux. Use for local Start Phoenix and Start Moriah buttons, SSH, Codex, shared cluster sessions or T3 project grouping.
 ---
 
-# HUJI Moriah in T3 Code
+# HUJI clusters in T3 Code
 
-**Already set up?** After an allocation expires, use the same SSH environment again.
+**First setup.** Ask one question unless the user already answered it.
 
-1. Open a thread on **your computer**. In a shared project, check the thread's environment first. A cluster-only project goes offline with its node.
-2. Choose **Start Moriah** in the thread details panel or command palette. Complete the SSH prompts in the integrated terminal. Wait for the Glacier shell prompt and keep that terminal open. You can hide the panel.
-3. Reconnect **HUJI Moriah** in T3. Resume a cluster thread or choose **HUJI Moriah** as the environment for a new thread. Your local thread stays local.
+> Which HUJI clusters do you have access to — Moriah only, Phoenix only, or both?
 
-**First time?** Give your agent this folder and ask it to “Set up T3 for Moriah and add Start Moriah to my local project.” For manual installation, run the commands below from the extracted skill folder on your own computer, except where marked. Replace words in angle brackets with your values.
+Offer those three choices. Most people have one. Configure only the selected cluster, including its login, storage and button. Never infer dual access from a CS username or a visible folder. If unsure, help the user check their lab's enrollment before installing. For both, follow the extra [shared environment steps](#both-clusters-only) below.
 
-## 1. Check access and choose a local project
+**Already set up?** Open a local thread, choose the installed **Start Phoenix** or **Start Moriah** action, complete SSH prompts and leave the compute terminal open. Reconnect the same environment in T3. Select it for a new thread or resume an existing remote thread. A local thread stays local. To switch hosts, disconnect T3, exit the owning shell and confirm the allocation ended first.
 
-Use T3 Code desktop, Python 3.9+ and OpenSSH on macOS or Linux. You need an active [HURCS account and OTP](https://ai.huji.ac.il/en/skills/moriah-cluster/), a funded lab and a personal lab directory. If an agent is helping, find the local project by workspace path, check existing aliases and installed helpers, then ask only for missing details. Never collect passwords, OTPs, login URLs or pairing codes in chat. Let the user type directly in SSH or the provider sign-in flow.
+## 1. Install on the user's computer
 
-Run locally with the user's HUJI **CS** username. The default installer adds three SSH aliases and a launcher. It does not log in or submit a job.
+Use T3 desktop, Python 3.9+, OpenSSH, the user's HUJI CS login and their lab's Slurm account. Ask only for missing information. Let the user enter passwords, OTPs and provider sign-in details directly in the terminal or browser. No stored credentials or lab-specific helper CLI are required.
+
+Run **one** row from the skill directory, replacing `USERNAME` with the CS login. The installer prints the SSH alias and the exact T3 action entries. It makes no connection or reservation.
+
+| Access | Local command | Gateway to check | Compute alias for T3 |
+|---|---|---|---|
+| Moriah only | `python3 scripts/install.py USERNAME --access moriah` | `ssh moriah` | `moriah-t3` |
+| Phoenix only | `python3 scripts/install.py USERNAME --access phoenix` | `ssh phoenix-t3-gw` | `phoenix-t3` |
+| Both | `python3 scripts/install.py USERNAME --access both` | Check both separately | `huji-t3` |
+
+By default SSH goes through Bava. Use `--direct` only for campus or VPN setups where the gateway and node names resolve directly. Verify unfamiliar fingerprints with HUJI. OpenSSH ControlMaster lets local processes running as this user reuse each connection for ten minutes after the last client disconnects.
+
+**Existing installation.** Check the current actions, `ssh -G ALIAS` and the installed launcher's `--help` before changing anything. The installer stops on conflicts. Keep a working single-cluster setup if it already meets the request. For an upgrade, compare files in an isolated home first, back up the existing helpers and merge scoped SSH entries deliberately. Preserve working aliases, T3 identity, settings and unrelated keys. Do not create a second T3 server to work around a conflict. Older dual setups may still use `moriah-t3` for both hosts.
+
+## 2. Verify selected access
+
+Use the gateway command in the table. Keep the gateway for scheduling and light checks. Install software and run T3 on an allocated compute node.
+
+On **each selected gateway** check the default account, current jobs and storage. For Moriah initialize the shell with `. /etc/profile.d/huji-lmod.sh` if needed. For Phoenix use a login shell (`bash -l`) if Slurm is missing.
 
 ```sh
-python3 scripts/install.py <cs-username>
-ssh moriah
-```
-
-The default goes through Bava. Use `--direct` for an installation used only on campus or the HUJI VPN. Verify unfamiliar host fingerprints with HUJI. The session uses OpenSSH ControlMaster, so local processes running as this user can reuse it until ten minutes after the last client disconnects. No permanent key is needed. If settings already exist, inspect `ssh -G moriah`, `ssh -G moriah-t3` and `~/bin/moriah-t3 --help` before merging. Keep unrelated settings and keys intact. The compute alias points at an invalid host until the first allocation.
-
-**On the gateway**, check the default billing account, current jobs and the user's personal lab path.
-
-```sh
-. /etc/profile.d/huji-lmod.sh
 sacctmgr -nP show user "$USER" format=User,DefaultAccount
 squeue --me -o '%i %j %P %T %L %N'
-sinfo -p glacier -o '%P %c %m %l'
+echo "$HOME"
 ```
 
-Confirm the lab directory, usually `/sci/labs/<PI>/<cs-username>`. Some accounts use a different path. Resolve unexpected billing accounts before proceeding. Exit the gateway shell. Keep installations, T3 and data processing on allocated compute nodes.
+- **Moriah** — check `sinfo -p glacier` and the personal lab directory, usually `/sci/labs/PI/USERNAME`. The launcher requests one billed hour on Glacier. Verify the [current charges](https://wiki.rcs.huji.ac.il/hurcs/accounts/billing) and funded account. See [HURCS access](https://ai.huji.ac.il/en/skills/moriah-cluster/).
+- **Phoenix** — check `sinfo -p interactive`, `slimits` and the personal lab directory, usually `/cs/labs/PI/USERNAME`. The launcher requests two hours from the lab's shared allocation. See [CS access](https://wiki.cs.huji.ac.il/en/wiki/Connecting_Remotely), [Slurm](https://wiki.cs.huji.ac.il/en/wiki/Slurm) and [Phoenix policy](https://wiki.cs.huji.ac.il/en/wiki/Phoenix_cluster_policy).
 
-## 2. Add Start Moriah and reserve a node
+Both use 2 CPUs, 8 GB RAM and no GPU, with the selected cluster's default Slurm account. Resolve unexpected accounts, storage permissions or quotas before requesting resources. Exit the gateway shell.
 
-In **Settings → Projects**, select the project and the checkout on your own computer. Under **Actions**, add a manual Play action called **Start Moriah**. Use this command.
+## 3. Add local launch buttons
+
+If T3 has no local project yet, add a folder on the user’s computer first. They can also run the matching command below in a local terminal. Find the **local checkout** by absolute path under **Settings → Projects → Actions**. A cluster-only project goes offline with its node. Add the manual Play actions printed by the installer. For agents, use `t3_project_list`, `t3_project_read` and `t3_project_update` if available. Merge by ID and command, preserve other scripts, handle conflicts and read back to verify. Keep automatic triggers off. Never allocate from a reconnect hook.
+
+| Button | Command |
+|---|---|
+| Start Moriah | `"$HOME/bin/huji-t3" moriah` |
+| Start Phoenix | `"$HOME/bin/huji-t3" phoenix` |
+
+Install both buttons only for dual access. For both, start with Phoenix. With no argument `~/bin/huji-t3` selects the user's only cluster or Phoenix for dual access.
+
+**Before a new reservation**, show the cluster, account, resources, time and any charges. Obtain explicit approval or let the user click the action. Use `~/bin/huji-t3 --help` to test locally for free. The launcher reuses a single running T3 job and stops on pending or conflicting jobs. To attach to another suitable running single-node allocation, use `~/bin/huji-t3 phoenix JOB_ID` or `~/bin/huji-t3 moriah JOB_ID`. Wait through queueing without starting a duplicate.
+
+The launcher checks the compute host key through Slurm, updates the compute alias and opens SSH. Stop on a host-key mismatch and check with HUJI. At the prompt, match `hostname -s` and `grep slurm /proc/self/cgroup` to the reported node and job. Keep the terminal open. Exiting releases a job created by the launcher. Attached jobs remain under their original owner's control.
+
+## 4. Prepare private storage and sign in once
+
+Choose an existing, persistent directory owned by the user inside their lab storage. If the personal lab folder is group-writable, make a private subdirectory with mode 700 first. For dual access, choose one location available on both clusters. Use absolute paths without spaces or shell metacharacters.
+
+From **another local terminal** in the skill directory, set `node` to the compute alias in step 1 and `lab` to that private path. Replace both uppercase placeholders.
 
 ```sh
-"$HOME/bin/moriah-t3"
+node=COMPUTE_ALIAS
+lab=/ABSOLUTE/PERSONAL/LAB/PATH
+ssh "$node" "bash -s -- $lab" < scripts/prepare.sh
+ssh "$node" 'sh -lc "command -v codex && codex login status"'
 ```
 
-Agents with T3 project tools can use `t3_project_list`, then `t3_project_read` and `t3_project_update`. Append the following entry to the existing scripts array only if missing. Preserve other actions and settings, resolve conflicting IDs and read back to verify. Do not enable automatic triggers or run this through an SSH reconnect hook. Repeated background retries could reserve billed nodes.
+The script links `~/.t3` and `~/.codex` to private lab directories. Stop if it reports conflicts. Inspect and plan a backup before migrating existing state. Keep persistent files off node-local scratch. If the [Codex CLI](https://developers.openai.com/codex/cli/) is missing, install it in private lab storage and verify the noninteractive login PATH.
 
-```json
-{"id": "start-moriah", "name": "Start Moriah", "command": "\"$HOME/bin/moriah-t3\"", "icon": "play", "runOnWorktreeCreate": false, "runOnSettle": false, "stopOnSettle": false}
-```
-
-**Before starting**, explain that a new job uses the default Slurm account for up to one hour, 2 CPUs, 8 GB RAM, no GPU. At the [published Glacier example rate](https://wiki.rcs.huji.ac.il/hurcs/accounts/billing) that is about $0.016 for the hour. Check current pricing and limits before quoting. An agent should obtain approval for a billed allocation or let the user launch the action. Testing installation with `--help` is free.
-
-Click **Start Moriah** or run `~/bin/moriah-t3`. It reuses a single running Glacier job named `moriah-t3` or `t3-setup` or requests one with `salloc -p glacier -c 2 --mem=8G -t 01:00:00 -J moriah-t3`. For another existing single-node Glacier job, use `~/bin/moriah-t3 JOB_ID` instead. A pending job needs time in the queue. Avoid starting a second request.
-
-The launcher retrieves the node's public host key through Slurm, checks it against known hosts, updates the alias and opens SSH. Address key mismatches with HUJI before continuing. At the node prompt, check `hostname -f` and `grep slurm /proc/self/cgroup` against the job and node. Leave that session open. Exiting it releases a job it created. An attached job stays under its original owner's control.
-
-## 3. Prepare storage and the provider once
-
-From **another local terminal**, while the node session is active, run the following. Choose your own persistent directory inside lab storage. If your lab folder is group-writable, create a private subfolder with mode 700 first. Use a path without spaces or shell metacharacters.
+Skip sign-in if already authenticated. Otherwise, from the same local terminal, forward the callback and open the displayed link privately. Cancel only the forward just created after sign-in.
 
 ```sh
-ssh moriah-t3 'bash -s -- /sci/labs/<PI>/<cs-username>' < scripts/prepare.sh
-ssh moriah-t3 'sh -lc "command -v codex && codex login status"'
+ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:1455:127.0.0.1:1455 "$node" 'sh -lc "codex login"'
+ssh -O cancel -L 127.0.0.1:1455:127.0.0.1:1455 "$node"
+ssh "$node" 'sh -lc "codex login status"'
 ```
 
-The script creates private `.t3` and `.codex` directories in lab storage and links them from home. It stops on conflicting files. Inspect any previous setup and plan a backup before migrating it. If home refuses writes, check quota and cache sizes on the node. A full home can block login even with lab storage available. Ask before deleting anything. Keep persistent data off node-local temporary storage. Use only one active T3 server per data directory. Network filesystems can delay SQLite writes.
+If the port is occupied, use `codex login --device-auth` on the node where supported. Other providers have their own sign-in flows.
 
-For Codex, use the node's existing CLI if available. If missing, install the [official CLI](https://developers.openai.com/codex/cli/) in private lab storage on the node and verify it appears on the noninteractive login PATH. To sign in from the local computer, run this in another local terminal and open the displayed link privately.
+## 5. Connect and verify
 
-```sh
-ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:1455:127.0.0.1:1455 moriah-t3 codex login
-ssh -O cancel -L 127.0.0.1:1455:127.0.0.1:1455 moriah-t3
-ssh moriah-t3 'codex login status'
-```
+In [T3 desktop](https://t3.codes/docs/remote-access), open **Settings → Environments → Add environment → SSH**, enter the compute alias from step 1 and connect. Name it **HUJI Moriah**, **HUJI Phoenix** or **HUJI Cluster** for both. Add the user's project directory in lab storage. Reuse this SSH entry after every allocation. A separate agent-to-agent link is optional.
 
-Cancel only the forward just created, after sign-in completes. If the port is occupied, use `codex login --device-auth` on the node where supported. Other providers have their own login flows. Keep credentials on the intended account.
+With permission, start a short thread asking for `hostname`, `pwd` and `grep slurm /proc/self/cgroup`. Verify an answer reaches T3 and matches the project, node and allocation. Report which checks passed. A health check alone cannot verify a provider turn.
 
-## 4. Connect and check the first turn
+For one sidebar entry across the local and remote machines, read [Share a project across environments](references/shared-projects.md) before modifying Git. Grouping does not sync files. Protect unrelated nested projects with **Keep separate**.
 
-In [T3 desktop](https://t3.codes/docs/remote-access) choose **Settings → Environments → Add environment → SSH**, enter only `moriah-t3`, and connect. Rename it **HUJI Moriah**. Add your personal project folder on lab storage. Use the same alias after every allocation, even when the node changes. A separate agent-to-agent link is optional.
+## Both clusters only
 
-**Want one sidebar entry for both machines?** Follow [Share a project across environments](references/shared-projects.md) before changing Git settings. T3 can group checkouts with the same Git remote. Grouping does not transfer files, install actions on the other host or move running threads. Check nested T3 projects first, even if Git ignores their contents.
+Use a single SSH entry and one shared T3 data directory. Verify that the same home links, private lab storage and project path are available from both compute nodes. A gateway check alone is insufficient.
 
-Start one short thread with the user's consent. Ask it to report `hostname`, the Slurm cgroup from `/proc/self/cgroup` and `pwd`. Confirm an answer arrives in T3 and matches the node and project. An HTTP health check and provider login alone cannot verify a turn. If the user only requested setup, report exactly which checks passed and leave the first prompt to them.
+1. On the first Phoenix session, finish steps 4–5. From a second **local** terminal run `~/bin/huji-t3 --bind /ABSOLUTE/SHARED/PROJECT` with the actual remote project path. This records the resolved T3 and Codex directories, project path and inode, and T3 environment ID locally. It does not copy files or credentials.
+2. Disconnect T3, exit the first session and check `squeue -M phoenix,moriah --me` on a gateway. Start Moriah only with separate approval for that billed session. Reconnect the same **HUJI Cluster** environment and verify the same project, previous conversations, provider status and new job ID.
+3. On later launches, the launcher checks both queues and verifies the saved identity through Slurm before switching the SSH alias. It refuses a missing queue, conflicting T3 job or mismatched storage. If checks fail, keep using the verified cluster, investigate mounts and permissions, and leave existing state intact. Do not bypass the check by deleting the binding.
 
-## If something stalls
+The local lock and queue checks cover sessions started with this launcher. They cannot detect every manually started server. Never run two T3 servers against one database, even from different computers. Independent batch jobs can run on both clusters.
 
-- **Start Moriah is missing.** Check the environment and path of the current thread. Open a local thread in the project where the action was installed. If necessary, run `~/bin/moriah-t3` on your own computer. Keep the action local so it works while the cluster is offline.
-- **Another project appeared under this one.** In **Settings → Projects → [grouped project] → Checkouts**, expand the environment if needed. Set **Keep separate** only on the unrelated folder's path. Leave the intended pair grouped. [Verify the result](references/shared-projects.md#verify-the-sidebar).
-- **Home is full.** On the node check `quota -s`, `du -sh ~/.cache/pip` and `python3 -m pip cache info`. Confirm the cache path belongs to the user. With explicit permission, run `python3 -m pip cache purge`, recheck space and retry the write. This removes cached downloads and wheels. Leave installed packages, other caches and T3 state alone.
-- **SSH fails.** Check `ssh -O check moriah`, `ssh -O check moriah-t3` and the allocation in `squeue --me`. Reconnect the launcher before retrying T3. Check VPN versus Bava, OTP and password prompts. A stale node name alone does not grant access.
-- **Runtime download timed out.** Let the desktop attempt stop. On Linux x64 Glacier with a stable desktop release, run `bash scripts/retry-runtime.sh <desktop-version>` locally, e.g. `0.1.17`. It downloads the matching official release on your computer, checks its published SHA-256 before and after transfer, tests the executable and leaves existing installations alone. Retry the same SSH entry. If T3 changes the release layout, follow its current installer.
-- **Starting Codex takes minutes.** Check provider login, then compare event times in `~/.t3/userdata/logs/provider/` with COMMIT durations in `~/.t3/userdata/logs/server.trace.ndjson` on the node. Read timing and status only. Logs may contain private content. Distinguish a delayed UI from a failed turn before sending again. Never copy an open SQLite database or discard its WAL. If delays recur, discuss a durable storage plan before relocating state.
-- **Session ended.** Click the local action again. To end early, exit the shell that owns the allocation and verify with `squeue --me`. If needed, cancel only your own confirmed job using `scancel JOB_ID`. Close idle shared connections with `ssh -O exit moriah-t3`, then `ssh -O exit moriah` and `ssh -O exit moriah-bava` when no other client needs them.
+## Troubleshooting
 
-See [HUJI's remote IDE workflow](https://wiki.rcs.huji.ac.il/en/hurcs/guides/vscode-remote) and [T3 project actions](https://t3.codes/docs/t3-json) for setup details.
-
-## Optional workaround for repeated 30-second database stalls
-
-On x86-64 Glacier, we observed T3 waiting for Linux NFS writeback while locking `statev2.sqlite-shm`. Several waits can add up to minutes on **Starting Codex**. Check the T3 trace for repeated multi-second COMMIT or BEGIN events. Use a second terminal with `ssh moriah-t3` to observe the node while the affected thread is waiting. A new agent on the same server may be waiting on the same database. During a stall, run the following **on the node**.
-
-```sh
-pid=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.t3/userdata/server-runtime.json")))["pid"])')
-ps -T -p "$pid" -o tid,stat,comm,wchan:28
-```
-
-If a worker repeatedly shows `nfs_iocounter_wait`, the optional helper may help. It asks Linux to flush pending writes only when it sees T3 blocked in that wait while locking the exact shared-memory file. It uses a separate process with a read-only descriptor. It does not modify SQLite settings or move data. It requires visibility into the user's own Linux process status. Install once from the **local** skill directory after preparing private storage. This command refuses to replace an existing helper.
-
-```sh
-ssh moriah-t3 'umask 077; test -L ~/.t3 && test -d ~/.t3/userdata && set -C && cat > ~/.t3/moriah-nfs-wait.py' < scripts/nfs_wait.py
-```
-
-The next interactive **Start Moriah** session starts it automatically. To start it now, run the following inside the existing node shell.
-
-```sh
-nohup nice -n 10 python3 -I ~/.t3/moriah-nfs-wait.py >> ~/.t3/moriah-nfs-wait.log 2>&1 </dev/null &
-tail ~/.t3/moriah-nfs-wait.log
-```
-
-The helper waits for T3 and exits with the Slurm job. A second launch in the same job exits immediately. Verify that the log shows the expected server PID and job. Compare subsequent turn times and trace durations. To disable it for future allocations, remove only the helper you installed after confirming the user wants it removed. This is a latency workaround. [SQLite warns against WAL on network filesystems](https://www.sqlite.org/wal.html). Keep one server on one node, preserve backups, and never assume a live database is safe to copy.
+- **Missing action or SSH failure.** Check the local checkout, login prompts, `ssh -O check "$node"` and `squeue --me`. Reopen the launcher first. When finished, disconnect T3 and exit the owning shell. Confirm release. Cancel only the user's confirmed job with permission. Use `ssh -O exit ALIAS` for an idle connection only when no other client needs it.
+- **Unexpected grouping.** Under **Settings → Projects → [group] → Checkouts**, choose **Keep separate** for the unrelated path only. [Verify the sidebar](references/shared-projects.md#verify-the-sidebar).
+- **Home is full.** Check `quota -s`, `du -sh ~/.cache/pip` and `python3 -m pip cache info`. Confirm ownership and obtain permission before `python3 -m pip cache purge`. Recheck free space.
+- **Runtime download timed out.** After the desktop attempt stops, on Linux x64 nodes use `bash scripts/retry-runtime.sh VERSION "$node"` locally with the exact stable desktop version. The helper verifies the official release checksum on both hosts and leaves existing installations alone.
+- **Starting Codex takes minutes.** Compare provider and transaction timings in `~/.t3/userdata/logs/provider/` and `~/.t3/userdata/logs/server.trace.ndjson` without sharing private log content. Avoid sending the same prompt twice. Never copy a live database or discard its WAL. Only for repeated NFS waits on Moriah Glacier, see the [optional writeback helper](references/glacier-nfs.md).

@@ -3,7 +3,9 @@
 set -eu
 umask 077
 lab=${1:?Supply your existing personal lab directory}
-[[ $(hostname -s) =~ ^glacier-[0-9]+$ ]] || { echo 'Run on a Glacier compute node.' >&2; exit 1; }
+grep -Eq '/job_[0-9]+(/|$)' /proc/self/cgroup || {
+    echo 'Run inside an allocated Slurm compute node.' >&2; exit 1;
+}
 [[ $lab == /* && -d $lab && -O $lab && -w $lab ]] || {
     echo 'Choose an existing writable lab directory owned by your account.' >&2; exit 1;
 }

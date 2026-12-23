@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Install the local launcher and scoped OpenSSH aliases. No login or Slurm job."""
+"""Install selected HUJI SSH aliases and launcher locally. No login or job."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("username", help="HUJI CS username")
+parser.add_argument("--access", choices=("moriah", "phoenix", "both"), required=True)
 parser.add_argument("--direct", action="store_true", help="skip Bava on campus or VPN")
 args = parser.parse_args()
 if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.username):
@@ -22,75 +24,86 @@ os.umask(0o077)
 home = Path.home()
 ssh = home / ".ssh"
 config = ssh / "config"
-target = home / "bin" / "moriah-t3"
-source = Path(__file__).with_name("moriah-t3")
-node = ssh / "moriah-t3-node"
-if target.is_symlink() or (target.exists() and target.read_bytes() != source.read_bytes()):
-    parser.error(f"Inspect the existing launcher at {target} before updating")
-if config.is_symlink():
-    parser.error("SSH config is a symlink. Inspect its target and merge the aliases manually.")
-jump = "" if args.direct else "    ProxyJump moriah-bava\n"
-hosts = "moriah moriah-t3" if args.direct else "moriah moriah-t3 moriah-bava"
-proxy = "" if args.direct else """Host moriah-bava
-    HostName bava.cs.huji.ac.il
+scripts = Path(__file__).parent
+choices = ["phoenix", "moriah"] if args.access == "both" else [args.access]
+alias = "huji-t3" if args.access == "both" else args.access + "-t3"
+node = ssh / (alias + "-node")
+jump = None if args.direct else "huji-bava"
+hosts = {}
+if jump:
+    hosts[jump] = "bava.cs.huji.ac.il"
+if "moriah" in choices:
+    hosts["moriah"] = "moriah-gw.cs.huji.ac.il"
+if "phoenix" in choices:
+    hosts["phoenix-t3-gw"] = "phoenix-gw"
+hosts[alias] = alias + ".invalid"
 
-"""
-block = f"""# HUJI Moriah for T3 Code
-{proxy}Host moriah
-    HostName moriah-gw.cs.huji.ac.il
-{jump}
-Host moriah-t3
-    Include ~/.ssh/moriah-t3-node
-    HostName moriah-t3.invalid
-{jump}
-Host {hosts}
+files = {home / "bin/huji-t3": (scripts / "huji-t3").read_bytes(),
+         ssh / "huji-t3-access": (args.access + "\n").encode()}
+if "moriah" in choices:
+    files[home / "bin/moriah-t3"] = (scripts / "moriah-t3").read_bytes()
+for path, data in files.items():
+    if path.is_symlink() or (path.exists() and path.read_bytes() != data):
+        parser.error(f"Inspect existing {path} before updating. No files changed.")
+if config.is_symlink() or node.is_symlink():
+    parser.error("Inspect SSH symlinks and merge manually.")
+
+block = "# HUJI clusters for T3 Code\n"
+for name, host in hosts.items():
+    block += f"Host {name}\n"
+    if name == alias:
+        block += f"    Include ~/.ssh/{node.name}\n"
+    block += f"    HostName {host}\n"
+    if jump and name != jump:
+        block += f"    ProxyJump {jump}\n"
+block += f"""Host {' '.join(hosts)}
     User {args.username}
     ControlMaster auto
-    ControlPath ~/.ssh/moriah-%C
+    ControlPath ~/.ssh/huji-%C
     ControlPersist 10m
     ServerAliveInterval 60
     ServerAliveCountMax 3
 """
 old = config.read_text() if config.exists() else ""
 if block not in old:
-    if node.exists() or node.is_symlink() or re.search(
-        r"(?im)^\s*host\s+.*\bmoriah\b", old
-    ):
-        parser.error("Moriah SSH settings already exist. Inspect them before merging.")
-    ssh.mkdir(mode=0o700, exist_ok=True)
-
-compute = "moriah-t3.invalid"
-if node.is_symlink():
-    parser.error(f"Inspect the symlink at {node} before continuing")
+    aliases = {word.lower() for line in re.findall(r"(?im)^\s*host\s+(.+)$", old)
+               for word in line.split()}
+    if node.exists() or aliases.intersection(hosts) or "# HUJI clusters for T3 Code" in old:
+        parser.error("Existing HUJI SSH configuration. Inspect and merge manually.")
 if node.exists():
-    match = re.fullmatch(r"HostName (glacier-[0-9]+[.]cs[.]huji[.]ac[.]il)", node.read_text().strip())
-    if not match:
-        parser.error(f"Inspect unexpected node settings at {node}")
-    compute = match[1]
+    match = re.fullmatch(r"# HUJI (phoenix|moriah) [0-9]+\nHostName ([a-z0-9.-]+)\n", node.read_text())
+    if not match or match[1] not in choices or not (
+            match[2] == hosts[alias] or re.fullmatch(r"[a-z][a-z0-9-]*-[0-9]+\.cs\.huji\.ac\.il", match[2])):
+        parser.error(f"Inspect unexpected settings in {node}")
+    hosts[alias] = match[2]
+
+ssh.mkdir(mode=0o700, exist_ok=True)
 candidate = old if block in old else old + "\n" + block
-# An earlier Host * can silently override later entries. Test what ssh will use.
+# Catch broad Host * settings that would silently override a later entry.
 with tempfile.NamedTemporaryFile(mode="w", dir=ssh) as preview:
     preview.write(candidate.replace("~/.ssh/", str(ssh) + "/"))
     preview.flush()
-    for alias in hosts.split():
-        check = sp.check_output(["ssh", "-G", "-T", "-F", preview.name, alias],
+    for name, expected in hosts.items():
+        check = sp.check_output(["ssh", "-G", "-T", "-F", preview.name, name],
                                 stdin=sp.DEVNULL, text=True)
         values = dict(line.split(" ", 1) for line in check.splitlines() if " " in line)
-        expected = {"moriah": "moriah-gw.cs.huji.ac.il", "moriah-bava": "bava.cs.huji.ac.il",
-                    "moriah-t3": compute}[alias]
-        expected_jump = None if args.direct or alias == "moriah-bava" else "moriah-bava"
         if (values.get("user") != args.username or values.get("hostname") != expected
-                or values.get("proxyjump") != expected_jump
+                or values.get("proxyjump") != (None if name == jump else jump)
                 or values.get("controlmaster") != "auto"
-                or not values.get("controlpath", "").startswith(str(ssh / "moriah-"))
+                or not values.get("controlpath", "").startswith(str(ssh / "huji-"))
                 or values.get("controlpersist") != "600"):
-            parser.error(f"Conflicting SSH settings for {alias}. Merge manually.")
+            parser.error(f"Conflicting SSH settings for {name}. Merge manually.")
+(home / "bin").mkdir(exist_ok=True)
+for path, data in files.items():
+    if not path.exists():
+        with path.open("xb") as f:
+            f.write(data)
+    path.chmod(0o700 if path.parent == home / "bin" else 0o600)
 if block not in old:
     with config.open("a") as f:
         f.write("\n" + block)
-target.parent.mkdir(exist_ok=True)
-if not target.exists():
-    with target.open("xb") as f:
-        f.write(source.read_bytes())
-target.chmod(0o700)
-print(f"Ready: {target}. Check access with ssh moriah before your first allocation.")
+print(f"T3 desktop SSH alias: {alias}. Local manual actions:")
+print(json.dumps([dict(id=f"start-{cluster}", name=f"Start {cluster.title()}",
+                       command=f'"$HOME/bin/huji-t3" {cluster}', icon="play",
+                       runOnWorktreeCreate=False, runOnSettle=False, stopOnSettle=False)
+                  for cluster in choices], indent=2))

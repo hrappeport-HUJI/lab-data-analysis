@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""One HUJI T3 environment, hosted by Phoenix or Moriah."""
+import argparse
+import fcntl
+import shlex
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from contextlib import contextmanager
+
+SSH = Path.home() / ".ssh"
+ACCESS = (SSH / "huji-t3-access").read_text().strip()
+if ACCESS not in ("moriah", "phoenix", "both"):
+    sys.exit("Check your HUJI installation.")
+DUAL = ACCESS == "both"
+ALIAS = "huji-t3" if DUAL else ACCESS + "-t3"
+TARGET = SSH / (ALIAS + "-node")
+BINDING = SSH / "huji-t3-shared"
+NAMES = {"moriah-t3", "phoenix-t3", "t3-setup"}
+GATEWAY = {"phoenix": "phoenix-t3-gw", "moriah": "moriah"}
+RESOURCES = {"phoenix": "-p interactive -t 02:00:00",
+             "moriah": "-p glacier -t 01:00:00"}
+
+
+def remote(cluster, cmd):
+    if cluster == "moriah":
+        cmd = "source /etc/profile.d/huji-lmod.sh && " + cmd
+    else:
+        cmd = "export SLURM_CONF=/vol/slurm/phoenix/slurm.conf PATH=/vol/slurm/phoenix/bindir/bin:$PATH && " + cmd
+    return "bash -c " + shlex.quote(cmd)
+
+
+def gateway(cluster, cmd):
+    return sp.check_output(["ssh", "-n", "-o", "ConnectTimeout=15", GATEWAY[cluster],
+                            remote(cluster, cmd)], text=True).strip()
+
+
+def jobs(cluster):
+    # Only dual users need visibility into both schedulers.
+    result = {}
+    name, seen = ACCESS, set()
+    flags = "-M phoenix,moriah" if DUAL else ""
+    output = gateway(cluster, f"timeout 50 squeue {flags} --me -o '%i|%j|%T|%N'")
+    for line in output.splitlines():
+        if DUAL and line.startswith("CLUSTER: "):
+            name = line.split()[1]
+        elif line.startswith("JOBID|NAME|STATE|"):
+            seen.add(name)
+        elif line.strip():
+            job, title, state, node = line.split("|", 3)
+            result[name, job.strip()] = (title.strip(), state.strip(), node.strip())
+    if seen != (set(GATEWAY) if DUAL else {cluster}):
+        sys.exit("Could not verify the requested queues. No session started.")
+    return result
+
+
+def select(cluster, job, active):
+    previous = TARGET.read_text() if TARGET.exists() else ""
+    named = [(c, j) for (c, j), (title, _, _) in active.items()
+             if title in NAMES or f"# HUJI {c} {j}\n" in previous]
+    if not job and len(named) == 1 and named[0][0] == cluster:
+        job = named[0][1]
+    for c, j in named:
+        if (c, j) != (cluster, job):
+            sys.exit(f"Existing T3 job {j} on {c}. End that session before switching.")
+    if job and not re.fullmatch("[0-9]+", job):
+        sys.exit("Expected one numeric T3 allocation ID.")
+    if job and active.get((cluster, job), (None, None))[1] != "RUNNING":
+        sys.exit(f"Job {job} is not running on {cluster}. No new job requested.")
+    return job
+
+
+@contextmanager
+def allocation(cluster, job):
+    if job:
+        yield job, False
+        return
+    cost = "Phoenix, 2 hours" if cluster == "phoenix" else "Moriah, 1 billed hour"
+    print(f"Requesting {cost}, 2 CPUs, 8 GB, no GPU.", flush=True)
+    cmd = (f"exec salloc {RESOURCES[cluster]} -c 2 --mem=8G -J {cluster}-t3 "
+           + "sh -c " + shlex.quote('echo T3_JOB="$SLURM_JOB_ID"; read -r done'))
+    proc = sp.Popen(["ssh", "-tt", GATEWAY[cluster], remote(cluster, cmd)],
+                    stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+    try:
+        for line in proc.stdout:
+            ready = re.fullmatch(r"T3_JOB=([0-9]+)", line.strip())
+            if ready:
+                job = ready[1]
+                yield job, True
+                return
+            print(line.rstrip(), flush=True)
+        sys.exit("The allocation ended before a node was ready.")
+    finally:
+        if not job and proc.poll() is None:
+            proc.terminate()
+        try:
+            output, _ = proc.communicate("\n" if job else None, timeout=12)
+            if output.strip():
+                print(output.strip())
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if job and proc.returncode:
+            print(f"Check job {job} with squeue --me on {cluster}.", file=sys.stderr)
+
+
+def point_to(cluster, job, host):
+    with tempfile.NamedTemporaryFile(mode="w", dir=SSH, delete=False) as config:
+        config.write(f"# HUJI {cluster} {job}\nHostName {host}\n")
+    os.replace(config.name, TARGET)
+
+
+def identity(paths):
+    if (len(paths) != 5 or not all(re.fullmatch(r"/[A-Za-z0-9_./-]+", p) for p in paths[:3])
+            or not re.fullmatch(r"[0-9]+", paths[3]) or not re.fullmatch(r"[A-Za-z0-9-]+", paths[4])):
+        sys.exit("Could not verify shared paths, project inode and T3 environment ID.")
+    t3, codex, workspace, inode, env = paths
+    return (f'test "$HOME/.t3" -ef {t3} && test "$HOME/.codex" -ef {codex} && '
+            f'test -d {workspace} && test -w {workspace} && test -w "$HOME/.t3/userdata" && '
+            f'test "$(stat -Lc %i {workspace})" = {inode} && '
+            f'test "$(cat "$HOME/.t3/userdata/environment-id")" = {env} && ')
+
+
+def bind(workspace):
+    if not DUAL or not re.fullmatch(r"/[A-Za-z0-9_./-]+", workspace):
+        sys.exit("Use --bind only for both clusters with an absolute shared project path.")
+    probe = (f'grep -q "/job_[0-9]" /proc/self/cgroup && test -d {workspace} && '
+             f'test -w {workspace} && test -L ~/.t3 && test -L ~/.codex && '
+             f'readlink -e ~/.t3 ~/.codex {workspace} && stat -Lc %i {workspace} && cat ~/.t3/userdata/environment-id')
+    paths = sp.check_output(["ssh", "-n", "-o", "StrictHostKeyChecking=yes", ALIAS, probe],
+                            text=True).splitlines()
+    identity(paths)
+    if BINDING.exists() and BINDING.read_text().splitlines() == paths:
+        print("Already bound to this environment.")
+        return
+    with BINDING.open("x") as file:
+        file.write("\n".join(paths) + "\n")
+    print("Saved shared paths and environment ID. Verify the other cluster after disconnecting.")
+
+
+def connect(cluster, job, owned, active):
+    # Catch a second launch from another computer while the job was queued.
+    if owned:
+        active = jobs(cluster)
+        select(cluster, job, active)
+    node = active[cluster, job][2]
+    pattern = r"glacier-[0-9]+" if cluster == "moriah" else r"[a-z][a-z0-9-]*-[0-9]+"
+    if not re.fullmatch(pattern, node):
+        sys.exit(f"Expected one compute node for job {job}, got {node!r}.")
+    host = node + ".cs.huji.ac.il"
+    # Verify the actual node, shared identity and workspace before switching SSH.
+    check = identity(BINDING.read_text().splitlines()) if DUAL and BINDING.exists() else ""
+    probe = (f'test "$(hostname -s)" = {node} && ' + check +
+             'cat /etc/ssh/ssh_host_ed25519_key.pub')
+    key = gateway(cluster, f"srun --jobid={job} --overlap -t 00:01:00 --immediate=15 "
+                  "-N1 -n1 -c1 sh -c " + shlex.quote(probe))
+    fields = key.split()
+    if len(key.splitlines()) != 1 or len(fields) < 2 or fields[0] != "ssh-ed25519":
+        sys.exit("Could not verify the node or shared environment.")
+    entry = f"{host} ssh-ed25519 {fields[1]}\n"
+    sp.run(["ssh-keygen", "-lf", "-"], input=entry, text=True,
+           stdout=sp.DEVNULL, check=True)
+    known = SSH / "known_hosts"
+    if not known.exists():
+        known.touch(mode=0o600, exist_ok=False)
+    found = sp.run(["ssh-keygen", "-F", host, "-f", known], text=True, stdout=sp.PIPE)
+    if found.returncode == 1 and not found.stdout:
+        with known.open("a") as f:
+            f.write(entry)
+    else:
+        found.check_returncode()
+        if not any(line.split()[1:3] == fields[:2] for line in found.stdout.splitlines()):
+            sys.exit(f"Check the existing host key for {host} before connecting.")
+
+    point_to(cluster, job, host)
+    print(f"Job {job} on {node}. SSH alias for T3: {ALIAS}.\n"
+          "Keep this window open. " + ("Exit to release this allocation." if owned
+          else "Exiting leaves the existing allocation running."), flush=True)
+    ssh = ["ssh", "-o", "StrictHostKeyChecking=yes"]
+    if not sys.stdin.isatty():
+        return sp.call([*ssh, ALIAS])
+    # Run the optional writeback helper only if installed on the cluster.
+    login = """
+if test "$(hostname -s | cut -d- -f1)" = glacier && test -f "$HOME/.t3/moriah-nfs-wait.py"; then
+    (umask 077
+     nohup nice -n 10 python3 -I "$HOME/.t3/moriah-nfs-wait.py" >>"$HOME/.t3/moriah-nfs-wait.log" 2>&1 </dev/null &)
+fi
+exec "$SHELL" -l
+"""
+    return sp.call([*ssh, "-t", ALIAS, login])
+
+
+def main():
+    choices = list(GATEWAY) if DUAL else [ACCESS]
+    parser = argparse.ArgumentParser(description="Connect to an allocated HUJI compute node.")
+    parser.add_argument("cluster", choices=choices, nargs="?", default=choices[0])
+    if DUAL:
+        parser.add_argument("--bind", metavar="WORKSPACE", help="remember the active T3 workspace after setup")
+    parser.add_argument("job", nargs="?", help="attach to a running job without requesting resources")
+    args = parser.parse_args()
+    if args.job and not re.fullmatch("[0-9]+", args.job):
+        parser.error("JOB must be numeric")
+    os.umask(0o077)
+    if DUAL:
+        if args.bind:
+            return bind(args.bind)
+        if BINDING.exists():
+            identity(BINDING.read_text().splitlines())
+        elif args.cluster != "phoenix":
+            sys.exit("Set up Phoenix first and run huji-t3 --bind before switching.")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+    with (SSH / "huji-t3.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("HUJI Cluster is already open. Exit its terminal before switching clusters.")
+        print(f"Checking jobs through {args.cluster.title()}...", flush=True)
+        active = jobs(args.cluster)
+        job = select(args.cluster, args.job, active)
+        with allocation(args.cluster, job) as (job, owned):
+            try:
+                return connect(args.cluster, job, owned, active)
+            finally:
+                if owned and TARGET.exists() and TARGET.read_text().startswith(f"# HUJI {args.cluster} {job}\n"):
+                    point_to(args.cluster, job, ALIAS + ".invalid")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, sp.CalledProcessError) as error:
+        sys.exit(str(error))

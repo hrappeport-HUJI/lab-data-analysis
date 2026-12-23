@@ -1,13 +1,15 @@
 #!/bin/bash
-# Fallback for a timed-out T3 desktop download on a Linux x64 Glacier node.
+# Fallback for a timed-out T3 desktop download on a Linux x64 HUJI compute node.
 set -euo pipefail
 umask 077
 version=${1:?Supply the desktop version, e.g. 0.1.17}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
+alias=${2:-moriah-t3}
+case "$alias" in moriah-t3|phoenix-t3|huji-t3) ;; *) echo "Unexpected compute alias" >&2; exit 2;; esac
 base="https://github.com/pingdotgg/t3code/releases/download/v$version"
 archive="t3-$version-linux-x64.tar.gz"
-ssh moriah-t3 'test "$(uname -sm)" = "Linux x86_64" && hostname -s | grep -Eq "^glacier-[0-9]+$" && test -L ~/.t3 && test -w ~/.t3' ||
-    { echo 'Verify Glacier architecture, allocation and lab storage first.' >&2; exit 1; }
+ssh "$alias" 'test "$(uname -sm)" = "Linux x86_64" && grep -Eq "/job_[0-9]+(/|$)" /proc/self/cgroup && test -L ~/.t3 && test -w ~/.t3' ||
+    { echo 'Verify node architecture, allocation and lab storage first.' >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -f "$work/SHA256SUMS" "$work/$archive"; rmdir "$work"' EXIT
 cd "$work"
@@ -49,4 +51,4 @@ echo "Installed T3 $v. Retry the SSH connection in T3."
 REMOTE
 )
 quoted=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.stdin.read()))' <<< "$remote")
-ssh moriah-t3 "bash -c $quoted bash $version $expected" < "$archive"
+ssh "$alias" "bash -c $quoted bash $version $expected" < "$archive"

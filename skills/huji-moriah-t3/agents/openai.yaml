@@ -1,4 +1,4 @@
 interface:
-  display_name: "HUJI Moriah for T3 Code"
-  short_description: "Connect T3 Code to a Slurm session on HUJI Moriah"
-  default_prompt: "Use $huji-moriah-t3 to set up my local Start Moriah action and verify T3 on a compute node."
+  display_name: "HUJI Clusters for T3 Code"
+  short_description: "Set up T3 on Moriah, Phoenix or both HUJI clusters"
+  default_prompt: "Use $huji-moriah-t3 to ask which HUJI clusters I can access, then set up the matching T3 actions and verify the connection."

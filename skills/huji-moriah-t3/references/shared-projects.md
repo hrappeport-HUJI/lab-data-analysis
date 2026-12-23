@@ -1,10 +1,10 @@
 # Share a project across environments
 
-Use this when someone wants one T3 sidebar entry with a choice of local or Moriah execution. The two folders can contain different files. Each thread uses the filesystem, tools and resources of its selected environment.
+Use this when someone wants one T3 sidebar entry with a choice of local or cluster execution. The two folders can contain different files. Each thread uses the filesystem, tools and resources of its selected environment.
 
 ## Choose the simplest setup
 
-- **Separate projects** work immediately. Keep **Start Moriah** in a local project. This is enough to launch a session without typing commands.
+- **Separate projects** work immediately. Keep the selected launch action in a local project. This is enough to launch a session without typing commands.
 - **Two existing checkouts** can share an entry when T3 recognizes the same Git remote. Compare `git remote get-url origin` and the T3 repository identity on both hosts. Add each existing path in its own environment and choose **Group by repository** for those two checkouts. Leave existing remotes alone.
 - **A folder containing independent repositories** can use the optional empty Git setup below. Get permission first. A new Git root changes repository discovery for every descendant without its own repository. Never initialize Git over an existing repository or the user's home directory.
 
@@ -16,7 +16,7 @@ Use this when someone wants one T3 sidebar entry with a choice of local or Moria
 
 ## Optional empty Git setup
 
-The following example uses a private bare repository as a shared identifier. It requires Git 2.28+ and the private lab storage prepared in the main guide. No clone, initial commit, push or file sync is needed. Replace the example paths and account on both hosts. Run each block in a fresh Bash shell without Git environment overrides. Stop on a failure and inspect any partial setup.
+The following example uses a private bare repository as a shared identifier. It requires Git 2.28+ and the private lab storage prepared in the main guide. No clone, initial commit, push or file sync is needed. The example uses Moriah. For Phoenix use your private path under `/cs/labs/PI/USERNAME` and `phoenix-gw.cs.huji.ac.il` in the identifier. For both, use the same shared storage path, project and identifier on both clusters. Replace all example paths and the username on each host. Run each block in a fresh Bash shell without Git environment overrides. Stop on a failure and inspect any partial setup.
 
 **On the allocated node**, create two new private directories. Use a dedicated path for the project, separate from the server's data. Check that neither path already exists.
 
@@ -72,7 +72,7 @@ Expect the same fetch URL on each host, `/dev/null` for pushes, and no tracked f
 
 ## Verify the sidebar
 
-1. Add the lab folder in **HUJI Moriah** while connected. If the desktop cannot pick the folder, use `t3 project add "$root" --title Research` on the node with the **node's** path. If needed use the matching executable under `~/.t3/runtime/versions/<version>/t3`. Reuse the existing local entry.
+1. Add the lab folder to the connected HUJI environment. If the desktop cannot pick the folder, use `t3 project add "$root" --title Research` on the node with the **node's** path. If needed use the matching executable under `~/.t3/runtime/versions/<version>/t3`. Reuse the existing local entry.
 2. Under **Settings → Projects → [project] → Checkouts**, verify both intended paths use **Group by repository** or inherit that default. Check that only the intended paths appear together. Matching titles alone do not group projects. If identities look stale, reopen T3 and compare the two repository keys and paths.
 3. If an unrelated project joined, expand its environment in that group's **Checkouts** and choose **Keep separate** on the unrelated path. Confirm its old threads appear in its own entry. Repeat on another desktop if needed. **Use global default** clears an individual override. No project removal, thread migration or new nested repository is needed.
-4. Verify each child repository still resolves to its original root. Check that **Start Moriah** is available from a local thread. For the next cluster thread select **HUJI Moriah** and check `hostname`, `pwd` and `grep slurm /proc/self/cgroup`. Do not reserve another node just to test a sidebar change.
+4. Verify each child repository still resolves to its original root. Check that the selected launch action is available from a local thread. For the next cluster thread select the connected HUJI environment and check `hostname`, `pwd` and `grep slurm /proc/self/cgroup`. Do not reserve another node just to test a sidebar change.
