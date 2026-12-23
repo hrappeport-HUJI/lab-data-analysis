@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Connect T3 to a Moriah allocation from this Mac."""
+import argparse
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from contextlib import contextmanager
+
+SSH = Path.home() / ".ssh"
+SLURM = "source /etc/profile.d/huji-lmod.sh && "
+
+
+def gateway(command):
+    return sp.check_output(["ssh", "moriah", SLURM + command], text=True).strip()
+
+
+@contextmanager
+def allocation(job):
+    if not job:
+        jobs = gateway("squeue --me -n moriah-t3,t3-setup -h -o '%i %T %N'")
+        if jobs:
+            if not re.fullmatch(r"[0-9]+ RUNNING glacier-[0-9]+", jobs):
+                sys.exit(f"Check existing T3 jobs before requesting another:\n{jobs}\n"
+                         "To select a running job, use moriah-t3 JOB_ID.")
+            job = jobs.split()[0]
+    if job:
+        yield job, False
+        return
+
+    print("Requesting 1 billed hour on Glacier (2 CPUs, 8 GB).", flush=True)
+    # Keep salloc in the foreground of its own remote terminal. A newline
+    # ends its child shell and releases only the reservation we just made.
+    command = (SLURM + "exec salloc -p glacier -c 2 --mem=8G -t 01:00:00 -J moriah-t3 "
+               """sh -c 'echo T3_JOB="$SLURM_JOB_ID"; read -r done'""")
+    proc = sp.Popen(["ssh", "-tt", "moriah", command], stdin=sp.PIPE,
+                    stdout=sp.PIPE, text=True)
+    try:
+        for line in proc.stdout:
+            ready = re.fullmatch(r"T3_JOB=([0-9]+)", line.strip())
+            if ready:
+                job = ready[1]
+                yield job, True
+                return
+            print(line.rstrip(), flush=True)
+        sys.exit("The allocation ended before a node was ready.")
+    finally:
+        if not job and proc.poll() is None:
+            proc.terminate()
+        try:
+            output, _ = proc.communicate("\n" if job else None, timeout=12)
+            if output.strip():
+                print(output.strip())
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if job and proc.returncode:
+            print(f"Check job {job} with ssh moriah and squeue --me.", file=sys.stderr)
+
+
+def connect(job, owned):
+    node = gateway(f"squeue --me -j {job} -t RUNNING -h -o '%N'")
+    if not re.fullmatch(r"glacier-[0-9]+", node):
+        sys.exit(f"Expected your running single-node Glacier job {job}.")
+    host = node + ".cs.huji.ac.il"
+    # Authenticate the node key through Slurm before pointing T3 at it.
+    key = gateway(f"srun --jobid={job} --overlap -t 00:01:00 --immediate=10 "
+                  "-N1 -n1 -c1 cat /etc/ssh/ssh_host_ed25519_key.pub </dev/null")
+    fields = key.split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        sys.exit("Unexpected SSH host key from Slurm.")
+    entry = f"{host} ssh-ed25519 {fields[1]}\n"
+    sp.run(["ssh-keygen", "-lf", "-"], input=entry, text=True,
+           stdout=sp.DEVNULL, check=True)
+    known = SSH / "known_hosts"
+    found = sp.run(["ssh-keygen", "-F", host, "-f", known], text=True, stdout=sp.PIPE)
+    if found.returncode == 1 and not found.stdout:
+        with known.open("a") as f:
+            f.write(entry)
+    else:
+        found.check_returncode()
+        if not any(line.split()[1:3] == fields[:2] for line in found.stdout.splitlines()):
+            sys.exit(f"Check the existing host key for {host} before connecting.")
+
+    with tempfile.NamedTemporaryFile(mode="w", dir=SSH, delete=False) as config:
+        config.write(f"HostName {host}\n")
+    os.replace(config.name, SSH / "moriah-t3-node")
+    print(f"Job {job} on {node}. Once logged in, reconnect HUJI Moriah in T3.\n"
+          "Keep this window open. " + ("Exit to release this allocation." if owned
+          else "Exiting leaves the existing allocation running."), flush=True)
+    ssh = ["ssh", "-o", "StrictHostKeyChecking=yes"]
+    if not sys.stdin.isatty():
+        return sp.call([*ssh, "moriah-t3"])
+    # Run the optional writeback helper only if installed on the cluster.
+    login = """
+if test -f "$HOME/.t3/moriah-nfs-wait.py"; then
+    (umask 077
+     nohup nice -n 10 python3 -I "$HOME/.t3/moriah-nfs-wait.py" >>"$HOME/.t3/moriah-nfs-wait.log" 2>&1 </dev/null &)
+fi
+exec "$SHELL" -l
+"""
+    return sp.call([*ssh, "-t", "moriah-t3", login])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reuse your T3 session or reserve one billed "
+                                     "hour on Glacier (2 CPUs, 8 GB) and connect.")
+    parser.add_argument("job", nargs="?", help="attach to an existing Glacier job without reserving one")
+    job = parser.parse_args().job
+    if job is not None and not re.fullmatch("[0-9]+", job):
+        parser.error("JOB must be a numeric Slurm job ID")
+    os.umask(0o077)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+    with allocation(job) as (job_id, owned):
+        return connect(job_id, owned)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, sp.CalledProcessError) as error:
+        sys.exit(str(error))
