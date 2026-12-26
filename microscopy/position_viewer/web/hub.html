@@ -1336,6 +1336,11 @@ function fallbackTypeSpecs() {
   ];
 }
 
+function isPlateMap(typeId) {
+  // Plate-layout types (ScanLag, spot plates) share the scanner/plate map table.
+  return getTypeSpec(typeId || wizType).map_kind === "plates";
+}
+
 function getTypeList() {
   return experimentTypes.length ? experimentTypes : fallbackTypeSpecs();
 }
@@ -1583,7 +1588,7 @@ function renderTypeFilterBar(inFolder) {
 }
 
 function renderCardStatsHtml(exp, expType) {
-  if (expType === "scanlag") {
+  if (expType === "scanlag" || (exp.type_info || {}).viewer_kind === "static_artifacts") {
     const sm = exp.summary || {};
     const nPlates = sm.n_plates != null ? sm.n_plates : (exp.n_positions || 0);
     const nColonies = sm.n_colonies != null ? sm.n_colonies : (exp.n_founders || 0);
@@ -2398,7 +2403,7 @@ function parseBoolish(val) {
 function renderMapTable() {
   const tbl = $("map-table");
   tbl.replaceChildren();
-  const isScanlag = wizType === "scanlag";
+  const isScanlag = isPlateMap();
   const readonlyCols = isScanlag ? new Set(["scanner", "plate"]) : new Set(["pos"]);
 
   $("bulk-title").textContent = isScanlag ? "Bulk Fill Plates" : "Bulk Fill Positions";
@@ -2624,7 +2629,7 @@ function parseDelimited(text) {
     throw new Error("Each pasted column needs a unique, nonempty header.");
   }
 
-  if (wizType === "scanlag") {
+  if (isPlateMap()) {
     const scIdx = headers.findIndex((h) => ["scanner", "scanner_id", "board"].includes(h.toLowerCase()));
     const plIdx = headers.findIndex((h) => ["plate", "plates", "plate_num", "slot"].includes(h.toLowerCase()));
     if (plIdx < 0) {
@@ -2690,7 +2695,7 @@ function inNumericRange(value, token) {
 function matchingMapRows(spec) {
   spec = spec.trim().toLowerCase();
   if (spec === "all" || spec === "*") return mapRows;
-  if (wizType === "scanlag") {
+  if (isPlateMap()) {
     const scannerNames = spec.split(",").map(name => name.trim());
     const namesOnly = !spec.includes(":") && !scannerNames.some(name => /^\d+(?:\s*-\s*\d+)?$/.test(name));
     const rules = spec.replace(/\s*,\s*/g, ",").replace(/\s*-\s*/g, "-").split(/\s+/);
@@ -2743,7 +2748,7 @@ function applyBulkFill() {
     row[col] = col === "exclude" ? parseBoolish(input.value) : input.value.trim();
   }
   $("bulk-status").textContent = 'Applied to ' + selected.length +
-    (wizType === "scanlag" ? " plates" : " positions") + (spec ? " (" + spec + ")" : " (checked)");
+    (isPlateMap() ? " plates" : " positions") + (spec ? " (" + spec + ")" : " (checked)");
   renderMapTable();
 }
 
@@ -2762,6 +2767,12 @@ function updateRunSummaryBanner() {
       `Scans: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${scanResult.n_scanners}</b> scanner${scanResult.n_scanners === 1 ? "" : "s"} · ` +
       `<b>${activeRows.length}</b> active plate${activeRows.length === 1 ? "" : "s"}${excludedCount ? ` (${excludedCount} excluded)` : ""} · ` +
       `<b>${labelled}</b> with condition labels${autoNote}`;
+  } else if (isPlateMap()) {
+    const activeRows = mapRows.filter((r) => !r.exclude);
+    $("run-summary").innerHTML =
+      `${escapeHtml(spec.icon || "🧫")} <b>${escapeHtml($("wiz-name").value.trim())}</b> · Folder: <b>📁 ${escapeHtml($("wiz-owner").value || "Hagai")}</b><br>` +
+      `Scans: <code>${escapeHtml(scanResult.raw_root)}</code> · <b>${activeRows.length}</b> active plate${activeRows.length === 1 ? "" : "s"}` +
+      (scanResult.summary_text ? ` · ${escapeHtml(scanResult.summary_text)}` : "");
   } else {
     const labelled = mapRows.filter((r) => (r.condition || "").trim()).length;
     $("run-summary").innerHTML =
@@ -2823,6 +2834,8 @@ async function handleWizardNext() {
 
     const scanSig = wizType === "scanlag"
       ? `scanlag|${rawDir}|${$("wiz-plates-per-scanner").value || 6}`
+      : wizType !== "microscopy"
+      ? `${wizType}|${rawDir}`
       : `microscopy|${rawDir}|${$("wiz-pattern").value.trim()}|${$("wiz-struct-ch").value.trim()}|${$("wiz-interval").value.trim()}`;
     if (scanResult && scanSig === lastScanSignature && mapRows.length > 0) {
       renderMapTable();
@@ -2861,6 +2874,18 @@ async function handleWizardNext() {
           (scDetails ? `<br><span style="color:var(--muted);">${scDetails}</span>` : "");
         $("bulk-range").placeholder = "Plates (e.g. 1-3, S1:4-6, all)";
         $("paste-text").placeholder = "Paste from Excel/CSV with header row (e.g. scanner, plate, condition, strain — or condition, scanner, plates)";
+      } else if (wizType !== "microscopy") {
+        // Plug-in plate types (e.g. spot plates): the scan step returns its own columns and rows.
+        scanResult = await apiJson("/hub-api/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ experiment_type: wizType, raw_dir: rawDir }),
+        });
+        mapColumns = (scanResult.map_columns || ["scanner", "plate", "exclude"]).slice();
+        mapRows = (scanResult.plate_rows || []).map((r) => ({ ...r, plate: String(r.plate), exclude: !!r.exclude }));
+        $("scan-summary").textContent = scanResult.summary_text || `Found ${mapRows.length} plates`;
+        $("bulk-range").placeholder = "Plates (e.g. 1-3, scan_a:1, all)";
+        $("paste-text").placeholder = "Paste from Excel/CSV with header row (scanner, plate, label, dilution_plate, …)";
       } else {
         const intervalVal = $("wiz-interval").value.trim();
         scanResult = await apiJson("/hub-api/scan", {
@@ -2940,6 +2965,9 @@ async function handleWizardSubmit() {
     payload.detector = $("wiz-sl-detector").value || "unet";
     payload.growth = $("wiz-sl-growth").value || "both";
     payload.merged_growth = $("wiz-sl-merged").value || "exclude";
+  } else if (wizType !== "microscopy") {
+    payload.plate_rows = cleanRows;
+    if (scanResult && scanResult.dilutions_csv) payload.dilutions_csv = scanResult.dilutions_csv;
   } else {
     const intervalVal = $("wiz-interval").value.trim();
     payload.position_rows = cleanRows;
@@ -3097,13 +3125,13 @@ $("btn-paste-apply").onclick = () => {
   setWizError("");
   try {
     const { outCols, parsed } = parseDelimited($("paste-text").value);
-    if (outCols.some(c => isReservedField(c) && !(wizType === "scanlag" && c === "exclude"))) {
+    if (outCols.some(c => isReservedField(c) && !(isPlateMap() && c === "exclude"))) {
       throw new Error("Pasted metadata contains a reserved field name.");
     }
     for (const c of outCols) {
       if (!mapColumns.includes(c)) mapColumns.push(c);
     }
-    if (wizType === "scanlag") {
+    if (isPlateMap()) {
       for (const row of mapRows) {
         const key = `${String(row.scanner).toLowerCase()}:${String(row.plate)}`;
         const match = parsed.get(key);
