@@ -107,6 +107,8 @@ review-project/
   latest_results.json      Convenience pointer; does not delete prior results
 ```
 
+If the project or the raw images move, for example from a Windows PC to a Linux cluster, record the new image folder with `lab-microscopy set-raw-root PROJECT FOLDER`. This writes `raw_root_override.json` and leaves `project.json` and `manifest.json` unchanged. The override applies only on computers where that folder exists, and each run records the folder it used. A partial copy is accepted and the number of missing images is printed. `segmentation.labels_dir` is an ordinary setting: edit it in `project.json`.
+
 Raw TIFFs stay in the acquisition folder and are never rewritten. The reader checks their hashes when opening them (cached for unchanged file metadata). Back up the entire review project and raw acquisition; review JSON alone does not contain images, masks or algorithm runs. Stop the server before copying the SQLite database, or use an SQLite-aware backup tool; copying only an active `.sqlite` file can omit its WAL.
 
 The viewer is a loopback-only application, not an Internet service or multi-user authentication system. It uses local-origin/session checks and revision conflicts. No telemetry, cloud storage, remote JavaScript or model download is included. A cloud deployment would require a different security and storage design.
