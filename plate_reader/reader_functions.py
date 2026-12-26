@@ -276,11 +276,17 @@ class ReaderExperiment:
             if min_r2 is not None and (not np.isfinite(r2) or r2 < min_r2):
                 continue
 
-            if not np.isfinite(best["mu"]) or slope > best["mu"]:
+            y0 = float(np.exp(z_s[k]))
+            tol = 1e-12 * max(1.0, abs(best["mu"])) if np.isfinite(best["mu"]) else 0.0
+            if (
+                not np.isfinite(best["mu"])
+                or slope > best["mu"] + tol
+                or (abs(slope - best["mu"]) <= tol and y0 > best["y0"])
+            ):
                 best = {
                     "mu": float(slope),
                     "t0": float(t[k]),
-                    "y0": float(np.exp(z_s[k])),
+                    "y0": y0,
                     "log_y0": float(z_s[k]),
                     "idx": int(k),
                     "r2": float(r2),
