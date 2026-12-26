@@ -152,8 +152,9 @@ def radial_growth(tracks: pd.DataFrame, cfg: FitConfig, use_merged: bool = False
             return pd.Series({"slope": np.nan, "r2": np.nan, "n": n, "lag_h": np.nan})
         slope, intercept = np.polyfit(g.time_h, g.y, 1)
         resid = g.y - (slope * g.time_h + intercept)
-        r2 = 1 - resid.var() / g.y.var() if g.y.var() > 0 else np.nan
-        lag = -intercept / slope if slope > 0 else np.nan  # where the line reaches sqrt(area) = 0
+        y_var = g.y.var()
+        r2 = 1 - resid.var() / y_var if y_var > 0 else np.nan
+        lag = -intercept / slope if (y_var > 0 and slope > 1e-12) else np.nan  # where the line reaches sqrt(area) = 0
         return pd.Series({"slope": slope, "r2": r2, "n": n, "lag_h": lag})
 
     if t.empty:
