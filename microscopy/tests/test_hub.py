@@ -704,6 +704,8 @@ def test_scanlag_conditions_csv_case_insensitive_and_layout_roundtrip(tmp_path):
         "print(json.dumps(df.to_dict(orient='records')))"
     )
     res = subprocess.run([sl_py, "-c", check_code], capture_output=True, text=True, timeout=60)
+    if res.returncode != 0 and "ModuleNotFoundError" in res.stderr:
+        pytest.skip(f"ScanLag dependencies not installed in {sl_py}: {res.stderr.splitlines()[-1]}")
     assert res.returncode == 0, res.stderr
     entries = json.loads(res.stdout)
     assert entries == [
