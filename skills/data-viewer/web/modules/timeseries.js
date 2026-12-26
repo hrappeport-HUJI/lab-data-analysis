@@ -63,6 +63,9 @@ TS.draw = () => {
   if (!TS.cfg || !(TS.cfg.panels || []).length || !window.Plotly) return;
   const ink = css("--ink"), muted = css("--muted"), line = css("--line"), accent = css("--accent");
   const rows = ROWS.filter(r => passFilters(r) && !state.excluded.has(r._id));
+  // Prefer the selected row when several rows really share the same trace.
+  const selected = rows.includes(picked) ? picked : null;
+  if (selected) rows.unshift(rows.splice(rows.indexOf(selected), 1)[0]);
   const n = TS.n, gap = .06, h = (1 - gap * (n - 1)) / n;
   const traces = [], shapes = [], annotations = [];
   const layout = { height: 70 + 230 * n, margin: { l: 64, r: 12, t: 26, b: 46 }, showlegend: false, hovermode: "closest",
@@ -74,28 +77,34 @@ TS.draw = () => {
     layout["yaxis" + ax] = { domain: [top - h, top], anchor: "x" + ax, type: c.scale === "log" ? "log" : "linear", title: { text: (TS.cfg.channels[c.channel] || {}).label || c.channel, font: { size: 11.5 } },
       gridcolor: line, linecolor: muted, showline: true, zeroline: false, ticks: "outside", tickcolor: muted, exponentformat: "power" };
     annotations.push({ xref: "paper", yref: "paper", x: 0, y: top, yanchor: "bottom", xanchor: "left", showarrow: false, text: `<b>${i + 1}. ${d.name}</b>`, font: { size: 12, color: ink } });
-    const seen = new Set(), pickedSid = picked ? picked[d.series_col] : null, mine = [], perRow = !!(TS.cfg.channels[c.channel] || {}).perRow;
+    const seen = new Set(), mine = [], perRow = !!TS.cfg.channels?.[c.channel]?.perRow;
+    const origin = r => c.x === "absolute" ? 0 : r[d.events?.[c.x]];
+    const active = selected && ok(origin(selected)) && TS.seriesOf(selected, c.channel, d) ? selected : null;
     for (const r of rows) {
-      const sid = r[d.series_col], key = perRow ? r._i : sid; if (sid == null || seen.has(key)) continue; seen.add(key);
-      const s = perRow ? TS.rowCurves[c.channel]?.get(r._i) : ((TS.cfg.series || {})[sid] || {})[c.channel]; if (!s) continue;
-      const off = c.x === "absolute" ? 0 : r[(d.events || {})[c.x]]; if (off == null) continue;
-      const isP = pickedSid != null && (perRow ? r === picked : sid === pickedSid), faded = picked && TS.fade && !isP;
+      const sid = r[d.series_col], off = origin(r);
+      if (sid == null || !ok(off)) continue;
+      const key = perRow ? r._i : JSON.stringify([sid, off]);
+      if (seen.has(key)) continue;
+      const s = TS.seriesOf(r, c.channel, d);
+      if (!s) continue;
+      seen.add(key);
+      const isP = r === active, faded = active && TS.fade && !isP;
       const col = styleOf(groupKey(r), r).color;
-      const tr = { type: "scattergl", mode: "lines", xaxis: "x" + ax, yaxis: "y" + ax, x: s.t.map(t => t - off), y: s.v, meta: (isP ? picked : r)._i,
+      const tr = { type: "scattergl", mode: "lines", xaxis: "x" + ax, yaxis: "y" + ax, x: s.t.map(t => t - off), y: s.v, meta: r._i,
         line: { color: faded ? hexA(col, .16) : col, width: isP ? 3.2 : 1.2 }, opacity: faded ? 1 : (isP ? 1 : .8),
-        hovertemplate: `<b>${label(isP ? picked : r)}</b><br>${sid}<br>%{x:.2f} h, %{y:.4g}<extra></extra>` };
+        hovertemplate: `<b>${label(r)}</b><br>${sid}<br>%{x:.2f} h, %{y:.4g}<extra></extra>` };
       (isP ? mine : traces).push(tr);
     }
     traces.push(...mine);  // the picked curve on top
-    if (picked) for (const [e, col] of Object.entries(d.events || {})) {
-      const t = picked[col]; if (t == null) continue; const off = c.x === "absolute" ? 0 : picked[(d.events || {})[c.x]]; if (off == null) continue;
+    if (active) for (const [e, col] of Object.entries(d.events || {})) {
+      const t = active[col], off = origin(active); if (!ok(t)) continue;
       shapes.push({ type: "line", xref: "x" + ax, x0: t - off, x1: t - off, yref: "paper", y0: top - h, y1: top, line: { color: accent, width: 1.2, dash: "dash" } });
       annotations.push({ xref: "x" + ax, x: t - off, yref: "paper", y: top, yanchor: "top", xanchor: "left", showarrow: false, text: " " + e, font: { size: 10.5, color: accent } });
     }
   }
   const hint = document.getElementById("ts-hint");
   hint.dataset.base = hint.dataset.base || hint.textContent;
-  hint.textContent = (picked ? `Highlighted: ${label(picked)}. ` : "") + hint.dataset.base;
+  hint.textContent = (selected && traces.some(t => t.meta === selected._i) ? `Highlighted: ${label(selected)}. ` : "") + hint.dataset.base;
   Plotly.react("ts-plot", traces, layout, { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"], toImageButtonOptions: { format: "svg", filename: "curves" } });
 };
 
@@ -105,14 +114,31 @@ TS.views = new WeakMap();
 TS.asCurve = s => { if (!s) return null; let c = TS.views.get(s);
   if (!c) { c = new Expr.Curve(Float64Array.from(s.t, x => x ?? NaN), Float64Array.from(s.v, x => x ?? NaN)); TS.views.set(s, c); } return c; };
 TS.plain = c => ({ t: Array.from(c.t), v: Array.from(c.v, x => Number.isFinite(x) ? x : null) });
-TS.rowCurves = {};  // channel computed per row: {channel: Map(row index -> {t, v})}
-// A row's series for a channel: through the first panel whose series column names a series with that channel.
-TS.seriesOf = (r, ch) => { const cfg = TSC(); if ((cfg.channels || {})[ch]?.perRow) return TS.rowCurves[ch]?.get(r._i) || null;
-  for (const p of cfg.panels || []) { const s = ((cfg.series || {})[r[p.series_col]] || {})[ch]; if (s) return s; } return null; };
+// A row may refer to different series in different panels. Keep those curves separate.
+TS.rowCurves = {};
+TS.rowKey = (r, sid) => JSON.stringify([r._i, sid]);
+TS.seriesOf = (r, ch, panel) => {
+  const cfg = TSC(), sid = r[panel.series_col];
+  if (cfg.channels?.[ch]?.perRow) return TS.rowCurves[ch]?.get(TS.rowKey(r, sid)) || null;
+  return cfg.series?.[sid]?.[ch] || null;
+};
+TS.panelsFor = names => (TSC().panels || []).filter(p => names.every(n => COLS[n] || TS.channelsOf(p).includes(n)));
 OBS.curves = {
   names: () => Object.entries(TSC().channels || {}).map(([name, m]) => ({ name, label: m.label || name })),
   has: n => !!(TSC().channels || {})[n],
-  get: (r, n) => TS.asCurve(TS.seriesOf(r, n)),
+  // A scalar needs one unambiguous source for every channel in the expression.
+  scalarSource(names, index) {
+    const panels = TS.panelsFor(names);
+    if (index != null) {
+      const p = TS.def(index);
+      if (!panels.includes(p)) throw new Error("Choose a panel offering all channels in this expression");
+      return p;
+    }
+    if (new Set(panels.map(p => p.series_col)).size !== 1)
+      throw new Error("Choose a single source with panel (zero-based index) for this expression");
+    return panels[0];
+  },
+  get: (r, n, panel) => TS.asCurve(TS.seriesOf(r, n, panel)),
   // {n, sample, bySeries | byRow}: computed per series when the expression reads only curves, else per row.
   compute(c, pure) {
     const cfg = TSC(), out = new Map(); let sample = null;
@@ -121,8 +147,11 @@ OBS.curves = {
       for (const [sid, s] of Object.entries(cfg.series || {})) keep(sid, sid, c.eval(n => TS.asCurve(s[n])));
       return { n: out.size, sample, bySeries: out };
     }
-    const idOf = r => { for (const p of cfg.panels || []) if (r[p.series_col] != null) return r[p.series_col]; return r._id; };
-    for (const r of ROWS) keep(r._i, idOf(r), c.eval(n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : TS.asCurve(TS.seriesOf(r, n))));
+    for (const p of TS.panelsFor(c.names)) for (const r of ROWS) {
+      const sid = r[p.series_col], key = TS.rowKey(r, sid);
+      if (sid == null || out.has(key)) continue;
+      keep(key, sid, c.eval(n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : TS.asCurve(TS.seriesOf(r, n, p))));
+    }
     return { n: out.size, sample, byRow: out };
   },
   put(def, res) {

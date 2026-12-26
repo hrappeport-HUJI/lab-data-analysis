@@ -368,7 +368,7 @@ try {
   v.add_observable({name: 'Aw', expr: 'A[1:3] / 2'}); out.awT = S2.series.w1.Aw.t; out.awV = S2.series.w1.Aw.v;   // times 1, 2 kept
   out.awPanel = TS.channelsOf(TS.def(0)).includes('Aw') && !TSC().channels.Aw.perRow;
   v.add_observable({name: 'Ax', expr: 'A * x'});                                                      // reads a row column: one curve per row
-  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.rowCurves.Ax.get(r0._i).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
+  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.seriesOf(r0, "Ax", TS.def(0)).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
   v.add_observable({name: 'rise2', expr: 'cross(A, 3.5) - t_event'}); out.rise2 = w('w1').rise2;     // 1.5
   v.add_observable({name: 'growth', expr: 'gradient(A)'}); out.growth = S2.series.w2.growth.v;         // 1 everywhere
   try { v.add_observable({name: 'bad', expr: 'A ^ 2'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
@@ -518,3 +518,44 @@ const restored=v.remove_points({ids:['b'],restore:true}).changed;
 return [stats.within[0].group,stats.within[0].n,link,changed,kept,restored,ROWS[1].i,ROWS[1].id];
 """)
     assert got == ["All", 5, "https://example.org/b", 1, list("acde"), 1, 9, 100002 if derived else 100000]
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+def test_series_origins_selection_and_panel_bound_expressions(tmp_path):
+    df = pd.DataFrame({"key": list("abcd"), "source": ["s"] * 4, "target": ["t"] * 4,
+                       "origin": [None, 1, 2, 2], "factor": [2] * 4, "i": [99] * 4})
+    cfg = {"channels": {"OD": {"label": "Signal"}},
+           "series": {sid: {"OD": {"t": [1, 2, 3], "v": values}}
+                      for sid, values in [("s", [1, 2, 3]), ("t", [4, 5, 6])]},
+           "panels": [{"name": col, "series_col": col, "events": {"start": "origin"}, "x": "start"}
+                      for col in ("source", "target")]}
+    spec = {"id": "key", "title": "Shared series", "features": {"timeseries": cfg},
+            "columns": {"factor": {}, "origin": {}, "i": {},
+                        "source": {"kind": "category"}, "target": {"kind": "category"}}}
+    page = tmp_path / "series.html"
+    stub = tmp_path / "plot.js"
+    stub.write_text(PLOT_STUB)
+    bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, plot=document.getElementById('ts-plot');
+const initial=plot.data.filter(t=>t.xaxis==='x').map(t=>[t.meta,t.x]);
+showPick(ROWS[3]);
+const selected=plot.data.find(t=>t.xaxis==='x' && t.line.width>2);
+plot.plotly_click({points:[{data:selected}]});
+const identity=picked._id;
+v.remove_points({ids:['d']});
+const cleared=plot.layout.shapes.length===0 && plot.data.every(t=>t.line.width<2 && t.meta!==3);
+v.add_observable({name:'normal',expr:'OD * factor'});
+TS.choice[0].channel=TS.choice[1].channel='normal'; TS.draw();
+const curves=plot.data.filter(t=>t.meta===1).map(t=>t.y);
+let error='';
+try { v.add_observable({name:'bad',expr:'max(OD)'}); } catch(e) {error=e.message;}
+v.add_observable({name:'at',expr:'interp(2, normal.t, normal)',panel:1});
+document.getElementById('ob-panel').value='0';
+document.getElementById('ob-name').value='fromSource';
+document.getElementById('ob-expr').value='max(OD)';
+document.getElementById('ob-add').click();
+return [initial,selected.x,identity,cleared,curves,error.includes('panel'),ROWS[1].at,ROWS[1].fromSource];
+""")
+    assert got == [[[1, [0, 1, 2]], [2, [-1, 0, 1]]], [-1, 0, 1], "d", True,
+                   [[2, 4, 6], [8, 10, 12]], True, 10, 3]

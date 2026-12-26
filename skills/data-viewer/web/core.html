@@ -138,6 +138,7 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
       <div class="ob-name"><input type="text" id="ob-name" placeholder="name" aria-label="Name of the new observable" spellcheck="false" autocomplete="off"><span aria-hidden="true">=</span></div>
       <div class="ob-wrap"><textarea id="ob-expr" rows="1" spellcheck="false" autocomplete="off" aria-label="Expression" aria-autocomplete="list" aria-controls="ob-menu" aria-expanded="false"></textarea>
         <ul id="ob-menu" class="ob-menu" role="listbox" hidden></ul></div>
+      <select id="ob-panel" aria-label="Source panel for scalar results" hidden></select>
       <div id="ob-preview" class="ob-preview" role="status" aria-live="polite"></div>
       <div class="ob-actions"><button class="btn" id="ob-add" type="button">Add</button><button class="btn" id="ob-cancel" type="button" hidden>Cancel</button></div>
       <details class="ob-help"><summary>Syntax and examples</summary><div id="ob-help-body"></div></details>
@@ -247,7 +248,8 @@ function obsCompile(expr) {
 function obsCompute(def) {
   const c = obsCompile(def.expr);
   if (c.type === "number") {
-    const get = r => n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : OBS.curves.get(r, n);
+    const panel = c.names.some(n => !COLS[n]) ? OBS.curves.scalarSource(c.names, def.panel) : null;
+    const get = r => n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : OBS.curves.get(r, n, panel);
     const values = ROWS.map(r => c.eval(get(r))); return { type: "number", compiled: c, values, n: values.filter(ok).length };
   }
   if (!OBS.curves) throw new Error("This page has no curves");
@@ -255,7 +257,9 @@ function obsCompute(def) {
   return { type: "curve", compiled: c, ...res };
 }
 function defineObs(def, fromSpec = false) {
+  const source = def.kind === "metric" ? def.panel ?? 0 : def.panel;
   def = Expr.fromLegacy(def, d => OBS.curves?.event(d));
+  if (source != null && S.features?.timeseries?.panels?.length > 1) def.panel = source;
   if (!NAME_RE.test(def.name || "")) throw new Error("Give a name: letters, digits and _, not starting with a digit");
   if (nameTaken(def.name)) throw new Error(`The name ${def.name} is already used`);
   const res = obsCompute(def), label = def.label || `${def.name} = ${def.expr}`;
@@ -653,13 +657,21 @@ const fmtN = v => Math.abs(v) >= 1e4 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toEx
 function buildObsUI() {
   const nameEl = document.getElementById("ob-name"), exprEl = document.getElementById("ob-expr"), menu = document.getElementById("ob-menu"),
     prev = document.getElementById("ob-preview"), add = document.getElementById("ob-add"), cancel = document.getElementById("ob-cancel");
+  const source = document.getElementById("ob-panel"), panels = S.features?.timeseries?.panels || [];
+  if (panels.length > 1) {
+    source.hidden = false;
+    source.add(new Option("Scalar source · automatic", ""));
+    panels.forEach((p, i) => source.add(new Option(p.name, String(i))));
+    source.onchange = () => preview();
+  }
+  const sourcePanel = () => source.value === "" ? {} : { panel: Number(source.value) };
   const grow = () => { exprEl.style.height = "auto"; exprEl.style.height = exprEl.scrollHeight + 2 + "px"; };
   // ---- preview: what the expression gives, or where it fails
   const preview = () => {
     const src = exprEl.value; prev.className = "ob-preview"; prev.replaceChildren();
     if (!src.trim()) { prev.textContent = ""; return; }
     const out = (cls, ...parts) => { prev.className = "ob-preview " + cls; prev.append(...parts); };
-    let res; try { res = obsCompute({ expr: src }); }
+    let res; try { res = obsCompute({ expr: src, ...sourcePanel() }); }
     catch (e) { const p = e.pos ?? null, el = document.createElement("span"); el.textContent = e.message;
       if (p != null && src.trim()) { const code = document.createElement("code"), mark = document.createElement("mark");
         mark.textContent = src.slice(p, p + 1) || " "; code.append(src.slice(Math.max(0, p - 14), p), mark, src.slice(p + 1, p + 10)); out("bad", el, document.createElement("br"), code); }
@@ -705,9 +717,9 @@ function buildObsUI() {
   exprEl.onclick = () => { if (!menu.hidden) openMenu(false); };
   nameEl.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); exprEl.focus(); } };
   // ---- add / update
-  const reset = () => { OBUI.editing = null; nameEl.value = ""; exprEl.value = ""; grow(); add.textContent = "Add"; cancel.hidden = true; prev.replaceChildren(); prev.className = "ob-preview"; };
+  const reset = () => { source.value = ""; OBUI.editing = null; nameEl.value = ""; exprEl.value = ""; grow(); add.textContent = "Add"; cancel.hidden = true; prev.replaceChildren(); prev.className = "ob-preview"; };
   add.onclick = () => {
-    const def = { name: nameEl.value.trim(), expr: exprEl.value.trim() };
+    const def = { name: nameEl.value.trim(), expr: exprEl.value.trim(), ...sourcePanel() };
     if (!def.name) { out2("Give the observable a name"); nameEl.focus(); return; }
     const old = OBUI.editing ? obsNamed(OBUI.editing) : null, at = old ? OBS.items.indexOf(old) : -1;
     try {
@@ -723,7 +735,7 @@ function buildObsUI() {
   };
   const out2 = msg => { prev.className = "ob-preview bad"; prev.textContent = msg; };
   cancel.onclick = reset;
-  OBUI.edit = it => { OBUI.editing = it.fromSpec ? null : it.def.name; nameEl.value = it.fromSpec ? "" : it.def.name; exprEl.value = it.def.expr; grow();
+  OBUI.edit = it => { source.value = it.def.panel ?? ""; OBUI.editing = it.fromSpec ? null : it.def.name; nameEl.value = it.fromSpec ? "" : it.def.name; exprEl.value = it.def.expr; grow();
     add.textContent = it.fromSpec ? "Add" : "Update"; cancel.hidden = it.fromSpec; (it.fromSpec ? nameEl : exprEl).focus(); preview(); };
   // ---- syntax help, with examples from this page's own names
   // examples use this page's names; for numbers, columns with fractional values (not counts or plate positions)
@@ -877,12 +889,12 @@ const TOOLS = [
     execute: i => { const ids = new Set(i.ids || []); const rs = i.where && i.where.length ? rowsWhere(i.where) : ROWS.filter(r => ids.has(r._id)); let n = 0;
       rs.forEach(r => { if (i.restore ? state.excluded.delete(r._id) : !state.excluded.has(r._id) && state.excluded.add(r._id)) n++; }); saveExcluded(); draw(); return { changed: n, removed_total: state.excluded.size }; } },
   { name: "add_observable", description: "Define a new observable, as the page's 'Add observable' box does; it is kept in this browser. "
-      + "{name, expr}: expr is a numpy-style expression over the page's numeric columns and curve channels (describe_data lists them). "
+      + "{name, expr, panel?}: panel is a zero-based source index for scalar results with ambiguous channels. expr is a numpy-style expression over the page's numeric columns and curve channels (describe_data lists them). "
       + "Its result decides the kind: a number per row becomes a numeric column, a curve becomes a curve channel that keeps each value's time. "
       + "Examples: 'red_24h / green_24h', 'OD[-1]', 'max(OD.loc[2:8])', 'OD.t[argmax(OD)]', 'cross(OD, 0.2)', 'gradient(log(OD))', 'mScarlet / GFP', 'OD[OD.t > 5]'. "
       + "Operators + - * / ** // %, comparisons, & | ~; indexing [i], [a:b:s], [condition]; .t (times), .loc[from:to] or .loc[time] (by time); "
       + "functions (np. prefix optional): " + Object.keys(Expr.FUN).join(", ") + ". Reductions skip missing reads; a curve combined with another keeps the left one's times.",
-    inputSchema: { type: "object", properties: { name: { type: "string" }, expr: { type: "string" }, label: { type: "string" }, scale: { type: "string" } }, required: ["name", "expr"] },
+    inputSchema: { type: "object", properties: { name: { type: "string" }, expr: { type: "string" }, panel: { type: "integer" }, label: { type: "string" }, scale: { type: "string" } }, required: ["name", "expr"] },
     execute: i => { const res = defineObs({ ...i }); saveObs(); obsChanged(); draw();
       return { added: i.name, kind: res.type === "number" ? "number per row (numeric column)" : "curve (curve channel)", n: res.n }; } },
   { name: "remove_observable", description: "Remove an observable defined in the viewer (not one that is part of the page, nor one another observable uses).",
