@@ -98,6 +98,11 @@ CSV_SKIP_COLUMNS = {
     "f0_length_z", "f0_area_z", "pi_0", "pi_max", "pi_last", "flags",
     "contains_gap", "contains_defocus_pause", "used_transient_contact_split",
     "pipe_decision", "pipe_upper_frame", "pipe_end_reason",
+    "lag_h", "event_h", "followed_h", "pi_ratio", "pi_delta", "x_px", "y_px",
+    "division_time_min", "division_lag_h", "event_time_h", "pi_surge_frame",
+    "raw_outcome", "raw_decision", "raw_fate", "fate", "founder_type", "is_doublet",
+    "pi_status", "reviewed", "changed_by_review", "excluded_reason", "primary_tag",
+    "failure_tags", "confidence", "review_note", "review_actor", "review_updated_at",
     "dec_89", "ev_89", "end_reason_89",
 }
 
@@ -177,53 +182,85 @@ def _founder_type(rec, outcome):
     return "singlet"
 
 
+def _position_key(value):
+    text = str(value).strip()
+    return text[3:] if text.lower().startswith("pos") and text[3:].isdigit() else text
+
+
 def _load_metrics_csv(path):
-    """Load optional per-founder metrics CSV into lookup tables."""
+    """Index unique keys only. None records ambiguity even after a third duplicate."""
+    by_id, by_label = {}, {}
     if path is None:
-        return {}, {}, []
-    csv_path = Path(path)
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Metrics CSV not found: {csv_path}")
-    by_id = {}
-    by_pos_label = {}
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return by_id, by_label, []
+
+    def index(table, key, row):
+        table[key] = None if key in table else row
+
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
-        fieldnames = list(reader.fieldnames or [])
+        columns = [c for c in reader.fieldnames or [] if c not in CSV_SKIP_COLUMNS and not c.startswith("_")]
         for row in reader:
             fid = (row.get("founder_id") or row.get("id") or "").strip()
+            pos = _position_key(row.get("pos") or row.get("position") or row.get("field") or "")
+            label = (row.get("label0") or row.get("f0_label_id") or "").strip()
             if fid:
-                by_id[fid] = row
-            pos_val = (row.get("pos") or row.get("position") or row.get("field") or "").strip()
-            lbl_val = (row.get("label0") or row.get("f0_label_id") or "").strip()
-            if pos_val and lbl_val:
-                by_pos_label[(pos_val, lbl_val)] = row
-    return by_id, by_pos_label, fieldnames
+                index(by_id, fid, row)
+                if pos:
+                    index(by_id, (pos, fid), row)
+            if pos and label:
+                index(by_label, (pos, label), row)
+    return by_id, by_label, columns
 
 
-def _match_csv_row(pos, rec, by_id, by_pos_label):
-    if not by_id and not by_pos_label:
-        return None
-    rec_id = str(rec.get("id") or "").strip()
-    if rec_id and rec_id in by_id:
-        return by_id[rec_id]
-    fid = str(rec.get("founder_id") or "").strip()
-    if fid and fid in by_id:
-        return by_id[fid]
-    pos_keys = [str(pos)]
-    if str(pos).lower().startswith("pos"):
-        pos_keys.append(str(pos)[3:])
-    label_candidates = []
-    label0_ids = rec.get("label0_ids")
-    if isinstance(label0_ids, list) and label0_ids:
-        label_candidates.append(str(label0_ids[0]))
-    if fid:
-        label_candidates.append(fid)
-    for pk in pos_keys:
-        for lk in label_candidates:
-            hit = by_pos_label.get((pk, lk))
-            if hit is not None:
-                return hit
+def _record_ids(rec):
+    return tuple(dict.fromkeys(str(rec[k]).strip() for k in ("founder_id", "id") if rec.get(k) is not None))
+
+
+def _match_csv_row(pos, rec, by_id, by_label):
+    pos = _position_key(pos)
+    ids = _record_ids(rec)
+    for fid in ids:
+        if (pos, fid) in by_id:
+            return by_id[pos, fid]
+    labels = rec.get("label0_ids") or []
+    for label in [*labels[:1], rec.get("founder_id")]:
+        if (pos, str(label)) in by_label:
+            return by_label[pos, str(label)]
+    for fid in ids:
+        row = by_id.get(fid)
+        if row and not (row.get("pos") or row.get("position") or row.get("field")):
+            return row
     return None
+
+
+def _metric_enrichment(path, tracking_by_pos):
+    by_id, by_label, columns = _load_metrics_csv(path)
+    # A single unqualified CSV row is still ambiguous for repeated tracking IDs.
+    if by_id:
+        seen = set()
+        for tracking in tracking_by_pos.values():
+            for rec in tracking.get("records") or []:
+                for fid in _record_ids(rec):
+                    if fid in seen:
+                        by_id[fid] = None
+                    seen.add(fid)
+
+    def enrich(pos, rec):
+        values = {k: v for k in CSV_METRIC_SPECS if (v := _finite_float(rec.get(k))) is not None}
+        row = _match_csv_row(pos, rec, by_id, by_label)
+        if row is not None:
+            for col in columns:
+                text = (row.get(col) or "").strip()
+                if col in values or not text or text.lower() in {"nan", "none", "null"}:
+                    continue
+                num = _finite_float(text)
+                if num is not None:
+                    values[col] = num
+                elif col not in CSV_METRIC_SPECS:
+                    values[col] = text
+        return values, row is not None
+
+    return columns, enrich
 
 
 def _round_num(value):
@@ -364,12 +401,7 @@ def build_explorer_bundle(
     """Aggregate all loaded positions into a Data Viewer bundle."""
     if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
         raise ValueError("review_mode must be 'adjudicated', 'raw', or 'reviewed_only'")
-    by_id, by_pos_label, csv_fields = _load_metrics_csv(metrics_csv)
-    extra_csv_cols = [
-        col for col in csv_fields
-        if col in CSV_METRIC_SPECS or (col not in CSV_SKIP_COLUMNS and not col.startswith("_"))
-    ]
-
+    extra_csv_cols, enrich = _metric_enrichment(metrics_csv, tracking_by_pos)
     pos_meta_reserved = {"pos", "label", "strain", "condition"}
     extra_pos_cols = []
     for entry in positions:
@@ -487,26 +519,13 @@ def build_explorer_bundle(
                 if raw_val is not None and str(raw_val).strip():
                     row.setdefault("_pos_str", {})[col] = str(raw_val).strip()
 
-            for metric_key in CSV_METRIC_SPECS:
-                val = _finite_float(rec.get(metric_key))
-                if val is not None:
-                    row[metric_key] = _round_num(val)
-
-            csv_row = _match_csv_row(pos, rec, by_id, by_pos_label)
-            if csv_row is not None:
-                csv_matched += 1
-                for col in extra_csv_cols:
-                    raw = csv_row.get(col)
-                    if raw is None:
-                        continue
-                    text = str(raw).strip()
-                    if not text or text.lower() in {"nan", "none", "null"}:
-                        continue
-                    val = _finite_float(text)
-                    if val is not None:
-                        row[col] = _round_num(val)
-                    else:
-                        row.setdefault("_csv_str", {})[col] = text
+            metrics, matched = enrich(pos, rec)
+            csv_matched += matched
+            for col, value in metrics.items():
+                if isinstance(value, str):
+                    row.setdefault("_csv_str", {})[col] = value
+                else:
+                    row[col] = _round_num(value)
             rows.append(row)
 
     rmeta = review_meta or {}
@@ -917,11 +936,7 @@ def export_founders_csv(
     if review_mode not in {"adjudicated", "raw", "reviewed_only"}:
         raise ValueError("review_mode must be 'adjudicated', 'raw', or 'reviewed_only'")
 
-    by_id, by_pos_label, csv_fields = _load_metrics_csv(metrics_csv)
-    extra_csv_cols = [
-        col for col in csv_fields
-        if col not in CSV_SKIP_COLUMNS and not col.startswith("_")
-    ]
+    extra_csv_cols, enrich = _metric_enrichment(metrics_csv, tracking_by_pos)
     pos_meta_reserved = {"pos", "label", "strain", "condition"}
     extra_pos_cols = []
     for entry in positions:
@@ -1082,10 +1097,6 @@ def export_founders_csv(
                 "pi_max": _fmt(pi_max),
                 "pi_last": _fmt(pi_last),
                 "pi_ratio": _fmt(pi_ratio),
-                "area0": _fmt(_finite_float(rec.get("area0"))),
-                "max_area": _fmt(_finite_float(rec.get("max_area"))),
-                "last_area": _fmt(_finite_float(rec.get("last_area"))),
-                "growth_ratio": _fmt(_finite_float(rec.get("growth_ratio"))),
                 "x_px": _fmt(_finite_float(rec.get("x"))),
                 "y_px": _fmt(_finite_float(rec.get("y"))),
                 "excluded_reason": str(
@@ -1105,11 +1116,9 @@ def export_founders_csv(
             for col in extra_pos_cols:
                 if col not in row and entry.get(col) is not None:
                     row[col] = _fmt(entry.get(col))
-            csv_row = _match_csv_row(pos, rec, by_id, by_pos_label)
-            if csv_row is not None:
-                for col in extra_csv_cols:
-                    if col not in row and csv_row.get(col) not in (None, ""):
-                        row[col] = str(csv_row.get(col)).strip()
+            metrics, _ = enrich(pos, rec)
+            for col, value in metrics.items():
+                row.setdefault(col, _fmt(value))
             rows_out.append(row)
 
     buf = io.StringIO()

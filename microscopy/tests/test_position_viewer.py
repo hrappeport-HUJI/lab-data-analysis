@@ -796,3 +796,35 @@ def test_project_binding_rejects_mismatched_manifest_or_run(tmp_path):
         )
 
 
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_metrics_are_position_scoped_and_preserve_reviewed_lag(tmp_path, reverse):
+    import csv
+    import io
+    from microscopy.position_viewer import explorer
+
+    positions = [{"pos": p} for p in ("1", "2")]
+    rows = []
+    tracking_data = {}
+    for p in ("1", "2"):
+        records = []
+        for i, fid in enumerate(("F1", "T1")):
+            records.append(dict(founder_id=fid, decision="divided", reviewed=True,
+                                last_single_frame=1, division_frame=3, raw_division_frame=2,
+                                raw_last_single_frame=1, raw_decision="divided"))
+            rows.append(f"Pos{p},{fid},{100 * int(p) + i},99,99\n")
+        tracking_data[p] = dict(times=[0, 3600, 7200, 10800], records=records)
+    path = tmp_path / "metrics.csv"
+    path.write_text("position,founder_id,area0,lag_h,division_lag_h\n" +
+                    "".join(reversed(rows) if reverse else rows))
+    assert explorer._load_metrics_csv(path)[0]["F1"] is None
+    for mode, lag in (("adjudicated", 2), ("raw", 1.5)):
+        options = dict(metrics_csv=path, review_mode=mode)
+        data = explorer.build_explorer_bundle(positions, tracking_data, **options)["data"]
+        exported = list(csv.DictReader(io.StringIO(explorer.export_founders_csv(positions, tracking_data, **options))))
+        assert data["area0"] == [100, 101, 200, 201] == [float(r["area0"]) for r in exported]
+        assert data["lag_h"] == [lag] * 4 == [float(r["division_lag_h"]) for r in exported]
+        assert "lag_h" not in exported[0]
+    path.write_text("position,founder_id,area0\n,F1,10\n3,T1,20\n")
+    assert "area0" not in explorer.build_explorer_bundle(positions, tracking_data, metrics_csv=path)["data"]
