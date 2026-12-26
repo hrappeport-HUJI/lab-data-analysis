@@ -408,7 +408,7 @@ function bootViewer(B, opts = {}) {
       y_limits: state.lim.y.some(v => v != null) ? state.lim.y : undefined,
       color_by: state.colorBy, split_by: state.splitBy || null, split_style: state.splitStyle,
       filters: Object.fromEntries(Object.entries(state.filters).map(([c, s]) => [c, [...s]])),
-      outliers: state.outliers, band: state.band, hist: state.hist,
+      outliers: state.outliers, fence: state.fence, limfilter: state.limfilter, band: state.band, hist: state.hist,
     };
   }
   applyView(first);
@@ -618,7 +618,6 @@ function bootViewer(B, opts = {}) {
     const pad = (hi - lo || 1) * .04; lo -= pad; hi += pad;
     if (ok(a)) lo = T.f(a); if (ok(b)) hi = T.f(b); if (hi <= lo) hi = lo + 1; return [lo, hi];
   }
-  let lastSel = null;
   let picked = null;
   const focusEvents = B.focus?.all_events || [];
   const focusControl = document.getElementById("show-focus");
@@ -675,7 +674,6 @@ function bootViewer(B, opts = {}) {
 
   function draw() {
     const sel = select(), groups = Object.keys(sel), Tx = tf("x"), Ty = tf("y");
-    lastSel = sel;
     const ink = css("--ink"), muted = css("--muted"), line = css("--line"), panel = css("--panel");
     const all = groups.flatMap(g => [...sel[g].used, ...sel[g].outl, ...sel[g].removed]);
     const xs = [...all, ...groups.flatMap(g => sel[g].band)].map(r => r[state.x]).filter(ok), ys = all.map(r => r[state.y]).filter(ok);
@@ -796,7 +794,8 @@ function bootViewer(B, opts = {}) {
     });
     const outside = groups.flatMap(g => sel[g].used).filter(r => !inLim(r)).length;
     document.getElementById("note").textContent = outside ? `${outside} point${outside > 1 ? "s" : ""} lie outside the axis limits${state.limfilter ? " and are left out of the statistics" : " but still count in the statistics"}.` : "";
-    renderStats(sel, groups, inLim);
+    const stats = statsFor(sel, groups, inLim);
+    renderStats(stats);
     renderExcluded();
     syncControls();
     const expHint = document.getElementById("export-csv-hint");
@@ -806,6 +805,7 @@ function bootViewer(B, opts = {}) {
     }
     hook("drawn", sel);
     reportHeight();
+    return stats;
   }
 
   function statsFor(sel, groups, inLim, x = state.x, y = state.y) {
@@ -824,8 +824,7 @@ function bootViewer(B, opts = {}) {
     }
     return { within, between };
   }
-  function renderStats(sel, groups, inLim) {
-    const { within, between } = statsFor(sel, groups, inLim);
+  function renderStats({ within, between }) {
     document.getElementById("t-within").innerHTML = `<thead><tr><th>${groupTitle()}</th><th>n</th><th>${short(state.x)} median (mean)</th><th>${short(state.y)} median (mean)</th><th>Spearman ρ</th><th>p</th><th>Holm p</th></tr></thead><tbody>` +
       within.map(w => `<tr><td class="name"><span class="sw" style="vertical-align:-1px;margin-right:6px;background:${styleOf(w.group).color}"></span>${w.group}</td><td>${w.n}</td><td>${fmt(w.x_median)} (${fmt(w.x_mean)})</td><td>${fmt(w.y_median)} (${fmt(w.y_mean)})</td>` +
         `<td>${isFinite(w.rho) ? (w.rho >= 0 ? "+" : "") + w.rho.toFixed(2) : "–"}</td><td>${fmtP(w.p)}</td><td class="${w.p_holm < .05 ? "sig" : ""}">${fmtP(w.p_holm)} ${stars(w.p_holm)}</td></tr>`).join("") + "</tbody>";
@@ -979,6 +978,7 @@ function bootViewer(B, opts = {}) {
     document.querySelectorAll("[data-split]").forEach(b => { b.setAttribute("aria-pressed", String(b.dataset.split === state.splitStyle)); b.disabled = !state.splitBy; });
     document.querySelectorAll("[data-hist]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.hist === state.hist)));
     document.querySelectorAll("#filters input[type=checkbox]").forEach(c => c.checked = state.filters[c.dataset.col].has(c.dataset.val));
+    document.getElementById("fence").value = state.fence;
     for (const k of ["outliers", "band", "limfilter", "showexcl", "trend"]) document.getElementById(k).checked = state[k];
   }
 
@@ -1081,9 +1081,7 @@ function bootViewer(B, opts = {}) {
         if (ys) state.scale.y = ys === "log" ? "log" : "linear";
         if (Array.isArray(xl)) state.lim.x = [xl[0] ?? null, xl[1] ?? null];
         if (Array.isArray(yl)) state.lim.y = [yl[0] ?? null, yl[1] ?? null];
-        draw();
-        const st = statsFor(lastSel, Object.keys(lastSel), null);
-        return { view: viewOf(), within: st.within.map(w => ({ group: w.group, n: w.n, rho: w.rho, p_holm: w.p_holm })) };
+        return { view: viewOf(), ...draw() };
       },
     },
   ];

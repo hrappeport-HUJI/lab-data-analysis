@@ -431,3 +431,53 @@ def test_a_blank_category_is_a_value_of_its_own(tmp_path):
     bv.write_viewer(df, spec, tmp_path / "v.html")
     back, _ = bv.read_viewer_data(tmp_path / "v.html")
     assert back.grp[[7, 8]].isna().all() and back.grp[0] == "a"
+
+
+# Capture the exact traces sent to Plotly and run its registered callbacks offline.
+PLOT_STUB = """
+window.Plotly = {react(id, data, layout) {
+  const el = document.getElementById(id);
+  el.data = data; el.layout = layout;
+  el.on = (name, handler) => { el[name] = handler; };
+}};
+"""
+
+
+def _probe_page(page, code):
+    probe = """<script>
+const output = document.createElement('pre'); output.id = 'probe';
+try { output.textContent = JSON.stringify((() => {
+""" + code + """
+})()); } catch(e) { output.textContent = 'ERROR ' + e.stack; }
+document.body.appendChild(output);
+</script>"""
+    page.write_text(page.read_text(encoding="utf-8").replace("</body>", probe + "</body>"), encoding="utf-8")
+    return _render(page)
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+@pytest.mark.parametrize("explorer", [True, False])
+def test_view_statistics_and_population_settings_round_trip(tmp_path, explorer):
+    import json
+    df = pd.DataFrame({"x": range(5), "y": range(5), "group": ["all"] * 5})
+    spec = {"title": "Limits", "columns": {"x": {}, "y": {}, "group": {"kind": "category"}}}
+    page = tmp_path / "limits.html"
+    if explorer:
+        template = Path(__file__).parents[3] / "microscopy/position_viewer/web/explorer.html"
+        html = template.read_text(encoding="utf-8").replace("<!--PLOTLY-->", "<script>" + PLOT_STUB + "</script>")
+        page.write_text(html.replace('loadExplorer("adjudicated");',
+                                     "bootViewer(" + json.dumps(bv.bundle(df, spec)) + ");"), encoding="utf-8")
+    else:
+        stub = tmp_path / "plot.js"
+        stub.write_text(PLOT_STUB)
+        bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, first=v.set_view({x_limits:[1,3],limfilter:true,fence:2});
+const saved=JSON.parse(JSON.stringify(v.describe_data().current_view));
+const all=v.set_view({limfilter:false,fence:4});
+const restored=v.set_view(saved);
+return [first.within[0].n, first.within[0].rho, all.within[0].n, restored.within[0].n,
+        document.querySelector('#t-within tbody td:nth-child(2)').textContent,
+        document.getElementById('limfilter').checked, document.getElementById('fence').value];
+""")
+    assert got == [3, None, 5, 3, "3", True, "2"]
