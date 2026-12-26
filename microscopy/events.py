@@ -2,6 +2,34 @@
 
 from collections import defaultdict
 
+# Every decision a founder can have in a run or a review. Readers (workbench, analysis) must cover all.
+DECISIONS = (
+    "division",
+    "lost",
+    "no_division",
+    "exclude",
+    "not_assessed",  # baseline-only run
+    "not_segmented",  # no usable mask at the founder's first frame
+    "pi_positive_death",
+    "ghost_lysis",
+)
+
+
+def count_decisions(founders):
+    """Founders per decision, summing to ``len(founders)``, and the unrecognised values found.
+
+    Values outside DECISIONS are counted under ``unresolved``; that key exists only when there are some.
+    """
+    counts = dict.fromkeys(DECISIONS, 0)
+    unknown = set()
+    for founder in founders:
+        decision = founder["decision"]
+        if decision not in DECISIONS:
+            unknown.add(str(decision))
+            decision = "unresolved"
+        counts[decision] = counts.get(decision, 0) + 1
+    return counts, sorted(unknown)
+
 
 def quality_map(data):
     result = {

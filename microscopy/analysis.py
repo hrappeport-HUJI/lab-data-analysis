@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from .storage import Project, write_json, utc
 from .review import materialize
-from .events import summarize
+from .events import DECISIONS, count_decisions, summarize
 from .measurement import measure
 
 
@@ -252,10 +252,7 @@ def analyze(project, run_id=None, reviewed_only=False):
     pd.DataFrame(strata).to_csv(out / "stratified_summaries.csv", index=False)
     pd.DataFrame(correlations).to_csv(out / "correlations.csv", index=False)
     pd.DataFrame(stats).to_csv(out / "summaries.csv", index=False)
-    status_counts = {
-        s: sum(f["decision"] == s for f in selected)
-        for s in ["division", "lost", "no_division", "exclude", "not_assessed"]
-    }
+    status_counts, unknown = count_decisions(selected)
     summary = {
         "schema_version": 1,
         "result_id": result_id,
@@ -271,6 +268,11 @@ def analyze(project, run_id=None, reviewed_only=False):
         "correlations": correlations,
         "comparisons": tests,
         "warnings": data["needs_review"]
+        + (
+            [f"Unrecognised decisions counted as unresolved: {', '.join(unknown)}"]
+            if unknown
+            else []
+        )
         + [
             "First observed division includes the first cell cycle. Tracking loss is not a negative growth observation.",
             "Fields are not established independent culture replicates. Inference requires appropriate exchangeability.",
@@ -296,11 +298,15 @@ def descriptive_outputs(table, out, policy):
     correlations = []
     for i, (metric, g) in enumerate(table.groupby("metric")):
         conditions = sorted(g.condition.unique())
+        # The usual outcomes always get a panel; any other outcome gets one when it occurs.
+        present = set(g.decision.dropna())
         decisions = ["all", "division", "lost", "no_division"]
+        decisions += [d for d in DECISIONS if d in present and d not in decisions]
+        decisions += sorted(present - set(decisions))
         fig, axes = plt.subplots(
             len(conditions),
             len(decisions),
-            figsize=(13, max(3, 2.5 * len(conditions))),
+            figsize=(3.25 * len(decisions), max(3, 2.5 * len(conditions))),
             squeeze=False,
         )
         bins = np.histogram_bin_edges(g.value, bins="auto")
