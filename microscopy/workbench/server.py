@@ -71,6 +71,14 @@ def local_addresses():
         names |= {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
     except OSError:
         pass
+    # The hostname may only resolve to loopback. Ask the routing table for
+    # the default IPv4 interface using a documentation address (no data sent).
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("192.0.2.1", 9))
+            names.add(route.getsockname()[0])
+    except OSError:
+        pass
     return names
 
 
