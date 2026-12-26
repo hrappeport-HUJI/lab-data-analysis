@@ -75,6 +75,8 @@ def check_spec(df, spec):
     if not cols:
         errs.append("spec['columns'] is empty")
     for name, meta in cols.items():
+        if name in {"_id", "_i"}:
+            errs.append(f"column {name!r} is reserved for row metadata")
         if name not in df.columns:
             errs.append(f"column {name!r} is not in the table")
         if meta.get("kind", "number") not in ("number", "category"):
@@ -83,7 +85,7 @@ def check_spec(df, spec):
     nums = set(cols) - cats
     if spec.get("id") and spec["id"] not in df.columns:
         errs.append(f"id column {spec['id']!r} is not in the table")
-    elif spec.get("id") and df[spec["id"]].duplicated().any():
+    elif spec.get("id") and df[spec["id"]].map(str).duplicated().any():
         errs.append(f"id column {spec['id']!r} has duplicate values")
     if not nums:
         errs.append("at least one numeric column is needed for the axes")
@@ -232,7 +234,7 @@ def _check_derived(spec, nums, cats, ts):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
             errs.append(f"{where}: name must be letters, digits and _, not starting with a digit")
             continue
-        if name in nums or name in cats or name in chans:
+        if name in {"_id", "_i"} or name in nums or name in cats or name in chans:
             errs.append(f"{where}: name is already a column or channel")
             continue
         if kind == "metric":
@@ -274,7 +276,7 @@ def _check_derived(spec, nums, cats, ts):
 
 
 def _num(v):
-    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+    if pd.isna(v) or not math.isfinite(float(v)):
         return None
     return float(f"{float(v):.4g}")
 

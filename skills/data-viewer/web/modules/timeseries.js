@@ -62,7 +62,7 @@ TS.controls = () => {
 TS.draw = () => {
   if (!TS.cfg || !(TS.cfg.panels || []).length || !window.Plotly) return;
   const ink = css("--ink"), muted = css("--muted"), line = css("--line"), accent = css("--accent");
-  const rows = ROWS.filter(r => passFilters(r) && !state.excluded.has(r.id));
+  const rows = ROWS.filter(r => passFilters(r) && !state.excluded.has(r._id));
   const n = TS.n, gap = .06, h = (1 - gap * (n - 1)) / n;
   const traces = [], shapes = [], annotations = [];
   const layout = { height: 70 + 230 * n, margin: { l: 64, r: 12, t: 26, b: 46 }, showlegend: false, hovermode: "closest",
@@ -76,12 +76,12 @@ TS.draw = () => {
     annotations.push({ xref: "paper", yref: "paper", x: 0, y: top, yanchor: "bottom", xanchor: "left", showarrow: false, text: `<b>${i + 1}. ${d.name}</b>`, font: { size: 12, color: ink } });
     const seen = new Set(), pickedSid = picked ? picked[d.series_col] : null, mine = [], perRow = !!(TS.cfg.channels[c.channel] || {}).perRow;
     for (const r of rows) {
-      const sid = r[d.series_col], key = perRow ? r.i : sid; if (sid == null || seen.has(key)) continue; seen.add(key);
-      const s = perRow ? TS.rowCurves[c.channel]?.get(r.i) : ((TS.cfg.series || {})[sid] || {})[c.channel]; if (!s) continue;
+      const sid = r[d.series_col], key = perRow ? r._i : sid; if (sid == null || seen.has(key)) continue; seen.add(key);
+      const s = perRow ? TS.rowCurves[c.channel]?.get(r._i) : ((TS.cfg.series || {})[sid] || {})[c.channel]; if (!s) continue;
       const off = c.x === "absolute" ? 0 : r[(d.events || {})[c.x]]; if (off == null) continue;
       const isP = pickedSid != null && (perRow ? r === picked : sid === pickedSid), faded = picked && TS.fade && !isP;
       const col = styleOf(groupKey(r), r).color;
-      const tr = { type: "scattergl", mode: "lines", xaxis: "x" + ax, yaxis: "y" + ax, x: s.t.map(t => t - off), y: s.v, meta: (isP ? picked : r).i,
+      const tr = { type: "scattergl", mode: "lines", xaxis: "x" + ax, yaxis: "y" + ax, x: s.t.map(t => t - off), y: s.v, meta: (isP ? picked : r)._i,
         line: { color: faded ? hexA(col, .16) : col, width: isP ? 3.2 : 1.2 }, opacity: faded ? 1 : (isP ? 1 : .8),
         hovertemplate: `<b>${label(isP ? picked : r)}</b><br>${sid}<br>%{x:.2f} h, %{y:.4g}<extra></extra>` };
       (isP ? mine : traces).push(tr);
@@ -107,7 +107,7 @@ TS.asCurve = s => { if (!s) return null; let c = TS.views.get(s);
 TS.plain = c => ({ t: Array.from(c.t), v: Array.from(c.v, x => Number.isFinite(x) ? x : null) });
 TS.rowCurves = {};  // channel computed per row: {channel: Map(row index -> {t, v})}
 // A row's series for a channel: through the first panel whose series column names a series with that channel.
-TS.seriesOf = (r, ch) => { const cfg = TSC(); if ((cfg.channels || {})[ch]?.perRow) return TS.rowCurves[ch]?.get(r.i) || null;
+TS.seriesOf = (r, ch) => { const cfg = TSC(); if ((cfg.channels || {})[ch]?.perRow) return TS.rowCurves[ch]?.get(r._i) || null;
   for (const p of cfg.panels || []) { const s = ((cfg.series || {})[r[p.series_col]] || {})[ch]; if (s) return s; } return null; };
 OBS.curves = {
   names: () => Object.entries(TSC().channels || {}).map(([name, m]) => ({ name, label: m.label || name })),
@@ -121,8 +121,8 @@ OBS.curves = {
       for (const [sid, s] of Object.entries(cfg.series || {})) keep(sid, sid, c.eval(n => TS.asCurve(s[n])));
       return { n: out.size, sample, bySeries: out };
     }
-    const idOf = r => { for (const p of cfg.panels || []) if (r[p.series_col] != null) return r[p.series_col]; return r.id; };
-    for (const r of ROWS) keep(r.i, idOf(r), c.eval(n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : TS.asCurve(TS.seriesOf(r, n))));
+    const idOf = r => { for (const p of cfg.panels || []) if (r[p.series_col] != null) return r[p.series_col]; return r._id; };
+    for (const r of ROWS) keep(r._i, idOf(r), c.eval(n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : TS.asCurve(TS.seriesOf(r, n))));
     return { n: out.size, sample, byRow: out };
   },
   put(def, res) {

@@ -368,7 +368,7 @@ try {
   v.add_observable({name: 'Aw', expr: 'A[1:3] / 2'}); out.awT = S2.series.w1.Aw.t; out.awV = S2.series.w1.Aw.v;   // times 1, 2 kept
   out.awPanel = TS.channelsOf(TS.def(0)).includes('Aw') && !TSC().channels.Aw.perRow;
   v.add_observable({name: 'Ax', expr: 'A * x'});                                                      // reads a row column: one curve per row
-  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.rowCurves.Ax.get(r0.i).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
+  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.rowCurves.Ax.get(r0._i).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
   v.add_observable({name: 'rise2', expr: 'cross(A, 3.5) - t_event'}); out.rise2 = w('w1').rise2;     // 1.5
   v.add_observable({name: 'growth', expr: 'gradient(A)'}); out.growth = S2.series.w2.growth.v;         // 1 everywhere
   try { v.add_observable({name: 'bad', expr: 'A ^ 2'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
@@ -481,3 +481,40 @@ return [first.within[0].n, first.within[0].rho, all.within[0].n, restored.within
         document.getElementById('limfilter').checked, document.getElementById('fence').value];
 """)
     assert got == [3, None, 5, 3, "3", True, "2"]
+
+
+def test_serialized_row_ids_and_nullable_numbers():
+    df = pd.DataFrame({"key": [1, "1"], "x": pd.Series([1, pd.NA], dtype="Int64")})
+    spec = {"id": "key", "columns": {"x": {}}}
+    with pytest.raises(ValueError, match="duplicate"):
+        bv.bundle(df, spec)
+    df["key"] = ["a", "b"]
+    assert bv.bundle(df, spec)["data"]["x"] == [1, None]
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+@pytest.mark.parametrize("derived", [False, True])
+def test_numeric_only_with_id_and_i_columns(tmp_path, derived):
+    df = pd.DataFrame({"key": list("abcde"), "x": range(5), "y": range(5),
+                       "id": range(100001, 100006), "i": range(8, 13)})
+    spec = {"title": "Numeric", "id": "key", "columns": {"x": {}, "y": {}},
+            "features": {"links": [{"url": "https://example.org/{id}"}]}}
+    if derived:
+        spec["derived"] = [{"name": "id", "expr": "100001+x"}, {"name": "i", "expr": "8+x"}]
+    else:
+        spec["columns"].update(id={}, i={})
+    page = tmp_path / "numeric.html"
+    stub = tmp_path / "plot.js"
+    stub.write_text(PLOT_STUB)
+    bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, stats=v.set_view({}), plot=document.getElementById('plot');
+const data=plot.data.find(t=>t.customdata && t.customdata.length);
+plot.plotly_click({points:[{customdata:data.customdata[1]}]});
+const link=document.querySelector('#pick a').href;
+const changed=v.remove_points({ids:['b']}).changed;
+const kept=v.query_rows({current_view_only:true}).rows.map(r=>r._id);
+const restored=v.remove_points({ids:['b'],restore:true}).changed;
+return [stats.within[0].group,stats.within[0].n,link,changed,kept,restored,ROWS[1].i,ROWS[1].id];
+""")
+    assert got == ["All", 5, "https://example.org/b", 1, list("acde"), 1, 9, 100002 if derived else 100000]
