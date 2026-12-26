@@ -1104,7 +1104,7 @@ def build(config, facts):
     plots = config.get("plots", {})
     nb = Notebook()
 
-    nb.md(f"# {config['title']}\n\n**Purpose.** {config['purpose']}\n\n{reader_markdown(config, info, facts.get("partial_channels"))}\n\n"
+    nb.md(f"# {config['title']}\n\n**Purpose.** {config['purpose']}\n\n{reader_markdown(config, info, facts.get('partial_channels'))}\n\n"
           f"**Plate layout.** Map: `{config['plate_map']}`. {config['layout_description']}\n\n{background_markdown(config)}"
           + (f"\n\n**Lab notebook.** [[{config['zettelkasten_note']}]]" if config.get("zettelkasten_note") else ""))
     code_dir = Path(__file__).resolve().parents[1]

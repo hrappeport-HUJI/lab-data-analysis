@@ -38,12 +38,17 @@ def test_radial_growth_fits_sqrt_area_until_merge():
 
 def test_radial_growth_extrapolated_lag():
     t = 6 + np.arange(12) * 0.25
-    tracks = pd.DataFrame({"scanner": "A", "plate": 1, "colony_id": [1] * 12 + [2] * 12, "frame": np.tile(np.arange(12), 2),
-                           "time_h": np.tile(t, 2), "merged": False,
-                           "area_px": np.r_[(2.0 * (t - 5)) ** 2, np.full(12, 50.0)]})  # colony 2 does not grow
+    tracks = pd.DataFrame({
+        "scanner": "A", "plate": 1,
+        "colony_id": [1] * 12 + [2] * 12 + [3] * 12,
+        "frame": np.tile(np.arange(12), 3),
+        "time_h": np.tile(t, 3), "merged": False,
+        "area_px": np.r_[(2.0 * (t - 5)) ** 2, np.full(12, 50.0), (10.0 + 1.0 * t) ** 2],
+    })  # colony 2 does not grow; colony 3 extrapolates to a negative lag (allowed)
     g = radial_growth(tracks, FitConfig()).set_index("colony_id")
     assert g.lag_h[1] == pytest.approx(5.0)  # sqrt(area) = 2 (t - 5) reaches zero at t = 5 h
-    assert np.isnan(g.lag_h[2])  # slope 0: no estimate
+    assert np.isnan(g.lag_h[2])  # constant area / slope 0: no estimate
+    assert g.lag_h[3] == pytest.approx(-10.0)  # negative extrapolated lag preserved
 
 
 def test_doubling_time():
