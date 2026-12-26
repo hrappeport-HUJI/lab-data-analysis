@@ -809,7 +809,7 @@ function showPick(r, redraw = true) {
   hook("picked", r); if (!r) return;
   const head = document.createElement("div"); head.className = "pick-head";
   const t = document.createElement("b"); t.textContent = label(r); head.append(t);
-  hook("pickActions", { ...r, id: r._id }, head);
+  hook("pickActions", r, head);
   const rm = document.createElement("button"); rm.className = "btn"; rm.type = "button";
   rm.textContent = state.excluded.has(r._id) ? "Put back" : "Remove from plot";
   rm.onclick = () => { state.excluded.has(r._id) ? state.excluded.delete(r._id) : state.excluded.add(r._id); saveExcluded(); showPick(r); };

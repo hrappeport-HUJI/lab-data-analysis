@@ -498,7 +498,7 @@ def test_numeric_only_with_id_and_i_columns(tmp_path, derived):
     df = pd.DataFrame({"key": list("abcde"), "x": range(5), "y": range(5),
                        "id": range(100001, 100006), "i": range(8, 13)})
     spec = {"title": "Numeric", "id": "key", "columns": {"x": {}, "y": {}},
-            "features": {"links": [{"url": "https://example.org/{id}"}]}}
+            "features": {"links": [{"url": "https://example.org/{id}"}], "cdf": {"column": "x"}}}
     if derived:
         spec["derived"] = [{"name": "id", "expr": "100001+x"}, {"name": "i", "expr": "8+x"}]
     else:
@@ -514,10 +514,11 @@ plot.plotly_click({points:[{customdata:data.customdata[1]}]});
 const link=document.querySelector('#pick a').href;
 const changed=v.remove_points({ids:['b']}).changed;
 const kept=v.query_rows({current_view_only:true}).rows.map(r=>r._id);
+const cdf=document.getElementById('cdf-plot').data[0].name;
 const restored=v.remove_points({ids:['b'],restore:true}).changed;
-return [stats.within[0].group,stats.within[0].n,link,changed,kept,restored,ROWS[1].i,ROWS[1].id];
+return [stats.within[0].group,stats.within[0].n,link,changed,kept,cdf,restored,ROWS[1].i,ROWS[1].id];
 """)
-    assert got == ["All", 5, "https://example.org/b", 1, list("acde"), 1, 9, 100002 if derived else 100000]
+    assert got == ["All", 5, "https://example.org/b", 1, list("acde"), "All (4)", 1, 9, 100002 if derived else 100000]
 
 
 @pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")

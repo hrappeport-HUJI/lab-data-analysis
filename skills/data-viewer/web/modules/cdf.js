@@ -48,7 +48,7 @@ CDF.draw = () => {
   const traces = [];
   let minPos = 1, hiddenX = 0;
   for (const g of groupsShown()) {
-    const vals = ROWS.filter(r => groupKey(r) === g && passFilters(r) && !state.excluded.has(r.id) && ok(r[col])).map(r => r[col]);
+    const vals = ROWS.filter(r => groupKey(r) === g && passFilters(r) && !state.excluded.has(r._id) && ok(r[col])).map(r => r[col]);
     const c = CDF.curve(vals); if (!c.n) continue;
     minPos = Math.min(minPos, 1 / c.n);
     // A log y axis cannot show the final 0 (the curve ends at 1/n); a log x axis cannot show values <= 0.
