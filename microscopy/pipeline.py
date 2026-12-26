@@ -7,6 +7,7 @@ from functools import partial
 import tempfile
 import time
 import multiprocessing
+import inspect
 import json
 import subprocess
 import zipfile
@@ -18,7 +19,7 @@ from .adapters import get_adapter
 from .colony import ColonyEvents
 from .founder_tracker import FounderV2Events
 from .images import read_frame, quality
-from .storage import Project, utc, write_json, file_digest
+from .storage import Project, utc, write_json, digest, file_digest
 from .system import lower_priority
 from importlib.metadata import version, PackageNotFoundError
 import platform
@@ -85,8 +86,7 @@ def validate_graph(observations, edges):
     return byid, parents, children
 
 
-def _field_plan(p, cfg, baseline_only, field):
-    sp = cfg.get("segmentation", {})
+def _structure_records(p, cfg, baseline_only, field):
     structural = cfg["structure_channel"]
     records = sorted(
         (
@@ -96,8 +96,13 @@ def _field_plan(p, cfg, baseline_only, field):
         ),
         key=lambda r: r["frame"],
     )
-    if baseline_only:
-        records = records[:1]
+    return records[:1] if baseline_only else records
+
+
+def _field_plan(p, cfg, baseline_only, field):
+    sp = cfg.get("segmentation", {})
+    structural = cfg["structure_channel"]
+    records = _structure_records(p, cfg, baseline_only, field)
     fsp = sp
     threshold_used = None
     if sp.get("threshold_from_first_frame") and field not in sp.get("threshold_by_field", {}):
@@ -380,8 +385,87 @@ def _follow_field(job):
     return fi, (observations, edges, founders, qc, events, threshold_used, planes)
 
 
-def _reusable_labels(p, resume_from, cfg, segmenter, selected):
-    """Map field -> labels path prefix in an earlier run with identical segmentation settings."""
+def _code_commit():
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _named_files(value, name):
+    """(name, path) of every existing file named by a string or Path inside a nested setting."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _named_files(item, f"{name}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            yield from _named_files(item, f"{name}.{index}")
+    elif isinstance(value, (str, Path)) and str(value):
+        try:
+            if Path(value).is_file():
+                yield name, Path(value)
+        except (OSError, ValueError):  # not a possible path, e.g. a long description
+            pass
+
+
+def _segmentation_inputs(cfg, segmenter, records_by_field):
+    """Fingerprint of what the label planes depend on besides the images and the settings.
+
+    ``files``: model weights and other files named by the segmentation settings or held by the segmenter.
+    ``frames``: per field, one file per frame for segmenters that read them (null: not there yet).
+    ``code``: source of the segmenter's classes, as whole modules except for a class defined in the
+    launching script, which is itself edited to add ``resume_from``. ``code_commit`` is recorded for information only,
+    so that a run which failed in tracking can be resumed after a fix that leaves segmentation alone.
+    """
+    sp = cfg.get("segmentation", {})
+    found = [*_named_files(sp, "segmentation"), *_named_files(getattr(segmenter, "__dict__", {}), "segmenter")]
+    files = {name: file_digest(path) for name, path in found}
+    frames = {}
+    input_path = getattr(segmenter, "input_path", None)
+    if input_path is not None:
+        for field, records in records_by_field.items():
+            paths = {r["frame"]: Path(input_path(r, sp)) for r in records}
+            frames[field] = {
+                str(frame): file_digest(path) if path.is_file() else None for frame, path in paths.items()
+            }
+    code = {}
+    for cls in type(segmenter).__mro__[:-1]:
+        name = f"{cls.__module__}.{cls.__qualname__}"
+        try:
+            code[name] = (digest(inspect.getsource(cls)) if cls.__module__ == "__main__"
+                          else file_digest(inspect.getsourcefile(cls)))
+        except (OSError, TypeError):  # defined interactively: there is no source to compare
+            code[name] = None
+    return {"schema_version": 1, "package_version": __version__, "code_commit": _code_commit(),
+            "files": files, "frames": frames, "code": code}
+
+
+def _changed_inputs(earlier, current, reuse):
+    """What changed since the earlier run, counting only frames whose saved label plane would be reused."""
+    changed = []
+    if earlier["package_version"] != current["package_version"]:
+        changed.append(f"package version {earlier['package_version']} -> {current['package_version']}")
+    for kind, title in [("files", "file"), ("code", "segmenter code")]:
+        a, b = earlier[kind], current[kind]
+        changed += [f"{title} {name}" for name in sorted(a.keys() | b.keys()) if a.get(name) != b.get(name)]
+    for field, now in current["frames"].items():
+        before = earlier["frames"].get(field, {})
+        frames = [
+            int(frame) for frame, value in now.items()
+            if field in reuse and (reuse[field] / f"{int(frame):09}.npz").exists()
+            and (value is None or before.get(frame) != value)
+        ]
+        if frames:
+            changed.append(f"labels of field {field}, {len(frames)} frame(s) from frame {min(frames)}")
+    return changed
+
+
+def _reusable_labels(p, resume_from, cfg, segmenter, selected, inputs):
+    """Map field -> labels path prefix in an earlier run with identical segmentation settings and inputs."""
     started = p.run_path(resume_from) / "started.json"
     if not started.exists():
         raise ValueError(f"Run {resume_from} has no started.json; it cannot be resumed")
@@ -395,7 +479,16 @@ def _reusable_labels(p, resume_from, cfg, segmenter, selected):
         raise ValueError(f"Run {resume_from} used different segmentation settings; start a fresh run")
     labels = p.run_path(resume_from) / "labels"
     index = {field: i for i, field in enumerate(earlier["fields"])}
-    return {f: _Prefix(labels, index[f]) for f in selected if f in index}
+    reuse = {f: _Prefix(labels, index[f]) for f in selected if f in index}
+    recorded = earlier.get("segmentation_inputs")
+    if recorded is None:
+        raise ValueError(f"Run {resume_from} did not record its segmentation inputs (older version), so "
+                         "its saved labels cannot be checked; start a fresh run")
+    changed = _changed_inputs(recorded, inputs, reuse)
+    if changed:
+        raise ValueError(f"Segmentation inputs changed since run {resume_from}: {'; '.join(changed)}. "
+                         "Its saved labels are out of date; start a fresh run")
+    return reuse
 
 
 class _Prefix:
@@ -414,7 +507,8 @@ def _class(obj):
 
 def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=False, resume_from=None):
     """Run segmentation and tracking. ``resume_from``: id of an earlier run (usually one that failed
-    part-way) whose saved label planes are reused when its segmentation settings are identical."""
+    part-way) whose saved label planes are reused. Refused if the segmentation settings, precomputed
+    labels, model weights, segmenter code or package version changed since."""
     p = project if isinstance(project, Project) else Project(project)
     cfg = json.loads(json.dumps(p.config))
     cfg["analysis_scope"] = "baseline_only" if baseline_only else "time_series"
@@ -432,14 +526,16 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
         if unknown:
             raise ValueError(f"Unknown pilot fields: {unknown}")
         selected = [f for f in selected if f in fields]
-    reuse = _reusable_labels(p, resume_from, cfg, segmenter, selected) if resume_from else {}
-    n_frames = sum(1 for r in p.manifest if r["channel"] == structural and r["field"] in selected)
-    check_disk(directory, need_gb=n_frames * LABEL_PLANE_MB / 1024)
-    write_json(directory / "started.json", {"config": cfg, "fields": selected, "segmenter_class": _class(segmenter),
-                                            "resumed_from": resume_from, "created_at": utc()})
     try:
-
-
+        inputs = _segmentation_inputs(
+            cfg, segmenter, {field: _structure_records(p, cfg, baseline_only, field) for field in selected})
+        reuse = _reusable_labels(p, resume_from, cfg, segmenter, selected, inputs) if resume_from else {}
+        n_frames = sum(1 for r in p.manifest if r["channel"] == structural and r["field"] in selected)
+        check_disk(directory, need_gb=n_frames * LABEL_PLANE_MB / 1024)
+        write_json(directory / "started.json", {
+            "config": cfg, "fields": selected, "segmenter_class": _class(segmenter),
+            "resumed_from": resume_from, "created_at": utc(),
+            "raw_root_used": str(p.raw), "segmentation_inputs": inputs})
         field_workers = int(cfg.get("field_workers", 1))
         if not 1 <= field_workers <= 8:
             raise ValueError("field_workers must be 1-8")
@@ -522,14 +618,6 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
                    "replay_s": replay_s, "workers": workers, "field_workers": field_workers})
         validate_graph(observations, edges)
         check_disk(directory)  # room for run.json before publishing it
-        try:
-            commit = subprocess.check_output(
-                ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-        except (OSError, subprocess.CalledProcessError):
-            commit = None
         dependencies = {}
         for name in ["numpy", "scipy", "pandas", "tifffile", "Pillow", "matplotlib", "scikit-image"]:
             try:
@@ -550,7 +638,8 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
             "manifest_digest": cfg["manifest_digest"],
             "created_at": utc(),
             "package_version": __version__,
-            "code_commit": commit,
+            "code_commit": inputs["code_commit"],
+            "raw_root_used": str(p.raw),
             "config": cfg,
             "segmenter_class": type(segmenter).__module__
             + "."

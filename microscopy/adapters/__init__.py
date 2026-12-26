@@ -8,7 +8,13 @@ class Segmenter(Protocol):
     def segment(
         self, image: np.ndarray, *, context: dict, parameters: dict
     ) -> np.ndarray:
-        """Return nonnegative integer labels with the image's Y,X shape."""
+        """Return nonnegative integer labels with the image's Y,X shape.
+
+        Files that determine the labels are fingerprinted so that a changed file is noticed on resume.
+        Files named by a segmentation setting or by an attribute of the segmenter (model weights) are
+        found automatically. A segmenter that reads one file per frame also defines
+        ``input_path(context, parameters) -> Path``.
+        """
 
 
 class Tracker(Protocol):
