@@ -4,7 +4,7 @@ viewerModule("links", {
   pickActions(cfg, r, head) {
     for (const l of Array.isArray(cfg) ? cfg : []) {
       const a = document.createElement("a");
-      a.href = l.url.replace(/\{(\w+)\}/g, (_, k) => encodeURIComponent(k === "id" ? r.id : (r[k] ?? "")));
+      a.href = l.url.replace(/\{(\w+)\}/g, (_, k) => encodeURIComponent(k === "id" ? r._id : (r[k] ?? "")));
       a.target = "_blank"; a.rel = "noopener"; a.textContent = (l.name || "Open") + " ↗"; head.append(a);
     }
   },

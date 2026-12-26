@@ -38,7 +38,7 @@ from ._format import (
 )
 from .explorer import _position_focus, build_explorer_bundle, export_founders_csv
 from .hub import HubManager, _slugify, browse_directories, fold_name
-from .review_store import StandaloneReviewStore, apply_standalone_review
+from .review_store import CANONICAL_TO_VIEWER_DECISION, StandaloneReviewStore, apply_standalone_review
 
 WEB = Path(__file__).parent / "web"
 LOOPBACK = {"127.0.0.1", "localhost"}
@@ -68,18 +68,12 @@ FORK_EXPLORER_TIMEOUT_S = 120
 # Each fork Explorer request starts a Python process; bound how many run at once.
 _FORK_EXPLORER_SLOTS = threading.BoundedSemaphore(2)
 
-_CANONICAL_TO_VIEWER_DECISION = {
-    "division": "divided",
-    "lost": "unresolved",
-    "exclude": "excluded",
-    "no_division": "not_grown",
-    "not_assessed": "not_assessed",
-}
 _VIEWER_TO_CANONICAL_DECISION = {
     "division": "division",
     "divided": "division",
     "lost": "lost",
     "loss": "lost",
+    "ghost_lysis": "lost",
     "unresolved": "lost",
     "no_division": "no_division",
     "no division": "no_division",
@@ -539,8 +533,8 @@ class PositionDataset:
             fid = rec.get("founder_id")
             row = rows_by_id.get(fid)
             if row is not None:
-                raw_dec = _CANONICAL_TO_VIEWER_DECISION.get(row["raw_decision"], row["raw_decision"])
-                eff_dec = _CANONICAL_TO_VIEWER_DECISION.get(row["decision"], row["decision"])
+                raw_dec = CANONICAL_TO_VIEWER_DECISION.get(row["raw_decision"], row["raw_decision"])
+                eff_dec = CANONICAL_TO_VIEWER_DECISION.get(row["decision"], row["decision"])
                 merged["raw_decision"] = raw_dec
                 merged["raw_division_frame"] = (
                     to_idx(row["raw_upper_frame"]) if raw_dec == "divided" else None
@@ -610,7 +604,10 @@ class PositionDataset:
     def _apply_standalone_overlay(self, pos, base_meta, revision, ops_by_key):
         frames = base_meta.get("frames")
         records = [
-            apply_standalone_review(rec, ops_by_key.get((str(pos), str(rec.get("founder_id")))), frames=frames)
+            apply_standalone_review(
+                rec, ops_by_key.get((str(pos), str(rec.get("founder_id")))),
+                frames=frames, n_frames=len(base_meta["times"]),
+            )
             for rec in base_meta["records"]
         ]
         return dict(
@@ -784,6 +781,9 @@ json.dump(result, sys.stdout, allow_nan=False)
             raise ValueError("expected_revision must be an integer")
 
         base_meta, _ = self._position_base(pos)
+        rec = next((r for r in base_meta["records"] if str(r.get("founder_id")) == founder_id), None)
+        if rec is None:
+            raise ValueError(f"Unknown founder {founder_id!r} in position {pos!r}")
         frames = base_meta.get("frames")
         n_frames = len(base_meta["times"])
         frames_set = {int(f) for f in frames} if isinstance(frames, list) else None
@@ -831,7 +831,11 @@ json.dump(result, sys.stdout, allow_nan=False)
                 op["lower_frame"] = to_manifest_frame("lower_frame_idx", "lower_frame")
                 op["upper_frame"] = to_manifest_frame("upper_frame_idx", "upper_frame")
             elif decision == "no_division":
-                op["full_window_verified"] = bool(payload.get("full_window_verified", True))
+                if payload.get("full_window_verified") is not True:
+                    raise ValueError("Confirm identity throughout the recording for a no-division decision")
+                if rec.get("delayed_start") or rec.get("baseline_frame", 0) != 0:
+                    raise ValueError("Delayed-start founder cannot establish full-window absence of division")
+                op["full_window_verified"] = True
             for opt_key in (
                 "failure_tags",
                 "primary_tag",
@@ -854,12 +858,6 @@ json.dump(result, sys.stdout, allow_nan=False)
                 )
                 new_revision = int(saved["revision"])
             else:
-                rec = next(
-                    (r for r in base_meta["records"] if str(r.get("founder_id")) == founder_id),
-                    None,
-                )
-                if rec is None:
-                    raise ValueError(f"Unknown founder {founder_id!r} in position {pos!r}")
                 if action == "set_event" and op["decision"] in {"division", "lost"}:
                     lo, up = op.get("lower_frame"), op.get("upper_frame")
                     base_fr = rec.get("baseline_frame", 0)
@@ -874,7 +872,7 @@ json.dump(result, sys.stdout, allow_nan=False)
             current_rev = self._current_review_revision()
             meta, _ = self.position_data(pos)
             current_rec = next(
-                (r for r in meta["records"] if r.get("founder_id") == founder_id),
+                (r for r in meta["records"] if str(r.get("founder_id")) == founder_id),
                 None,
             )
             return 409, {
@@ -891,15 +889,14 @@ json.dump(result, sys.stdout, allow_nan=False)
 
         meta, _ = self.position_data(pos)
         updated_rec = next(
-            (r for r in meta["records"] if r.get("founder_id") == founder_id),
+            (r for r in meta["records"] if str(r.get("founder_id")) == founder_id),
             None,
         )
-        bundle = self.explorer_bundle("adjudicated")
+        # Explorer refreshes independently on viewer:review-updated.
         return 200, {
             "revision": new_revision,
             "pos": pos,
             "founder": updated_rec,
-            "review_summary": bundle.get("review_summary"),
         }
 
     def _array(self, pos, filename):

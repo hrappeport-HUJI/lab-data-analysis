@@ -69,6 +69,24 @@ assert.strictEqual(run('cross(OD, 0.2, "down")').v, null); // never falls to it
 assert.strictEqual(run("len(OD[3:])").v, 7);
 r = run("where(OD > 0.1, 1, 0)"); assert.deepStrictEqual(arr(r.v), t.map(x => +(0.01 * Math.exp(0.5 * x) > 0.1)));
 
+// Uneven samples, missing neighbours, masks, and inferred observable kinds.
+row.quad = C([0, 1, 3], [0, 1, 9]);
+row.gaps = C([0, 1, 2, 3, 4], [2, NaN, 6, NaN, 10]);
+assert.deepStrictEqual(arr(run("0 < quad < 3").v), [0, 1, 0]);
+assert.deepStrictEqual(arr(run("quad[0 < quad <= 1]").v), [1]);
+assert.strictEqual(run("2 < 1 < 3").v, 0);
+assert.strictEqual(run("interp(1, quad.t, quad)").type, "number");
+assert.strictEqual(run("interp(1, quad.t, quad)").v, 1);
+assert.strictEqual(run("interp(quad.t, quad.t, quad)").type, "curve");
+assert.deepStrictEqual(arr(run("gradient(quad)").v), [1, 2, 4]);
+assert.strictEqual(run("quad[::-1].loc[1]").v, 1);
+assert.strictEqual(run("quad[::-1].loc[2]").v, 5);
+for (const i of [0, 2, 4]) assert.strictEqual(run(`gaps.loc[${i}]`).v, 2 + i * 2);
+assert.strictEqual(run("gaps.loc[0.5]").v, null);
+for (const step of ["1.5", "1e-20", "0", "1/0", "0/0"]) {
+  assert.throws(() => run(`OD[::${step}]`), /finite nonzero integer/);
+}
+
 // a row without the curve gets no value
 assert.strictEqual(E.compile("max(OD)", types).eval(n => (n === "OD" ? null : row[n])), null);
 

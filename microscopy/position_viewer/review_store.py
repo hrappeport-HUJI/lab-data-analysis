@@ -10,9 +10,10 @@ import sqlite3
 from ..review import _normalize_event_metadata
 from ..storage import Conflict, utc
 
-_CANONICAL_TO_VIEWER_DECISION = {
+CANONICAL_TO_VIEWER_DECISION = {
     "division": "divided",
     "lost": "unresolved",
+    "ghost_lysis": "unresolved",
     "exclude": "excluded",
     "no_division": "not_grown",
     "not_assessed": "not_assessed",
@@ -127,9 +128,9 @@ class StandaloneReviewStore:
             decision = operation.get("decision")
             if decision not in {"division", "lost", "no_division", "exclude"}:
                 raise ValueError(f"Unsupported review decision: {decision!r}")
-            clean = _normalize_event_metadata(operation)
-        else:
-            clean = _normalize_event_metadata(operation)
+            if decision == "no_division" and operation.get("full_window_verified") is not True:
+                raise ValueError("Confirm identity throughout the recording for a no-division decision")
+        clean = _normalize_event_metadata(operation)
 
         encoded = json.dumps(clean, separators=(",", ":"), allow_nan=False)
         now = utc()
@@ -171,7 +172,7 @@ class StandaloneReviewStore:
         return new_rev
 
 
-def apply_standalone_review(rec, op, frames=None):
+def apply_standalone_review(rec, op, frames=None, *, n_frames=None):
     """Merge a standalone review operation onto a tracking.json founder record."""
     merged = dict(rec)
     raw_dec = rec.get("decision")
@@ -200,7 +201,7 @@ def apply_standalone_review(rec, op, frames=None):
             return int(frame_val)
         return frame_to_idx.get(int(frame_val), int(frame_val))
 
-    eff_dec = _CANONICAL_TO_VIEWER_DECISION.get(op["decision"], op["decision"])
+    eff_dec = CANONICAL_TO_VIEWER_DECISION.get(op["decision"], op["decision"])
     merged["decision"] = eff_dec
     merged["reviewed"] = True
     if eff_dec == "divided":
@@ -219,6 +220,9 @@ def apply_standalone_review(rec, op, frames=None):
     elif eff_dec == "not_grown":
         merged["last_single_frame"] = None
         merged["division_frame"] = None
+        count = len(frames) if isinstance(frames, list) else n_frames
+        if count and op.get("full_window_verified") is True:
+            merged["last_valid_frame"] = count - 1
         merged["event_frame"] = merged.get("last_valid_frame")
     elif eff_dec == "excluded":
         merged["last_single_frame"] = None

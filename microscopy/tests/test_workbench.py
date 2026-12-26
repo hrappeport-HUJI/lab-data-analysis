@@ -237,18 +237,20 @@ def test_network_mode_needs_allowed_client_and_access_key(project, tmp_path):
         pytest.skip("no non-loopback network address on this computer")
     key_file = tmp_path / "key"
     server = WorkbenchServer(project.root, 0, read_only=True, host="0.0.0.0",
-                             allow_clients=[address + "/32"], allow_hosts=["pc.example"], key_file=key_file)
+                             allow_clients=[address + "/32"], allow_hosts=["pc.example", address], key_file=key_file)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         port = server.server_address[1]
         base = f"http://{address}:{port}"
         key = key_file.read_text().strip()
         assert any(link.endswith("?key=" + key) for link in server.links())
-        assert _get(base + "/api/session")[0] == 403
-        assert _get(base + "/api/session?key=wrong")[0] == 403
+        for suffix in ("", "?key=wrong"):
+            status, denial = _get(base + "/api/session" + suffix)
+            assert status == 403 and "Missing or wrong access key" in denial["error"]
         status, session = _get(base + "/api/session?key=" + key)
         assert status == 200 and session["token"]
-        assert _get(f"{base}/api/session?key={key}", host=f"evil.example:{port}")[0] == 403
+        status, denial = _get(f"{base}/api/session?key={key}", host=f"evil.example:{port}")
+        assert status == 403 and "own names" in denial["error"]
         assert _get(f"{base}/api/session?key={key}", host=f"pc.example:{port}")[0] == 200
         assert _get(f"http://127.0.0.1:{port}/api/session")[0] == 403  # the PC itself needs the key too
         assert _get(f"http://127.0.0.1:{port}/api/session?key={key}")[0] == 200
@@ -324,6 +326,52 @@ def test_static_files_have_browser_content_types(project):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_local_addresses_include_route_when_hostname_only_resolves_loopback(monkeypatch):
+    import socket
+    from unittest.mock import MagicMock
+    from microscopy.workbench.server import local_addresses
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "HOST")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a: [(0, 0, 0, "", ("127.0.0.1", 0))])
+    route = MagicMock()
+    route.__enter__.return_value.getsockname.return_value = ("192.0.2.9", 1234)
+    monkeypatch.setattr(socket, "socket", lambda *a: route)
+    assert local_addresses() == {"host", "127.0.0.1", "192.0.2.9"}
+
+
+def test_delayed_review_responses_preserve_selection_and_new_drafts():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    js = (Path(__file__).parents[1] / "workbench/web/viewer.js").read_text(encoding="utf-8")
+    subprocess.run(["node"], text=True, check=True, input=js.split("function updateResultMessage")[0] + """
+const assert=require('node:assert/strict'), document={getElementById:()=>({})}, localStorage={setItem(){}};
+let resolve, renders;
+api=(path,payload)=>{assert.equal(payload.id,'A');return new Promise(ok=>resolve=ok);};
+editor=loadFrame=()=>renders++;
+renderList=()=>{};
+function updateResultMessage(){}
+(async()=>{
+  for(const revert of [true,false]) for(const navigate of [true,false]){
+    renders=0;
+    S.id='A'; S.records=[{id:'A'},{id:'B'}];
+    S.drafts=new Map([['A',{note:'old'}],['B',{note:'keep'}]]);
+    const response=revert?revertCurrent():saveCurrent();
+    if(navigate)S.id='B'; else S.drafts.set('A',{note:'typing'});
+    resolve({revision:1,record:{id:'A',saved:true}});
+    await response;
+    assert.deepEqual(S.records,[{id:'A',saved:true},{id:'B'}]);
+    assert.equal(S.drafts.get('B').note,'keep');
+    assert.equal(S.drafts.get('A')?.note,navigate?undefined:'typing');
+    assert.equal(renders,0);
+  }
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""")
 
 
 def test_every_automatic_outcome_opens_and_is_counted(project):

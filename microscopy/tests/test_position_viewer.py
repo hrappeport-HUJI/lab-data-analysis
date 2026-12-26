@@ -705,6 +705,7 @@ def test_project_backed_review_persistence_conflicts_explorer_and_analysis(tmp_p
                 "founder_id": "root",
                 "expected_revision": 1,
                 "decision": "no_division",
+                "full_window_verified": True,
                 "failure_tags": ["not_a_real_tag"],
             },
         )
@@ -796,3 +797,145 @@ def test_project_binding_rejects_mismatched_manifest_or_run(tmp_path):
         )
 
 
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_metrics_are_position_scoped_and_preserve_reviewed_lag(tmp_path, reverse):
+    import csv
+    import io
+    from microscopy.position_viewer import explorer
+
+    positions = [{"pos": p} for p in ("1", "2")]
+    rows = []
+    tracking_data = {}
+    for p in ("1", "2"):
+        records = []
+        for i, fid in enumerate(("F1", "T1")):
+            records.append(dict(founder_id=fid, decision="divided", reviewed=True,
+                                last_single_frame=1, division_frame=3, raw_division_frame=2,
+                                raw_last_single_frame=1, raw_decision="divided"))
+            rows.append(f"Pos{p},{fid},{100 * int(p) + i},99,99\n")
+        tracking_data[p] = dict(times=[0, 3600, 7200, 10800], records=records)
+    path = tmp_path / "metrics.csv"
+    path.write_text("position,founder_id,area0,lag_h,division_lag_h\n" +
+                    "".join(reversed(rows) if reverse else rows))
+    assert explorer._load_metrics_csv(path)[0]["F1"] is None
+    for mode, lag in (("adjudicated", 2), ("raw", 1.5)):
+        options = dict(metrics_csv=path, review_mode=mode)
+        data = explorer.build_explorer_bundle(positions, tracking_data, **options)["data"]
+        exported = list(csv.DictReader(io.StringIO(explorer.export_founders_csv(positions, tracking_data, **options))))
+        assert data["area0"] == [100, 101, 200, 201] == [float(r["area0"]) for r in exported]
+        assert data["lag_h"] == [lag] * 4 == [float(r["division_lag_h"]) for r in exported]
+        assert "lag_h" not in exported[0]
+    path.write_text("position,founder_id,area0\n,F1,10\n3,T1,20\n")
+    assert "area0" not in explorer.build_explorer_bundle(positions, tracking_data, metrics_csv=path)["data"]
+
+
+@pytest.mark.parametrize("project_mode", [True, False])
+def test_review_requires_membership_and_explicit_full_window(tmp_path, project_mode):
+    project, run_id, cache = _make_synthetic_project_and_cache(tmp_path)
+    run_file = project.run_path(run_id) / "run.json"
+    run = json.loads(run_file.read_text())
+    run["fields"].append("8")
+    run["founders"].append(dict(run["founders"][0], field="8", id="other", delayed_start=True))
+    write_json(run_file, run)
+    tracking(cache, "8", times=[0, 120, 240], frames=[7, 9, 11],
+             records=[dict(founder_id="other", decision="not_assessed", x=1, y=1, baseline_frame=1)])
+    write_json(cache / "positions.json", [{"pos": "7"}, {"pos": "8"}])
+    options = (dict(project_dir=project.root, run_id=run_id) if project_mode
+               else dict(reviews_db=tmp_path / "reviews.sqlite"))
+    with listening(cache, no_auth=True, **options) as server:
+        def reject(message, **changes):
+            payload = dict(pos="7", founder_id="root", expected_revision=0, decision="no_division")
+            status, _, body = post_json(server.server_port, DATA + "review", {**payload, **changes})
+            assert status == 400 and message in body["error"], body
+
+        for action in ("set_event", "clear_event"):
+            reject("Unknown founder", pos="8", action=action, decision="division",
+                   lower_frame_idx=0, upper_frame_idx=1)
+        reject("Confirm identity")
+        for flag in (False, 1, "true"):
+            reject("Confirm identity", full_window_verified=flag)
+        reject("Delayed-start", pos="8", founder_id="other", full_window_verified=True)
+        reject("Unsupported", decision="not_assessed")
+        assert server.default_dataset._current_review_revision() == 0
+
+
+def test_committed_review_does_not_depend_on_analytics(tmp_path, monkeypatch):
+    tracking(tmp_path, "1", times=[0, 3600, 7200],
+             records=[dict(founder_id="a", decision="divided", x=1, y=1, last_valid_frame=1)])
+    metrics = tmp_path / "explorer_metrics.csv"
+    metrics.write_text("founder_id,area0\na,5\n")
+    db = tmp_path / "reviews.sqlite"
+    with listening(tmp_path, no_auth=True, reviews_db=db) as server:
+        metrics.unlink()
+        ds = server.default_dataset
+        monkeypatch.setattr(ds, "explorer_bundle", lambda *a: pytest.fail("unexpected summary"))
+        payload = dict(pos="1", founder_id="a", expected_revision=0, decision="no_division",
+                       full_window_verified=True)
+        status, _, result = post_json(server.server_port, DATA + "review", payload)
+        assert status == 200 and result["revision"] == 1
+        assert result["founder"]["last_valid_frame"] == 2
+        assert post_json(server.server_port, DATA + "review", payload)[0] == 409
+        assert len(ds.review_store.history()) == 1
+        with pytest.raises(ValueError, match="Confirm identity"):
+            ds.review_store.save("1", "a", dict(type="set_event", decision="no_division"), 1)
+    with listening(tmp_path, no_auth=True, reviews_db=db) as restarted:
+        assert read(restarted, "meta?pos=1")["records"][0] == result["founder"]
+        assert read(restarted, "explorer")["data"]["followed_h"] == [2]
+
+
+def test_review_card_outbound_decisions_edits_and_revert():
+    import shutil
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    source = (viewer.WEB / "position.js").read_text(encoding="utf-8").split("function histX")[0]
+    dom = """
+const assert = require('node:assert/strict');
+class Element {
+  constructor(tag){this.tag=tag; this.children=[];}
+  append(...items){this.children.push(...items);}
+  prepend(item){this.children.unshift(item);}
+  replaceChildren(){this.children=[];}
+  add(item){this.append(item);}
+  all(){return [this,...this.children.flatMap(x=>x instanceof Element ? x.all() : [])];}
+}
+const root = new Element('card'), window = {location:{pathname:'/'}}, Option = class {};
+const document = {createElement:t=>new Element(t), getElementById:id=>id==='card'?root:{checked:true}};
+const find = predicate => root.all().find(predicate);
+const save = () => find(x=>x.textContent==='Save').onclick();
+"""
+    checks = """
+(async()=>{
+  let sent;
+  submitReviewPayload=async p=>{sent=p;};
+  updateReviewHint=notifyExplorerReviewUpdated=()=>{};
+  chosen=0; pos='1';
+  const r={founder_id:'a',last_single_frame:2,division_frame:5,last_valid_frame:1,event_frame:4,
+    reviewed:true,note:'keep',doublet_override:false,pi_override:'negative',failure_tags:['over_seg']};
+  meta={review_enabled:true,records:[r],times:[0,1,2,3,4,5]};
+  for(const [expected,aliases] of Object.entries({division:['divided','division'],
+      lost:['lost','ghost_lysis','unresolved','loss'],exclude:['exclude','excluded','exclusion']})){
+    for(const alias of aliases){
+      r.decision=alias; await agree(); assert.equal(sent.decision,expected);
+      for(const k of ['note','doublet_override','pi_override','failure_tags'])assert.deepEqual(sent[k],r[k]);
+    }
+  }
+  for(const alias of ['not_assessed','unknown','pi_positive_death','not_grown','no_division','no division']){
+    r.decision=alias; sent=null; await agree(); await save(); assert.equal(sent,null);
+    const sel=find(x=>x.tag==='select');
+    if(!['not_grown','no_division','no division'].includes(alias))assert.equal(sel.value,'');
+    sel.value='no division'; sel.onchange(); await save(); assert.equal(sent,null);
+    const verify=find(x=>x.type==='checkbox'); verify.checked=true; verify.onchange(); await save();
+    assert.equal(sent.full_window_verified,true); assert.equal(sent.decision,'no_division');
+  }
+  r.decision='divided'; editing=true; card();
+  find(x=>x.tag==='textarea').value='new'; await save();
+  assert.deepEqual([sent.lower_frame_idx,sent.upper_frame_idx,sent.note],[2,5,'new']);
+  await revertReview(); assert.equal(sent.action,'clear_event');
+  const raw={founder_id:'a',decision:'division',reviewed:false};
+  applyServerFounderUpdate(raw,4,pos,'a'); card();
+  assert.deepEqual(record(0),raw); assert.equal(find(x=>x.tag==='textarea').value,'');
+})().catch(err=>{console.error(err);process.exitCode=1;});
+"""
+    subprocess.run(["node"], input=dom + source + checks, text=True, check=True)

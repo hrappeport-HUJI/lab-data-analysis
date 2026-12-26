@@ -368,7 +368,7 @@ try {
   v.add_observable({name: 'Aw', expr: 'A[1:3] / 2'}); out.awT = S2.series.w1.Aw.t; out.awV = S2.series.w1.Aw.v;   // times 1, 2 kept
   out.awPanel = TS.channelsOf(TS.def(0)).includes('Aw') && !TSC().channels.Aw.perRow;
   v.add_observable({name: 'Ax', expr: 'A * x'});                                                      // reads a row column: one curve per row
-  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.rowCurves.Ax.get(r0.i).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
+  const r0 = ROWS[0]; out.axPerRow = TSC().channels.Ax.perRow; out.ax = TS.seriesOf(r0, "Ax", TS.def(0)).v[2] / (r0.x * S2.series[r0.well].A.v[2]);
   v.add_observable({name: 'rise2', expr: 'cross(A, 3.5) - t_event'}); out.rise2 = w('w1').rise2;     // 1.5
   v.add_observable({name: 'growth', expr: 'gradient(A)'}); out.growth = S2.series.w2.growth.v;         // 1 everywhere
   try { v.add_observable({name: 'bad', expr: 'A ^ 2'}); out.badErr = 'none'; } catch (e) { out.badErr = e.message; }
@@ -431,3 +431,132 @@ def test_a_blank_category_is_a_value_of_its_own(tmp_path):
     bv.write_viewer(df, spec, tmp_path / "v.html")
     back, _ = bv.read_viewer_data(tmp_path / "v.html")
     assert back.grp[[7, 8]].isna().all() and back.grp[0] == "a"
+
+
+# Capture the exact traces sent to Plotly and run its registered callbacks offline.
+PLOT_STUB = """
+window.Plotly = {react(id, data, layout) {
+  const el = document.getElementById(id);
+  el.data = data; el.layout = layout;
+  el.on = (name, handler) => { el[name] = handler; };
+}};
+"""
+
+
+def _probe_page(page, code):
+    probe = """<script>
+const output = document.createElement('pre'); output.id = 'probe';
+try { output.textContent = JSON.stringify((() => {
+""" + code + """
+})()); } catch(e) { output.textContent = 'ERROR ' + e.stack; }
+document.body.appendChild(output);
+</script>"""
+    page.write_text(page.read_text(encoding="utf-8").replace("</body>", probe + "</body>"), encoding="utf-8")
+    return _render(page)
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+@pytest.mark.parametrize("explorer", [True, False])
+def test_view_statistics_and_population_settings_round_trip(tmp_path, explorer):
+    import json
+    df = pd.DataFrame({"x": range(5), "y": range(5), "group": ["all"] * 5})
+    spec = {"title": "Limits", "columns": {"x": {}, "y": {}, "group": {"kind": "category"}}}
+    page = tmp_path / "limits.html"
+    if explorer:
+        template = Path(__file__).parents[3] / "microscopy/position_viewer/web/explorer.html"
+        html = template.read_text(encoding="utf-8").replace("<!--PLOTLY-->", "<script>" + PLOT_STUB + "</script>")
+        page.write_text(html.replace('loadExplorer("adjudicated");',
+                                     "bootViewer(" + json.dumps(bv.bundle(df, spec)) + ");"), encoding="utf-8")
+    else:
+        stub = tmp_path / "plot.js"
+        stub.write_text(PLOT_STUB)
+        bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, first=v.set_view({x_limits:[1,3],limfilter:true,fence:2});
+const saved=JSON.parse(JSON.stringify(v.describe_data().current_view));
+const all=v.set_view({limfilter:false,fence:4});
+const restored=v.set_view(saved);
+return [first.within[0].n, first.within[0].rho, all.within[0].n, restored.within[0].n,
+        document.querySelector('#t-within tbody td:nth-child(2)').textContent,
+        document.getElementById('limfilter').checked, document.getElementById('fence').value];
+""")
+    assert got == [3, None, 5, 3, "3", True, "2"]
+
+
+def test_serialized_row_ids_and_nullable_numbers():
+    df = pd.DataFrame({"key": [1, "1"], "x": pd.Series([1, pd.NA], dtype="Int64")})
+    spec = {"id": "key", "columns": {"x": {}}}
+    with pytest.raises(ValueError, match="duplicate"):
+        bv.bundle(df, spec)
+    df["key"] = ["a", "b"]
+    assert bv.bundle(df, spec)["data"]["x"] == [1, None]
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+@pytest.mark.parametrize("derived", [False, True])
+def test_numeric_only_with_id_and_i_columns(tmp_path, derived):
+    df = pd.DataFrame({"key": list("abcde"), "x": range(5), "y": range(5),
+                       "id": range(100001, 100006), "i": range(8, 13)})
+    spec = {"title": "Numeric", "id": "key", "columns": {"x": {}, "y": {}},
+            "features": {"links": [{"url": "https://example.org/{id}"}], "cdf": {"column": "x"}}}
+    if derived:
+        spec["derived"] = [{"name": "id", "expr": "100001+x"}, {"name": "i", "expr": "8+x"}]
+    else:
+        spec["columns"].update(id={}, i={})
+    page = tmp_path / "numeric.html"
+    stub = tmp_path / "plot.js"
+    stub.write_text(PLOT_STUB)
+    bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, stats=v.set_view({}), plot=document.getElementById('plot');
+const data=plot.data.find(t=>t.customdata && t.customdata.length);
+plot.plotly_click({points:[{customdata:data.customdata[1]}]});
+const link=document.querySelector('#pick a').href;
+const changed=v.remove_points({ids:['b']}).changed;
+const kept=v.query_rows({current_view_only:true}).rows.map(r=>r._id);
+const cdf=document.getElementById('cdf-plot').data[0].name;
+const restored=v.remove_points({ids:['b'],restore:true}).changed;
+return [stats.within[0].group,stats.within[0].n,link,changed,kept,cdf,restored,ROWS[1].i,ROWS[1].id];
+""")
+    assert got == ["All", 5, "https://example.org/b", 1, list("acde"), "All (4)", 1, 9, 100002 if derived else 100000]
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+def test_series_origins_selection_and_panel_bound_expressions(tmp_path):
+    df = pd.DataFrame({"key": list("abcd"), "source": ["s"] * 4, "target": ["t"] * 4,
+                       "origin": [None, 1, 2, 2], "factor": [2] * 4, "i": [99] * 4})
+    cfg = {"channels": {"OD": {"label": "Signal"}},
+           "series": {sid: {"OD": {"t": [1, 2, 3], "v": values}}
+                      for sid, values in [("s", [1, 2, 3]), ("t", [4, 5, 6])]},
+           "panels": [{"name": col, "series_col": col, "events": {"start": "origin"}, "x": "start"}
+                      for col in ("source", "target")]}
+    spec = {"id": "key", "title": "Shared series", "features": {"timeseries": cfg},
+            "columns": {"factor": {}, "origin": {}, "i": {},
+                        "source": {"kind": "category"}, "target": {"kind": "category"}}}
+    page = tmp_path / "series.html"
+    stub = tmp_path / "plot.js"
+    stub.write_text(PLOT_STUB)
+    bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const v=window.viewer, plot=document.getElementById('ts-plot');
+const initial=plot.data.filter(t=>t.xaxis==='x').map(t=>[t.meta,t.x]);
+showPick(ROWS[3]);
+const selected=plot.data.find(t=>t.xaxis==='x' && t.line.width>2);
+plot.plotly_click({points:[{data:selected}]});
+const identity=picked._id;
+v.remove_points({ids:['d']});
+const cleared=plot.layout.shapes.length===0 && plot.data.every(t=>t.line.width<2 && t.meta!==3);
+v.add_observable({name:'normal',expr:'OD * factor'});
+TS.choice[0].channel=TS.choice[1].channel='normal'; TS.draw();
+const curves=plot.data.filter(t=>t.meta===1).map(t=>t.y);
+let error='';
+try { v.add_observable({name:'bad',expr:'max(OD)'}); } catch(e) {error=e.message;}
+v.add_observable({name:'at',expr:'interp(2, normal.t, normal)',panel:1});
+document.getElementById('ob-panel').value='0';
+document.getElementById('ob-name').value='fromSource';
+document.getElementById('ob-expr').value='max(OD)';
+document.getElementById('ob-add').click();
+return [initial,selected.x,identity,cleared,curves,error.includes('panel'),ROWS[1].at,ROWS[1].fromSource];
+""")
+    assert got == [[[1, [0, 1, 2]], [2, [-1, 0, 1]]], [-1, 0, 1], "d", True,
+                   [[2, 4, 6], [8, 10, 12]], True, 10, 3]

@@ -138,6 +138,7 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
       <div class="ob-name"><input type="text" id="ob-name" placeholder="name" aria-label="Name of the new observable" spellcheck="false" autocomplete="off"><span aria-hidden="true">=</span></div>
       <div class="ob-wrap"><textarea id="ob-expr" rows="1" spellcheck="false" autocomplete="off" aria-label="Expression" aria-autocomplete="list" aria-controls="ob-menu" aria-expanded="false"></textarea>
         <ul id="ob-menu" class="ob-menu" role="listbox" hidden></ul></div>
+      <select id="ob-panel" aria-label="Source panel for scalar results" hidden></select>
       <div id="ob-preview" class="ob-preview" role="status" aria-live="polite"></div>
       <div class="ob-actions"><button class="btn" id="ob-add" type="button">Add</button><button class="btn" id="ob-cancel" type="button" hidden>Cancel</button></div>
       <details class="ob-help"><summary>Syntax and examples</summary><div id="ob-help-body"></div></details>
@@ -199,10 +200,17 @@ if (!B || !window.Plotly) { document.body.innerHTML = `<p style="padding:24px;fo
 const S = B.spec, COLS = S.columns, N = B.n;
 const NUM = Object.keys(COLS).filter(k => (COLS[k].kind || "number") === "number");
 const CAT = Object.keys(COLS).filter(k => COLS[k].kind === "category");
+if (!CAT.length) {
+  let key = "_all";
+  while (COLS[key]) key += "_";
+  CAT.push(key);
+  COLS[key] = { kind: "category", label: "All rows", order: ["All"] };
+  B.data[key] = Array(N).fill("All");
+}
 const PALETTE = ["#1f6fd1", "#e07b00", "#2a9d3c", "#d52828", "#8a3ffc", "#00939f", "#6d4c41", "#c2185b", "#7a8a00", "#5c6bc0"];
 const SYMBOLS = ["circle", "triangle-up", "square", "diamond", "triangle-down", "pentagon", "cross", "star"];
-const ROWS = Array.from({ length: N }, (_, i) => { const r = { i, id: B.ids[i] }; for (const k in B.data) r[k] = B.data[k][i]; return r; });
-const label = r => (S.label || "row {id}").replace(/\{(\w+)\}/g, (_, k) => r[k] ?? "");
+const ROWS = Array.from({ length: N }, (_, i) => { const r = { _i: i, _id: B.ids[i] }; for (const k in B.data) r[k] = B.data[k][i]; return r; });
+const label = r => (S.label || "row {id}").replace(/\{(\w+)\}/g, (_, k) => k === "id" ? r._id : (r[k] ?? ""));
 const colorOf = (col, v) => (COLS[col].colors || {})[v] || PALETTE[(COLS[col].order || []).indexOf(v) % PALETTE.length] || "#888";
 const DASHES = ["solid", "dash", "dot", "dashdot", "longdash", "longdashdot"];
 const PATTERNS = ["", "/", ".", "x", "\\", "+"];
@@ -228,7 +236,7 @@ function hook(h, ...args) { for (const m of MODULES) if (m[h]) try { m[h](m.cfg,
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const OBS = { items: [], ready: false, loadErrors: [], curves: null };
 const obsNamed = n => OBS.items.find(it => it.def.name === n);
-const nameTaken = n => !!COLS[n] || !!obsNamed(n) || !!OBS.curves?.has(n);
+const nameTaken = n => n === "_id" || n === "_i" || !!COLS[n] || !!obsNamed(n) || !!OBS.curves?.has(n);
 const obsTypeOf = n => COLS[n] ? (COLS[n].kind === "category" ? null : "number") : OBS.curves?.has(n) ? "curve" : null;
 const obsCatalog = () => [...(OBS.curves ? OBS.curves.names().map(c => ({ name: c.name, type: "curve", label: c.label })) : []),
   ...NUM.map(n => ({ name: n, type: "number", label: L(n) }))];
@@ -240,7 +248,8 @@ function obsCompile(expr) {
 function obsCompute(def) {
   const c = obsCompile(def.expr);
   if (c.type === "number") {
-    const get = r => n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : OBS.curves.get(r, n);
+    const panel = c.names.some(n => !COLS[n]) ? OBS.curves.scalarSource(c.names, def.panel) : null;
+    const get = r => n => COLS[n] ? (ok(r[n]) ? +r[n] : NaN) : OBS.curves.get(r, n, panel);
     const values = ROWS.map(r => c.eval(get(r))); return { type: "number", compiled: c, values, n: values.filter(ok).length };
   }
   if (!OBS.curves) throw new Error("This page has no curves");
@@ -248,7 +257,9 @@ function obsCompute(def) {
   return { type: "curve", compiled: c, ...res };
 }
 function defineObs(def, fromSpec = false) {
+  const source = def.kind === "metric" ? def.panel ?? 0 : def.panel;
   def = Expr.fromLegacy(def, d => OBS.curves?.event(d));
+  if (source != null && S.features?.timeseries?.panels?.length > 1) def.panel = source;
   if (!NAME_RE.test(def.name || "")) throw new Error("Give a name: letters, digits and _, not starting with a digit");
   if (nameTaken(def.name)) throw new Error(`The name ${def.name} is already used`);
   const res = obsCompute(def), label = def.label || `${def.name} = ${def.expr}`;
@@ -311,7 +322,7 @@ function viewOf() {
   return { x: state.x, y: state.y, x_scale: state.scale.x, y_scale: state.scale.y,
     x_limits: state.lim.x.some(v => v != null) ? state.lim.x : undefined, y_limits: state.lim.y.some(v => v != null) ? state.lim.y : undefined,
     color_by: state.colorBy, split_by: state.splitBy || null, split_style: state.splitStyle, filters: Object.fromEntries(Object.entries(state.filters).map(([c, s]) => [c, [...s]])),
-    outliers: state.outliers, band: state.band, hist: state.hist, ...(userObs().length ? { derived: userObs() } : {}) };
+    outliers: state.outliers, fence: state.fence, limfilter: state.limfilter, band: state.band, hist: state.hist, ...(userObs().length ? { derived: userObs() } : {}) };
 }
 applyView(first);
 
@@ -432,7 +443,7 @@ function outlierSet(rows) {
     const g = COLS[v].scale === "log" ? x => Math.asinh(x / zone(v)) : x => x;
     const vals = rows.map(r => r[v]).filter(ok).map(g); if (vals.length < 4) continue;
     const q1 = quantile(vals, .25), q3 = quantile(vals, .75), lo = q1 - state.fence * (q3 - q1), hi = q3 + state.fence * (q3 - q1);
-    rows.forEach(r => { if (ok(r[v]) && (g(r[v]) < lo || g(r[v]) > hi)) out.add(r.id); });
+    rows.forEach(r => { if (ok(r[v]) && (g(r[v]) < lo || g(r[v]) > hi)) out.add(r._id); });
   }
   return out;
 }
@@ -444,8 +455,8 @@ function select() {
     const used = [], band = [], removed = [], outl = [];
     for (const r of base) {
       if (!ok(r[state.x])) continue;
-      if (!ok(r[state.y])) { if (state.band) (state.excluded.has(r.id) ? removed : band).push(r); continue; }
-      if (state.excluded.has(r.id)) removed.push(r); else if (out.has(r.id)) outl.push(r); else used.push(r);
+      if (!ok(r[state.y])) { if (state.band) (state.excluded.has(r._id) ? removed : band).push(r); continue; }
+      if (state.excluded.has(r._id)) removed.push(r); else if (out.has(r._id)) outl.push(r); else used.push(r);
     }
     res[gv] = { used, band, removed, outl };
   }
@@ -465,10 +476,8 @@ function limitsOf(axis, vals, T) {
   const pad = (hi - lo || 1) * .04; lo -= pad; hi += pad;
   if (ok(a)) lo = T.f(a); if (ok(b)) hi = T.f(b); if (hi <= lo) hi = lo + 1; return [lo, hi];
 }
-let lastSel = null;
 function draw() {
   const sel = select(), groups = Object.keys(sel), Tx = tf("x"), Ty = tf("y"), cb = state.colorBy;
-  lastSel = sel;
   const ink = css("--ink"), muted = css("--muted"), line = css("--line"), panel = css("--panel");
   const all = groups.flatMap(g => [...sel[g].used, ...sel[g].outl, ...sel[g].removed]);
   const xs = [...all, ...groups.flatMap(g => sel[g].band)].map(r => r[state.x]).filter(ok), ys = all.map(r => r[state.y]).filter(ok);
@@ -493,19 +502,19 @@ function draw() {
   groups.forEach((g, gi) => {
     const { used, band, removed, outl } = sel[g], st = styleOf(g), col = st.color, sym = st.symbol;
     const pt = (arr, extra) => ({ type: "scattergl", mode: "markers", legendgroup: g, x: arr.map(r => Tx.f(r[state.x])), y: arr.map(r => Ty.f(r[state.y])),
-      customdata: arr.map(r => r.i), hovertext: arr.map(r => hover(r) + `<br><i>${state.excluded.has(r.id) ? "click to put back" : "click to remove"}</i>`), hoverinfo: "text", ...extra });
+      customdata: arr.map(r => r._i), hovertext: arr.map(r => hover(r) + `<br><i>${state.excluded.has(r._id) ? "click to put back" : "click to remove"}</i>`), hoverinfo: "text", ...extra });
     const solid = used.filter(r => !when(S.hollow_when, r)), hollow = used.filter(r => when(S.hollow_when, r));
     traces.push(pt(solid, { name: `${g} (${used.length})`, marker: { color: col, symbol: sym, size: 8, opacity: .82, line: { color: panel, width: .6 } } }));
     if (hollow.length) traces.push(pt(hollow, { showlegend: false, marker: { color: col, symbol: sym + "-open", size: 8, line: { color: col, width: 1.4 } } }));
     const ringed = used.filter(r => when(S.ring_when, r));
     if (ringed.length) traces.push({ ...pt(ringed, { showlegend: false, marker: { color: ink, symbol: "circle-open", size: 15, line: { color: ink, width: 1.2 } } }) });
     if (band.length) traces.push({ ...pt(band, { showlegend: false, marker: { color: col, symbol: sym + "-open", size: 8, line: { color: col, width: 1.3 } } }),
-      y: band.map(r => bandY + jitter(r.i) * (y1 - y0) * .03) });
+      y: band.map(r => bandY + jitter(r._i) * (y1 - y0) * .03) });
     if (state.showexcl && (removed.length || outl.length)) {
       const gr = [...removed, ...outl];
       traces.push({ ...pt(gr, { showlegend: false, marker: { color: muted, symbol: "x-thin-open", size: 8, line: { color: muted, width: 1.4 } } }),
         y: gr.map(r => ok(r[state.y]) ? Ty.f(r[state.y]) : bandY),
-        hovertext: gr.map(r => hover(r) + (state.excluded.has(r.id) ? "<br><i>removed by you</i>" : "<br><i>far outlier</i>")) });
+        hovertext: gr.map(r => hover(r) + (state.excluded.has(r._id) ? "<br><i>removed by you</i>" : "<br><i>far outlier</i>")) });
     }
     if (state.trend && state.scale.x === "linear" && state.scale.y === "linear" && used.length >= 3) {
       const fit = theilSen(used.map(r => r[state.x]), used.map(r => r[state.y]));
@@ -550,8 +559,10 @@ function draw() {
   Plotly.react("plot", traces, layout, { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"], toImageButtonOptions: { format: "svg", filename: `${state.x}_vs_${state.y}` } });
   const outside = groups.flatMap(g => sel[g].used).filter(r => !inLim(r)).length;
   document.getElementById("note").textContent = outside ? `${outside} point${outside > 1 ? "s" : ""} lie outside the axis limits${state.limfilter ? " and are left out of the statistics" : " but still count in the statistics"}.` : "";
-  renderStats(sel, groups, inLim); renderExcluded(); syncControls();
+  const stats = statsFor(sel, groups, inLim);
+  renderStats(stats); renderExcluded(); syncControls();
   hook("drawn", sel);
+  return stats;
 }
 
 function statsFor(sel, groups, inLim, x = state.x, y = state.y) {
@@ -568,8 +579,7 @@ function statsFor(sel, groups, inLim, x = state.x, y = state.y) {
   }
   return { within, between };
 }
-function renderStats(sel, groups, inLim) {
-  const { within, between } = statsFor(sel, groups, inLim);
+function renderStats({ within, between }) {
   document.getElementById("t-within").innerHTML = `<thead><tr><th>${groupTitle()}</th><th>n</th><th>${short(state.x)} median (mean)</th><th>${short(state.y)} median (mean)</th><th>Spearman ρ</th><th>p</th><th>Holm p</th></tr></thead><tbody>` +
     within.map(w => `<tr><td class="name"><span class="sw" style="vertical-align:-1px;margin-right:6px;background:${styleOf(w.group).color}"></span>${w.group}</td><td>${w.n}</td><td>${fmt(w.x_median)} (${fmt(w.x_mean)})</td><td>${fmt(w.y_median)} (${fmt(w.y_mean)})</td>` +
       `<td>${isFinite(w.rho) ? (w.rho >= 0 ? "+" : "") + w.rho.toFixed(2) : "–"}</td><td>${fmtP(w.p)}</td><td class="${w.p_holm < .05 ? "sig" : ""}">${fmtP(w.p_holm)} ${stars(w.p_holm)}</td></tr>`).join("") + "</tbody>";
@@ -582,7 +592,7 @@ function renderExcluded() {
   const list = document.getElementById("excl-list"), keys = [...state.excluded];
   document.getElementById("excl-count").textContent = keys.length ? `(${keys.length})` : "";
   list.innerHTML = keys.length ? "" : `<span class="hint" style="margin:0">None. Click a point in the plot, then Remove.</span>`;
-  const byId = new Map(ROWS.map(r => [r.id, r]));
+  const byId = new Map(ROWS.map(r => [r._id, r]));
   keys.forEach(k => { const r = byId.get(k); if (!r) return; const c = document.createElement("span"); c.className = "chip";
     const sw = document.createElement("span"); sw.className = "sw"; sw.style.background = styleOf(groupKey(r), r).color; c.appendChild(sw);
     c.appendChild(document.createTextNode(label(r)));
@@ -647,13 +657,21 @@ const fmtN = v => Math.abs(v) >= 1e4 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toEx
 function buildObsUI() {
   const nameEl = document.getElementById("ob-name"), exprEl = document.getElementById("ob-expr"), menu = document.getElementById("ob-menu"),
     prev = document.getElementById("ob-preview"), add = document.getElementById("ob-add"), cancel = document.getElementById("ob-cancel");
+  const source = document.getElementById("ob-panel"), panels = S.features?.timeseries?.panels || [];
+  if (panels.length > 1) {
+    source.hidden = false;
+    source.add(new Option("Scalar source · automatic", ""));
+    panels.forEach((p, i) => source.add(new Option(p.name, String(i))));
+    source.onchange = () => preview();
+  }
+  const sourcePanel = () => source.value === "" ? {} : { panel: Number(source.value) };
   const grow = () => { exprEl.style.height = "auto"; exprEl.style.height = exprEl.scrollHeight + 2 + "px"; };
   // ---- preview: what the expression gives, or where it fails
   const preview = () => {
     const src = exprEl.value; prev.className = "ob-preview"; prev.replaceChildren();
     if (!src.trim()) { prev.textContent = ""; return; }
     const out = (cls, ...parts) => { prev.className = "ob-preview " + cls; prev.append(...parts); };
-    let res; try { res = obsCompute({ expr: src }); }
+    let res; try { res = obsCompute({ expr: src, ...sourcePanel() }); }
     catch (e) { const p = e.pos ?? null, el = document.createElement("span"); el.textContent = e.message;
       if (p != null && src.trim()) { const code = document.createElement("code"), mark = document.createElement("mark");
         mark.textContent = src.slice(p, p + 1) || " "; code.append(src.slice(Math.max(0, p - 14), p), mark, src.slice(p + 1, p + 10)); out("bad", el, document.createElement("br"), code); }
@@ -699,9 +717,9 @@ function buildObsUI() {
   exprEl.onclick = () => { if (!menu.hidden) openMenu(false); };
   nameEl.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); exprEl.focus(); } };
   // ---- add / update
-  const reset = () => { OBUI.editing = null; nameEl.value = ""; exprEl.value = ""; grow(); add.textContent = "Add"; cancel.hidden = true; prev.replaceChildren(); prev.className = "ob-preview"; };
+  const reset = () => { source.value = ""; OBUI.editing = null; nameEl.value = ""; exprEl.value = ""; grow(); add.textContent = "Add"; cancel.hidden = true; prev.replaceChildren(); prev.className = "ob-preview"; };
   add.onclick = () => {
-    const def = { name: nameEl.value.trim(), expr: exprEl.value.trim() };
+    const def = { name: nameEl.value.trim(), expr: exprEl.value.trim(), ...sourcePanel() };
     if (!def.name) { out2("Give the observable a name"); nameEl.focus(); return; }
     const old = OBUI.editing ? obsNamed(OBUI.editing) : null, at = old ? OBS.items.indexOf(old) : -1;
     try {
@@ -717,7 +735,7 @@ function buildObsUI() {
   };
   const out2 = msg => { prev.className = "ob-preview bad"; prev.textContent = msg; };
   cancel.onclick = reset;
-  OBUI.edit = it => { OBUI.editing = it.fromSpec ? null : it.def.name; nameEl.value = it.fromSpec ? "" : it.def.name; exprEl.value = it.def.expr; grow();
+  OBUI.edit = it => { source.value = it.def.panel ?? ""; OBUI.editing = it.fromSpec ? null : it.def.name; nameEl.value = it.fromSpec ? "" : it.def.name; exprEl.value = it.def.expr; grow();
     add.textContent = it.fromSpec ? "Add" : "Update"; cancel.hidden = it.fromSpec; (it.fromSpec ? nameEl : exprEl).focus(); preview(); };
   // ---- syntax help, with examples from this page's own names
   // examples use this page's names; for numbers, columns with fractional values (not counts or plate positions)
@@ -779,6 +797,7 @@ function syncControls() {
   document.querySelectorAll("[data-split]").forEach(b => { b.setAttribute("aria-pressed", String(b.dataset.split === state.splitStyle)); b.disabled = !state.splitBy; });
   document.querySelectorAll("[data-hist]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.hist === state.hist)));
   document.querySelectorAll("#filters input[type=checkbox]").forEach(c => c.checked = state.filters[c.dataset.col].has(c.dataset.val));
+  document.getElementById("fence").value = state.fence;
   for (const k of ["outliers", "band", "limfilter", "showexcl", "trend"]) document.getElementById(k).checked = state[k];
 }
 // Selected point: its values and remove / put back; modules add actions (e.g. links) through the pickActions hook.
@@ -792,8 +811,8 @@ function showPick(r, redraw = true) {
   const t = document.createElement("b"); t.textContent = label(r); head.append(t);
   hook("pickActions", r, head);
   const rm = document.createElement("button"); rm.className = "btn"; rm.type = "button";
-  rm.textContent = state.excluded.has(r.id) ? "Put back" : "Remove from plot";
-  rm.onclick = () => { state.excluded.has(r.id) ? state.excluded.delete(r.id) : state.excluded.add(r.id); saveExcluded(); showPick(r); };
+  rm.textContent = state.excluded.has(r._id) ? "Put back" : "Remove from plot";
+  rm.onclick = () => { state.excluded.has(r._id) ? state.excluded.delete(r._id) : state.excluded.add(r._id); saveExcluded(); showPick(r); };
   const x = document.createElement("button"); x.className = "btn"; x.type = "button"; x.textContent = "Close"; x.onclick = () => showPick(null);
   head.append(rm, x); box.append(head);
   const keys = [...new Set([state.x, state.y, state.colorBy, state.splitBy,...(S.hover || []), ...Object.keys(COLS)])].filter(k => COLS[k]);
@@ -819,7 +838,7 @@ const OPS = { "==": (a, b) => a === b || (+a === +b && a !== null && b !== null 
   "is null": a => a == null, "not null": a => a != null };
 function rowsWhere(where = [], useView = false) {
   for (const w of where) { if (!COLS[w.column]) throw new Error(`Unknown column ${w.column}. Columns: ${Object.keys(COLS).join(", ")}`); if (!OPS[w.op]) throw new Error(`Unknown op ${w.op}`); }
-  return ROWS.filter(r => (!useView || (passFilters(r) && !state.excluded.has(r.id))) && where.every(w => OPS[w.op](r[w.column], w.value)));
+  return ROWS.filter(r => (!useView || (passFilters(r) && !state.excluded.has(r._id))) && where.every(w => OPS[w.op](r[w.column], w.value)));
 }
 const WHERE = { type: "array", description: "Row conditions, all must hold. op: == != < <= > >= in 'not in' 'is null' 'not null'.",
   items: { type: "object", properties: { column: { type: "string" }, op: { type: "string" }, value: {} }, required: ["column", "op"] } };
@@ -830,12 +849,12 @@ const TOOLS = [
       if (m.kind === "category") return [k, { label: m.label, kind: "category", description: m.description, counts: Object.fromEntries(m.order.map(o => [o, v.filter(x => x === o).length])) }];
       const nums = v.filter(ok); return [k, { label: m.label, kind: "number", description: m.description, missing: m.missing, n: nums.length, min: Math.min(...nums), median: median(nums), max: Math.max(...nums) }]; })),
       current_view: viewOf(), removed_by_viewer: state.excluded.size }) },
-  { name: "query_rows", description: "Return rows (id, label and the requested columns) matching conditions, optionally sorted. At most 200 rows; returns the total count too.",
+  { name: "query_rows", description: "Return rows (_id is the stable row ID, id is the requested column when present, plus label and the requested columns) matching conditions, optionally sorted. At most 200 rows; returns the total count too.",
     inputSchema: { type: "object", properties: { where: WHERE, columns: { type: "array", items: { type: "string" } }, sort_by: { type: "string" }, descending: { type: "boolean" }, limit: { type: "integer" }, current_view_only: VIEWFLAG } },
     execute: i => { let rs = rowsWhere(i.where, i.current_view_only); const cols = (i.columns && i.columns.length ? i.columns : Object.keys(COLS)).filter(c => COLS[c]);
       if (i.sort_by && COLS[i.sort_by]) rs = rs.slice().sort((a, b) => ((ok(a[i.sort_by]) ? a[i.sort_by] : -Infinity) - (ok(b[i.sort_by]) ? b[i.sort_by] : -Infinity)) * (i.descending ? -1 : 1));
       const lim = Math.min(200, Math.max(1, i.limit | 0 || 50));
-      return { total: rs.length, returned: Math.min(lim, rs.length), rows: rs.slice(0, lim).map(r => ({ id: r.id, label: label(r), ...Object.fromEntries(cols.map(c => [c, r[c]])) })) }; } },
+      return { total: rs.length, returned: Math.min(lim, rs.length), rows: rs.slice(0, lim).map(r => ({ id: r._id, _id: r._id, label: label(r), ...Object.fromEntries(cols.map(c => [c, r[c]])) })) }; } },
   { name: "summarize", description: "Group rows by category columns and return n (non-missing), median, mean, sd, q25, q75, min, max of numeric columns per group.",
     inputSchema: { type: "object", properties: { group_by: { type: "array", items: { type: "string" } }, columns: { type: "array", items: { type: "string" } }, where: WHERE, current_view_only: VIEWFLAG }, required: ["columns"] },
     execute: i => { const rs = rowsWhere(i.where, i.current_view_only), gb = (i.group_by || []).filter(c => COLS[c]), cols = (i.columns || []).filter(c => COLS[c] && COLS[c].kind !== "category");
@@ -855,28 +874,27 @@ const TOOLS = [
       const pairs = []; for (let a = 0; a < gs.length; a++) for (let b = a + 1; b < gs.length; b++) pairs.push({ a: gs[a][0], b: gs[b][0], p: mannWhitney(gs[a][1], gs[b][1]) });
       const h = holm(pairs.map(p => p.p)); pairs.forEach((p, k) => p.p_holm = h[k]);
       return { groups: gs.map(([v, x]) => ({ group: v, n: x.length, median: median(x), mean: mean(x) })), kruskal_p: kruskal(gs.map(g => g[1])), pairs }; } },
-  { name: "set_view", description: "Change the plot. Any subset of: x, y (numeric columns), x_scale/y_scale ('linear'|'log'), x_limits/y_limits ([min,max], null for auto), color_by (category column), split_by (second category column, or null for none), split_style ('shade'|'style'|'color'), filters ({category column: [values to show]}), outliers, band (bool). Returns the resulting view and the statistics it shows.",
+  { name: "set_view", description: "Change the plot. Any subset of: x, y (numeric columns), x_scale/y_scale ('linear'|'log'), x_limits/y_limits ([min,max], null for auto), color_by (category column), split_by (second category column, or null for none), split_style ('shade'|'style'|'color'), filters ({category column: [values to show]}), outliers, band, limfilter (statistics inside limits), fence (IQR multiplier). Returns the resulting view and the statistics it shows.",
     inputSchema: { type: "object", properties: { x: { type: "string" }, y: { type: "string" }, x_scale: { type: "string" }, y_scale: { type: "string" }, x_limits: { type: "array" }, y_limits: { type: "array" },
-      color_by: { type: "string" }, split_by: { type: ["string", "null"] }, split_style: { type: "string" }, filters: { type: "object" }, outliers: { type: "boolean" }, band: { type: "boolean" } } },
+      color_by: { type: "string" }, split_by: { type: ["string", "null"] }, split_style: { type: "string" }, filters: { type: "object" }, outliers: { type: "boolean" }, limfilter: { type: "boolean" }, fence: { type: "number" }, band: { type: "boolean" } } },
     execute: i => { const v = { ...i }; if (v.x && !NUM.includes(v.x)) throw new Error(`x must be one of ${NUM.join(", ")}`); if (v.y && !NUM.includes(v.y)) throw new Error(`y must be one of ${NUM.join(", ")}`);
       if (v.color_by && !CAT.includes(v.color_by)) throw new Error(`color_by must be one of ${CAT.join(", ")}`);
       if (v.split_by && !CAT.includes(v.split_by)) throw new Error(`split_by must be null or one of ${CAT.join(", ")}`);
       const xs = v.x_scale, ys = v.y_scale, xl = v.x_limits, yl = v.y_limits; applyView(v);
       if (xs) state.scale.x = xs === "log" ? "log" : "linear"; if (ys) state.scale.y = ys === "log" ? "log" : "linear";
       if (Array.isArray(xl)) state.lim.x = [xl[0] ?? null, xl[1] ?? null]; if (Array.isArray(yl)) state.lim.y = [yl[0] ?? null, yl[1] ?? null];
-      draw(); const st = statsFor(lastSel, Object.keys(lastSel), null);
-      return { view: viewOf(), within: st.within.map(w => ({ group: w.group, n: w.n, rho: w.rho, p_holm: w.p_holm })) }; } },
+      return { view: viewOf(), ...draw() }; } },
   { name: "remove_points", description: "Remove rows from the plot and statistics (as if the viewer clicked them), by id list or conditions; or restore them with restore=true. Returns how many changed.",
     inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" } }, where: WHERE, restore: { type: "boolean" } } },
-    execute: i => { const ids = new Set(i.ids || []); const rs = i.where && i.where.length ? rowsWhere(i.where) : ROWS.filter(r => ids.has(r.id)); let n = 0;
-      rs.forEach(r => { if (i.restore ? state.excluded.delete(r.id) : !state.excluded.has(r.id) && state.excluded.add(r.id)) n++; }); saveExcluded(); draw(); return { changed: n, removed_total: state.excluded.size }; } },
+    execute: i => { const ids = new Set(i.ids || []); const rs = i.where && i.where.length ? rowsWhere(i.where) : ROWS.filter(r => ids.has(r._id)); let n = 0;
+      rs.forEach(r => { if (i.restore ? state.excluded.delete(r._id) : !state.excluded.has(r._id) && state.excluded.add(r._id)) n++; }); saveExcluded(); draw(); return { changed: n, removed_total: state.excluded.size }; } },
   { name: "add_observable", description: "Define a new observable, as the page's 'Add observable' box does; it is kept in this browser. "
-      + "{name, expr}: expr is a numpy-style expression over the page's numeric columns and curve channels (describe_data lists them). "
+      + "{name, expr, panel?}: panel is a zero-based source index for scalar results with ambiguous channels. expr is a numpy-style expression over the page's numeric columns and curve channels (describe_data lists them). "
       + "Its result decides the kind: a number per row becomes a numeric column, a curve becomes a curve channel that keeps each value's time. "
       + "Examples: 'red_24h / green_24h', 'OD[-1]', 'max(OD.loc[2:8])', 'OD.t[argmax(OD)]', 'cross(OD, 0.2)', 'gradient(log(OD))', 'mScarlet / GFP', 'OD[OD.t > 5]'. "
       + "Operators + - * / ** // %, comparisons, & | ~; indexing [i], [a:b:s], [condition]; .t (times), .loc[from:to] or .loc[time] (by time); "
       + "functions (np. prefix optional): " + Object.keys(Expr.FUN).join(", ") + ". Reductions skip missing reads; a curve combined with another keeps the left one's times.",
-    inputSchema: { type: "object", properties: { name: { type: "string" }, expr: { type: "string" }, label: { type: "string" }, scale: { type: "string" } }, required: ["name", "expr"] },
+    inputSchema: { type: "object", properties: { name: { type: "string" }, expr: { type: "string" }, panel: { type: "integer" }, label: { type: "string" }, scale: { type: "string" } }, required: ["name", "expr"] },
     execute: i => { const res = defineObs({ ...i }); saveObs(); obsChanged(); draw();
       return { added: i.name, kind: res.type === "number" ? "number per row (numeric column)" : "curve (curve channel)", n: res.n }; } },
   { name: "remove_observable", description: "Remove an observable defined in the viewer (not one that is part of the page, nor one another observable uses).",

@@ -225,6 +225,7 @@ def test_standalone_reviews_db_persistence_conflict_revert_and_report(tmp_path):
                 "action": "set_event",
                 "expected_revision": 0,
                 "decision": "no division",
+                "full_window_verified": True,
             },
         )
         assert st == 409
@@ -239,6 +240,7 @@ def test_standalone_reviews_db_persistence_conflict_revert_and_report(tmp_path):
                 "action": "set_event",
                 "expected_revision": 1,
                 "decision": "no division",
+                "full_window_verified": True,
                 "doublet_override": False,
                 "failure_tags": ["premature_contact"],
                 "note": "Actually a single intact cell",

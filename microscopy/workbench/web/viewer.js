@@ -38,7 +38,39 @@ async function loadFrame(frame){if(!S.id)return;frame=Math.max(0,Math.min(lastFr
 function shownFrameOrWarn(){if(S.shownId!==S.id||S.shownFrame!==S.frame||!$('imageLoading').hidden){status(`Wait for frame ${S.frame} to finish loading before marking it.`,true);return null;}return S.shownFrame;}
 let slideTimer=null;function slideTo(v){stop();S.frame=Number(v);$('frameNumber').value=v;clearTimeout(slideTimer);slideTimer=setTimeout(()=>loadFrame(v),40);}
 async function playLoop(){if(!S.playing)return;const started=performance.now();await loadFrame(S.frame);if(!S.playing)return;if(S.frame>=lastFrame()){stop();return;}const wait=Math.max(0,1000/Number($('speed').value)-(performance.now()-started));setTimeout(()=>{if(S.playing){S.frame++;playLoop();}},wait);}
-async function saveOne(id){const changes=S.drafts.get(id)|| (id===S.id?readFields():null);if(!changes)return;const result=await api('/api/review',{id,changes,expected_revision:S.revision});S.revision=result.revision;const ix=S.records.findIndex(r=>r.id===id);S.records[ix]=result.record;S.drafts.delete(id);$('revisionBadge').textContent='Revision '+S.revision;if(id===S.id){editor();await loadFrame(S.frame);}renderList();localStorage.setItem('founder-review-name',changes.reviewer||'');status(`Saved ${id}. Review revision ${S.revision}.`);updateResultMessage();}
+async function applyReviewResult(id, submitted, result, revert=false){
+  S.revision=result.revision;
+  const ix=S.records.findIndex(r=>r.id===id);
+  if(ix<0 || result.record.id!==id)throw new Error('Review response does not match the founder.');
+  S.records[ix]=result.record;
+  // Each edit replaces the draft object. Only discard the version sent with this request.
+  const unchanged=S.drafts.get(id)===submitted;
+  if(unchanged)S.drafts.delete(id);
+  $('revisionBadge').textContent='Revision '+S.revision;
+  renderList();
+  updateResultMessage();
+  if(id===S.id && unchanged){
+    editor();
+    await loadFrame(revert?effective().event_frame:S.frame);
+  }
+}
+async function saveOne(id){
+  const submitted=S.drafts.get(id);
+  const changes=submitted || (id===S.id?readFields():null);
+  if(!changes)return;
+  const result=await api('/api/review',{id,changes,expected_revision:S.revision});
+  await applyReviewResult(id,submitted,result);
+  localStorage.setItem('founder-review-name',changes.reviewer||'');
+  status(`Saved ${id}. Review revision ${S.revision}.`);
+}
+async function revertCurrent(){
+  const id=S.id, submitted=S.drafts.get(id);
+  try{
+    const result=await api('/api/revert',{id,expected_revision:S.revision});
+    await applyReviewResult(id,submitted,result,true);
+    status('Original call restored; the previous review remains in the history.');
+  }catch(e){status(e.message,true);}
+}
 async function saveCurrent(){try{if(!S.drafts.has(S.id))S.drafts.set(S.id,readFields());await saveOne(S.id);}catch(e){status(e.message+(e.message.includes('revision')?' Reload to retrieve changes saved by another tab.':''),true);}}
 function updateResultMessage(){const p=S.latest;$('resultRevision').textContent=p?`Current plots use revision ${p.review_revision}${p.reviewed_only?' (reviewed calls only)':''}${p.condition_grouping_label?' · '+p.condition_grouping_label:''}.${p.review_revision!==S.revision?' Saved decisions have changed; regenerate to update the plots.':''}`:'No generated results yet.';}
 function updatePlotScales(){
@@ -73,10 +105,14 @@ for(const id of ['search','setFilter','conditionFilter','decisionFilter','review
  $('prevFounder').onclick=()=>navigate(-1);$('nextFounder').onclick=()=>navigate(1);
  $('decision').onchange=()=>{const decision=$('decision').value;const patch={decision};if(decision==='divided'){const f=Math.max(current().baseline_frame+1,S.shownFrame??S.frame);patch.division_frame=f;patch.last_single_frame=f-1;patch.event_frame=f;patch.last_valid_frame=Math.max(effective().last_valid_frame||0,f);}if(decision==='excluded')patch.event_frame=current().baseline_frame;if(decision==='not_grown'){patch.last_valid_frame=lastFrame();patch.event_frame=lastFrame();patch.full_window_reviewed=false;}edit(patch);};
  for(const id of ['lastSingle','firstDivision','lastValid','eventFrame','wholeWindow','confidence','reviewer','notes','excludeReason'])$(id).onchange=()=>{const fields=readFields();if(fields.decision==='divided'){fields.event_frame=fields.division_frame;fields.last_valid_frame=Math.max(fields.last_valid_frame||0,fields.division_frame||0);}edit(fields);};
+ // Record typing before blur, without moving the caret by re-rendering the editor.
+ for(const id of ['notes','reviewer','excludeReason','lastSingle','firstDivision','lastValid','eventFrame']){
+   $(id).oninput=()=>{S.drafts.set(S.id,readFields());renderList();};
+ }
  $('divisionHere').onclick=()=>{const f=shownFrameOrWarn();if(f==null)return;if(f<=current().baseline_frame){status('Division needs a frame after baseline.',true);return;}edit({decision:'divided',division_frame:f,last_single_frame:f-1,event_frame:f,last_valid_frame:Math.max(effective().last_valid_frame||0,f)});};
  $('lossHere').onclick=()=>{const f=shownFrameOrWarn();if(f==null)return;if(f<=current().baseline_frame){status('Loss needs a frame after baseline.',true);return;}edit({decision:'unresolved',last_valid_frame:f-1,event_frame:f,full_window_reviewed:false});};
  $('saveReview').onclick=saveCurrent;$('saveAll').onclick=async()=>{try{for(const id of [...S.drafts.keys()])await saveOne(id);}catch(e){status(e.message,true);}};
- $('revert').onclick=async()=>{try{const x=await api('/api/revert',{id:S.id,expected_revision:S.revision});S.revision=x.revision;S.records[S.records.findIndex(r=>r.id===S.id)]=x.record;S.drafts.delete(S.id);$('revisionBadge').textContent='Revision '+S.revision;editor();renderList();status('Original call restored; the previous review remains in the history.');updateResultMessage();loadFrame(effective().event_frame);}catch(e){status(e.message,true);}};
+ $('revert').onclick=revertCurrent;
  $('regenerate').onclick=()=>job('plots');$('regeneratePDF').onclick=()=>job('pdf');$('exportJSON').onclick=()=>download('/api/export/json',S.cfg.project_id+'_reviews.json');$('exportCSV').onclick=()=>download('/api/export/csv',S.cfg.project_id+'_reviewed_decisions.csv');
  $('importFile').onchange=async e=>{try{if(S.drafts.size)throw new Error('Save or revert drafts before importing reviews.');const file=e.target.files[0];if(!file)return;const reviews=JSON.parse(await file.text());const x=await api('/api/import',{reviews,expected_revision:S.revision});S.records=x.founders;S.revision=x.revision;$('revisionBadge').textContent='Revision '+S.revision;editor();renderList();status('Review file imported as a new revision.');updateResultMessage();}catch(err){status(err.message,true);}finally{e.target.value='';}};
  $('frameImage').onclick=e=>{if(!S.viewMeta)return;const box=e.target.getBoundingClientRect();const x=S.viewMeta.center[0]+((e.clientX-box.left)/box.width-.5)*S.viewMeta.width;const y=S.viewMeta.center[1]+((e.clientY-box.top)/box.height-.5)*S.viewMeta.width;const width=effective().review_crop_width||Math.min(effective().crop_width||256,512);edit({review_anchor_x:Math.max(1,Math.min(S.cfg.image_width,x)),review_anchor_y:Math.max(1,Math.min(S.cfg.image_height,y)),review_anchor_frame:S.frame,review_crop_width:width});$('full').checked=false;loadFrame(S.frame);};
