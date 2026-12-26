@@ -27,6 +27,12 @@ def main(argv=None):
     s.add_argument("--config", required=True)
     s.add_argument("--project", required=True)
     s = sub.add_parser(
+        "set-raw-root",
+        help="Record where the raw images are now, for a project moved to another computer or disk",
+    )
+    s.add_argument("project")
+    s.add_argument("folder")
+    s = sub.add_parser(
         "demo", help="Generate a synthetic acquisition and a tracked project"
     )
     s.add_argument("destination")
@@ -38,7 +44,7 @@ def main(argv=None):
         if command == "run":
             s.add_argument("--fields", nargs="+")
             s.add_argument("--baseline-only", action="store_true")
-            s.add_argument("--resume-from", help="Reuse saved label planes of an earlier run with identical segmentation settings")
+            s.add_argument("--resume-from", help="Reuse saved label planes of an earlier run with identical segmentation settings, inputs and code")
         if command == "analyze":
             s.add_argument("--reviewed-only", action="store_true")
         if command == "serve":
@@ -70,6 +76,8 @@ def main(argv=None):
             result = {
                 "project": str(initialize(args.folder, args.config, args.project).root)
             }
+        elif args.command == "set-raw-root":
+            result = Project(args.project).set_raw_root(args.folder)
         elif args.command == "demo":
             from .demo import create
 

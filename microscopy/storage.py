@@ -79,6 +79,24 @@ class Conflict(ValueError):
     """Another reviewer saved a newer revision."""
 
 
+RAW_ROOT_OVERRIDE = "raw_root_override.json"
+
+
+def locate_image(root, relative):
+    """Absolute path of a manifest image under ``root``, on any operating system.
+
+    Projects created on Windows by earlier versions store backslashes. The manifest is protected by its
+    digest, so those paths are translated here, on reading, and the file is left as it is.
+    """
+    root = Path(root).resolve()  # the acquisition folder itself may be a symlink (data moved, link left)
+    path = (root / relative).resolve()
+    if "\\" in relative and not path.exists():
+        path = (root / relative.replace("\\", "/")).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("Image path outside acquisition")
+    return path
+
+
 class Project:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -90,8 +108,54 @@ class Project:
         self.manifest = read_json(self.root / "manifest.json")
         if digest(self.manifest) != self.config["manifest_digest"]:
             raise ValueError("Image manifest changed; import a new project")
-        self.raw = Path(self.config["raw_root"])
+        self.raw = self._raw_root()
         self.frames = {(r["field"], r["frame"], r["channel"]): r for r in self.manifest}
+
+    def _raw_root(self):
+        """The recorded override if that folder exists on this computer, else the folder used at import."""
+        path = self.root / RAW_ROOT_OVERRIDE
+        if path.is_file():
+            override = Path(read_json(path)["raw_root"])
+            if override.is_dir():
+                return override
+        return Path(self.config["raw_root"])
+
+    def set_raw_root(self, folder):
+        """Record where the raw images are now, for a project moved to another computer or disk.
+
+        project.json and manifest.json stay unchanged. Every image is still checked against its imported
+        SHA-256 when it is read, so a wrong folder cannot supply different data. Images may be missing
+        (a partial copy); the returned count says how many.
+        """
+        folder = Path(folder).resolve()
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Raw folder not found: {folder}")
+        if self.root == folder or self.root.is_relative_to(folder):
+            raise ValueError("Project outputs must be outside the raw acquisition folder")
+        found = [r for r in self.manifest if locate_image(folder, r["path"]).is_file()]
+        if not found:
+            raise ValueError(f"None of the {len(self.manifest)} images of this project are in {folder}")
+        first = locate_image(folder, found[0]["path"])
+        if file_digest(first) != found[0]["sha256"]:
+            raise ValueError(f"{first} differs from the imported image; this is another acquisition")
+        record = {
+            "schema_version": 1,
+            "raw_root": str(folder),
+            "imported_raw_root": self.config["raw_root"],
+            "created_at": utc(),
+        }
+        write_json(self.root / RAW_ROOT_OVERRIDE, record)
+        self.raw = folder
+        return {**record, "images_found": len(found), "images_missing": len(self.manifest) - len(found)}
+
+    def image_path(self, record):
+        path = locate_image(self.raw, record["path"])
+        if not path.is_file() and not self.raw.is_dir():
+            raise FileNotFoundError(
+                f"Raw folder not found: {self.raw}. If the images are elsewhere on this computer, run: "
+                "lab-microscopy set-raw-root PROJECT FOLDER"
+            )
+        return path
 
     def resolve(self, relative):
         p = (self.root / relative).resolve()

@@ -1025,12 +1025,16 @@ class FieldTracker:
 
     Can be driven either frame-by-frame online (e.g. by ``fast_omnipose.py``)
     or in batch via :func:`track_field`.
+
+    A founder is given as a ``(y, x)`` point, several points (a doublet), or the integer ID of its label
+    in ``labels0``. Points snap to the nearest label. An ID never does: if the darkness filter removed
+    that label, the founder is ``not_segmented`` rather than a second track of its neighbour.
     """
 
     def __init__(
         self,
         labels0: np.ndarray,
-        founders: Mapping[str, tuple[float, float] | Sequence[tuple[float, float]]],
+        founders: Mapping[str, int | tuple[float, float] | Sequence[tuple[float, float]]],
         phase0: np.ndarray | None = None,
         pi0: np.ndarray | None = None,
         yfp0: np.ndarray | None = None,
@@ -1061,8 +1065,13 @@ class FieldTracker:
         self.states: dict[str, _FounderState] = {}
 
         for fid, seed_spec in founders.items():
-            seed_pts = _normalize_seed_points(seed_spec)
             seed_lids: list[int] = []
+            if isinstance(seed_spec, (int, np.integer)):
+                seed_pts = []
+                if seed_spec > 0 and np.any(l0 == seed_spec):
+                    seed_lids.append(int(seed_spec))
+            else:
+                seed_pts = _normalize_seed_points(seed_spec)
             for fy, fx in seed_pts:
                 cy = int(round(float(fy)))
                 cx = int(round(float(fx)))
@@ -2028,13 +2037,12 @@ class FounderV2Events:
         for n in current_nodes:
             self.node_index[(0, int(n["label"]))] = n["id"]
 
-        founders_map: dict[str, tuple[float, float]] = {}
+        founders_map: dict[str, int] = {}
         for f in founders:
             fid = f["id"]
             oid = f["observation_id"]
             self.founder_obs[fid] = oid
-            n = node_by_id[oid]
-            founders_map[fid] = (float(n["y"]), float(n["x"]))
+            founders_map[fid] = int(node_by_id[oid]["label"])
 
         ph0 = self._read_optional(self.baseline, self.structure_channel)
         pi0 = self._read_optional(self.baseline, self.pi_channel)

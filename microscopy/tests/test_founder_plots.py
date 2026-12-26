@@ -102,3 +102,27 @@ def test_common_endpoint_uses_founder_followup(result, monkeypatch):
     fp.plot(data, "initial_PI_vs_lag", include_non_dividers=True)
     assert "no division by end of follow-up" in labels
     assert all("nan h" not in label for label in labels)
+
+
+@pytest.mark.parametrize("name", ["None", "NA", "null", "nan", "N/A"])
+def test_condition_names_that_look_missing_are_kept(result, tmp_path, name):
+    for file in ["founders.csv", "measurements.csv"]:
+        table = pd.read_csv(result / file)
+        table["condition"] = table.condition.replace({"A": name})
+        table.to_csv(result / file, index=False)
+    d = fp.load(result)
+    assert set(d.founders.condition) == set(d.measurements.condition) == {name, "B", "NOYFP"}
+    assert np.isnan(d.founders.set_index("id").loc["B-10", "lag_h"])  # empty numeric cells stay missing
+    stats = fp.plot(d, "initial_PI_vs_lag", show=False, save_to=tmp_path / "figure")
+    assert stats.set_index("condition").n[name] == 9
+
+
+@pytest.mark.parametrize("file", ["founders.csv", "measurements.csv"])
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_empty_condition_is_an_error(result, file, empty):
+    table = pd.read_csv(result / file)
+    n = int((table.condition == "A").sum())
+    table["condition"] = table.condition.replace({"A": empty})
+    table.to_csv(result / file, index=False)
+    with pytest.raises(ValueError, match=f"{file}: {n} of {len(table)} rows have an empty condition"):
+        fp.load(result)

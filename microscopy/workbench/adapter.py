@@ -27,7 +27,7 @@ from scipy import ndimage
 from ..storage import Project, read_json
 from ..images import read_frame
 from ..review import materialize, label_image, polygon_mask, save
-from ..events import summarize, quality_map
+from ..events import DECISIONS, summarize, quality_map
 
 # Previous-viewer decision names <-> review-store decision names.
 TO_STORE = {
@@ -37,9 +37,13 @@ TO_STORE = {
     "excluded": "exclude",
 }
 FROM_STORE = {v: k for k, v in TO_STORE.items()}
-FROM_STORE["not_assessed"] = "unresolved"
-FROM_STORE["pi_positive_death"] = "unresolved"
-FROM_STORE["ghost_lysis"] = "unresolved"
+# Automatic outcomes this viewer has no button for are shown as unresolved, with the reason in the note.
+FROM_STORE.update({d: "unresolved" for d in DECISIONS if d not in FROM_STORE})
+
+
+def viewer_decision(decision):
+    """Previous-viewer name of a stored decision; one from a newer or edited run is unresolved."""
+    return FROM_STORE.get(decision, "unresolved")
 
 DEFAULT_WINDOW = 256
 OUTPUT_SIZE = 640
@@ -281,14 +285,16 @@ class RunReviewModel:
                 last_valid_frame=row["last_identity_frame"],
                 event_frame=row["baseline_frame"],
             ),
-        }[FROM_STORE[row["decision"]]]
+        }[viewer_decision(row["decision"])]
 
     def _record(self, row, orig, override):
         field = row["field"]
-        decision = FROM_STORE[row["decision"]]
+        decision = viewer_decision(row["decision"])
         label = row["id"].rsplit("-o", 1)[-1]
         founder_label = label if row["baseline_frame"] == 0 else f"{label}@f{row['baseline_frame']}"
-        reason = orig["excluded_reason"] or orig["tracking_end_reason"].replace("_", " ")
+        reason = orig["excluded_reason"] or str(orig["tracking_end_reason"] or "").replace("_", " ")
+        if orig["decision"] not in FROM_STORE:
+            reason = f"unrecognised decision {orig['decision']!r}" + (f" ({reason})" if reason else "")
         if orig.get("flags"):
             reason += "; check: " + ", ".join(f.replace("_", " ") for f in orig["flags"])
         override = override or {}
@@ -322,7 +328,7 @@ class RunReviewModel:
             record["last_valid_frame"] = override["last_certain_frame"]
         record["saved_by_viewer"] = override.get("source") == "workbench"
         record["original"] = {
-            "decision": FROM_STORE[orig["decision"]],
+            "decision": viewer_decision(orig["decision"]),
             "note": f"Automatic call: {reason}." if reason else "",
             **self._frames(orig),
         }

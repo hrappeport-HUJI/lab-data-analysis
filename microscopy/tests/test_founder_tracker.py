@@ -918,3 +918,46 @@ def test_onboarding_masks_dir_skips_merging_unless_cutoff_requested(tmp_path, mo
     assert (manifest["min_cell_area_px"], manifest["min_cell_area_px_source"]) == (
         TrackerConfig.min_cell_area_px, "default")
     assert set(cutoffs) == {TrackerConfig.min_cell_area_px}
+
+
+def test_bright_object_beside_a_dividing_cell_does_not_track_that_cell():
+    """The pipeline seeds founders by label ID, so one division is never reported for two founders."""
+    from microscopy.founder_tracker import FounderV2Events
+
+    labels, phases = [], []
+    for f in range(8):
+        lab, ph = np.zeros((128, 160), np.int32), _make_bg(noise=5.0, seed=400 + f)
+        if f < 4:
+            _draw_rod(lab, ph, 1, 60, 40, 60 + 4 * f, halo=None)
+        else:
+            _draw_rod(lab, ph, 1, 60, 38, 57, halo=None)
+            _draw_rod(lab, ph, 3, 60, 60, 79, halo=None)
+        _draw_rod(lab, ph, 2, 68, 44, 56, half_w=2, cell_phase=2300.0, halo=None)  # not phase dark
+        labels.append(lab)
+        phases.append(ph)
+
+    backend = FounderV2Events({"persist": 2}, project_root=".", field="1", cfg={"structure_channel": "phase"})
+    tracker = FieldTracker(labels[0], {"cell": 1, "bright": np.int32(2), "absent": 9}, phase0=phases[0],
+                           cfg=backend.tcfg)
+    for f in range(1, 8):
+        tracker.step(f, labels[f], phase_image=phases[f])
+    results = tracker.finish(7)
+    assert (results["cell"].decision, results["cell"].upper_frame) == ("division", 4)
+    assert results["bright"].decision == results["absent"].decision == "not_segmented"
+
+    # The pipeline backend passes the label of each founder's own first-frame object.
+    class Images:
+        frames = {("1", 0, "phase")}
+
+    import microscopy.images
+    import microscopy.storage
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(microscopy.storage, "Project", lambda root: Images())
+        patch.setattr(microscopy.images, "read_frame", lambda project, field, frame, channel: phases[frame])
+        nodes = [{"id": f"o{i}", "label": i, "y": y, "x": 50.0} for i, y in [(1, 60.0), (2, 68.0)]]
+        founders = [{"id": n["id"], "observation_id": n["id"]} for n in nodes]
+        backend.start(0, labels[0], nodes, founders)
+        assert backend.tracker.active_ids() == ["o1"]
+        events = backend.finish(0)
+    assert events["o2"]["decision"] == "not_segmented" and events["o2"]["observation_ids"] == ["o2"]

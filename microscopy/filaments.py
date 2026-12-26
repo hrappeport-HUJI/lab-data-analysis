@@ -288,6 +288,13 @@ def measure_cell_optics(
     }
 
 
+def _time_h(times_s: Sequence[float | None], frame: int, t0: float) -> float | None:
+    """Hours since ``t0``, or None when the frame has no timestamp (never the frame number)."""
+    if frame >= len(times_s) or times_s[frame] is None:
+        return None
+    return round((float(times_s[frame]) - t0) / 3600.0, 4)
+
+
 def _shift_labels(labels: np.ndarray, dy: float, dx: float) -> np.ndarray:
     """Integer-shift a label plane to align with the next frame without interpolating IDs."""
     iy, ix = int(round(dy)), int(round(dx))
@@ -400,6 +407,11 @@ def track_position(
       - ``frame_quality``: per-frame :class:`FrameQuality` dicts + population stats
       - ``tracks``: per-candidate filament summary rows (confirmed + QC-excluded)
       - ``track_frames``: per-frame measurements for candidate filament tracks
+
+    A track ends at its division: later frames follow one daughter and are left out of every metric.
+    Frames without a timestamp have ``time_h`` None and are left out of durations and rates.
+    ``untimed_long_frames`` counts those among the long frames; when it is not 0,
+    ``filament_duration_h`` is a lower bound (None if fewer than two long frames have times).
     """
     cfg = cfg or FilamentConfig()
     t0 = next((float(t) for t in times_s if t is not None), 0.0)
@@ -425,8 +437,7 @@ def track_position(
         img = phase_reader(f)
         fq, _ = assess_frame(img, lab, frame=f, cfg=cfg)
         fq_history.append(fq)
-        t_h = (float(times_s[f]) - t0) / 3600.0 if f < len(times_s) and times_s[f] is not None else float(f)
-        frame_rows.append({**asdict(fq), "time_h": round(t_h, 4), "median_area_px": None, "median_length_px": None})
+        frame_rows.append({**asdict(fq), "time_h": _time_h(times_s, f, t0), "median_area_px": None, "median_length_px": None})
 
         if should_stop_segmentation(fq_history, cfg):
             cutoff_frame = f
@@ -585,7 +596,6 @@ def track_position(
             if geom is None:
                 continue
             length_px = round(area_length(geom["area_px"], width_px), 2)
-            t_h = (float(times_s[f]) - t0) / 3600.0 if f < len(times_s) and times_s[f] is not None else float(f)
             clean_shape = (
                 geom["n_parts"] == 1
                 and geom["skeleton_ends"] == 2
@@ -596,7 +606,7 @@ def track_position(
                 "condition": condition,
                 "track": tid,
                 "frame": f,
-                "time_h": round(t_h, 4),
+                "time_h": _time_h(times_s, f, t0),
                 "label_id": lbl,
                 "y": round(cy_v, 1),
                 "x": round(cx_v, 1),
@@ -621,6 +631,8 @@ def track_position(
                 if obs_rows[i - 1]["is_long"] and obs_rows[i]["length_px"] <= cfg.division_length_drop * obs_rows[i - 1]["length_px"]:
                     tr["end"] = "divided"
                     tr["division_frame"] = obs_rows[i]["frame"]
+                    # From here on the label is one daughter: its growth is not the filament's.
+                    obs_rows = obs_rows[:i]
                     break
 
         long_rows = [r for r in obs_rows if r["is_long"]]
@@ -655,12 +667,17 @@ def track_position(
         # Track-level metrics and QC flags
         peak_row = max(obs_rows, key=lambda r: r["length_px"])
         first_long = long_rows[0] if long_rows else peak_row
-        last_long = long_rows[-1] if long_rows else peak_row
+        # Frames without a timestamp cannot bound a duration; the span of the timed ones is a lower bound.
+        timed_long = [r["time_h"] for r in (long_rows or [peak_row]) if r["time_h"] is not None]
+        untimed_long = len(long_rows or [peak_row]) - len(timed_long)
+        duration_h = None
+        if timed_long and (len(timed_long) >= 2 or not untimed_long):
+            duration_h = round(timed_long[-1] - timed_long[0], 4)
         clean_frac = float(np.mean([r["clean_shape"] for r in long_rows])) if long_rows else 0.0
         any_edge = any(r["touches_edge"] for r in long_rows)
 
         # Elongation rate up to peak length
-        grow_rows = [r for r in obs_rows if r["frame"] <= peak_row["frame"] and r["clean_shape"]]
+        grow_rows = [r for r in obs_rows if r["frame"] <= peak_row["frame"] and r["clean_shape"] and r["time_h"] is not None]
         elong_rate = None
         if len(grow_rows) >= 3:
             t_arr = np.array([r["time_h"] for r in grow_rows], dtype=float)
@@ -706,7 +723,8 @@ def track_position(
                 "division_frame": tr["division_frame"],
                 "start_h": first_long["time_h"],
                 "max_h": peak_row["time_h"],
-                "filament_duration_h": round(last_long["time_h"] - first_long["time_h"], 4),
+                "filament_duration_h": duration_h,
+                "untimed_long_frames": untimed_long,
                 "width_px": round(width_px, 2),
                 "first_length_px": obs_rows[0]["length_px"],
                 "max_length_px": peak_row["length_px"],
@@ -753,6 +771,7 @@ def combine_positions(results: Sequence[dict]) -> dict:
     for cond in sorted(pos_counts):
         grp = by_cond.get(cond, [])
         counts = pos_counts[cond]
+        durations = [t["filament_duration_h"] for t in grp if t.get("filament_duration_h") is not None]
         rates = [t["elongation_rate_per_h"] for t in grp if t.get("elongation_rate_per_h") is not None]
         summary[cond] = {
             "n_positions": len(counts),
@@ -761,7 +780,7 @@ def combine_positions(results: Sequence[dict]) -> dict:
             "median_per_position": float(np.median(counts)) if counts else 0.0,
             "mean_per_position": round(float(np.mean(counts)), 2) if counts else 0.0,
             "median_max_length_px": round(float(np.median([t["max_length_px"] for t in grp])), 1) if grp else None,
-            "median_duration_h": round(float(np.median([t["filament_duration_h"] for t in grp])), 3) if grp else None,
+            "median_duration_h": round(float(np.median(durations)), 3) if durations else None,
             "median_elongation_rate_per_h": round(float(np.median(rates)), 3) if rates else None,
             "divided_fraction": round(float(np.mean([t["end"] == "divided" for t in grp])), 3) if grp else None,
         }
@@ -914,7 +933,7 @@ def build_viewer_cache(
                     "pos": pos,
                     "condition": cond,
                     "max_length_px": tr["max_length_px"],
-                    "filament_duration_h": tr["filament_duration_h"],
+                    "filament_duration_h": "" if tr["filament_duration_h"] is None else tr["filament_duration_h"],
                     "elongation_rate_per_h": "" if tr["elongation_rate_per_h"] is None else tr["elongation_rate_per_h"],
                     "septum_prom": "" if tr["septum_prom"] is None else tr["septum_prom"],
                     "septum_peak": "" if tr["septum_peak"] is None else tr["septum_peak"],

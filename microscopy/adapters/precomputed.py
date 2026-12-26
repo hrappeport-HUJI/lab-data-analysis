@@ -15,11 +15,14 @@ from . import register_segmenter
 
 
 class PrecomputedSegmenter:
-    def segment(self, image, *, context, parameters):
+    def input_path(self, context, parameters):
         folder = parameters.get("labels_dir")
         if not folder:
             raise ValueError("The precomputed segmenter needs segmentation.labels_dir")
-        path = Path(folder) / f"Pos{context['field']}" / f"{int(context['frame']):09d}.npz"
+        return Path(folder) / f"Pos{context['field']}" / f"{int(context['frame']):09d}.npz"
+
+    def segment(self, image, *, context, parameters):
+        path = self.input_path(context, parameters)
         if not path.is_file():
             raise FileNotFoundError(f"No precomputed labels for field {context['field']} frame {context['frame']}: {path}")
         with np.load(path) as stored:
