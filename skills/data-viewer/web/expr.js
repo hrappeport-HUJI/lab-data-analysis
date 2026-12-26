@@ -25,10 +25,17 @@ const Expr = (() => {
     }
     const out = F(n); for (let j = 0; j < n; j++) out[j] = interp1(a.t[j], b.t, b.v); return out;
   }
-  // Linear interpolation of (xs, ys) at x; NaN outside xs or next to a missing value. xs ascending.
+  // Interpolate on either monotone ordering. Exact samples need no neighbours.
   function interp1(x, xs, ys) {
-    const last = xs.length - 1; if (!(x >= xs[0] && x <= xs[last])) return NaN;
-    let lo = 0, hi = last; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (xs[m] <= x) lo = m; else hi = m; }
+    const last = xs.length - 1, asc = xs[0] <= xs[last];
+    if (!(x >= xs[asc ? 0 : last] && x <= xs[asc ? last : 0])) return NaN;
+    let lo = 0, hi = last;
+    while (hi - lo > 1) {
+      const m = (lo + hi) >> 1;
+      if (asc ? xs[m] <= x : xs[m] >= x) lo = m; else hi = m;
+    }
+    if (x === xs[lo]) return ys[lo];
+    if (x === xs[hi]) return ys[hi];
     const a = ys[lo], b = ys[hi], dx = xs[hi] - xs[lo]; return dx ? a + (b - a) * (x - xs[lo]) / dx : a;
   }
   // Elementwise f over any mix of numbers and curves; the first curve sets the times.
@@ -60,7 +67,8 @@ const Expr = (() => {
   const take = (c, idx) => { const t = F(idx.length), v = F(idx.length); idx.forEach((j, k) => { t[k] = c.t[j]; v[k] = c.v[j]; }); return new Curve(t, v, c.bool); };
   // Python slice a:b:s on length n.
   function sliceIdx(n, a, b, s) {
-    if (s === 0) throw new Error("Slice step cannot be zero"); s = s ?? 1;
+    s = s ?? 1;
+    if (!Number.isInteger(s) || s === 0) throw new Error("Slice step must be a finite nonzero integer");
     const fix = (x, d) => { if (x == null) return d; if (!Number.isInteger(x)) throw new Error("Slice bounds are whole numbers (use .loc[from:to] for times)");
       return x < 0 ? Math.max(x + n, s > 0 ? 0 : -1) : Math.min(x, s > 0 ? n : n - 1); };
     const lo = fix(a, s > 0 ? 0 : n - 1), hi = fix(b, s > 0 ? n : -1), out = [];
@@ -108,12 +116,18 @@ const Expr = (() => {
     diff: { in: "C", out: "C", method: true, f: x => { const n = Math.max(0, x.v.length - 1), v = F(n); for (let j = 0; j < n; j++) v[j] = x.v[j + 1] - x.v[j];
       return new Curve(x.t.slice(1), v); }, doc: "difference to the previous read (times of the later read)" },
     gradient: { in: "C", out: "C", method: true, f: x => { const { t, v } = x, n = v.length, out = F(n);
-      for (let j = 0; j < n; j++) { const a = Math.max(0, j - 1), b = Math.min(n - 1, j + 1); out[j] = b > a ? (v[b] - v[a]) / (t[b] - t[a]) : NaN; }
+      const slope = j => (v[j + 1] - v[j]) / (t[j + 1] - t[j]);
+      if (n) out[0] = n > 1 ? slope(0) : NaN;
+      if (n > 1) out[n - 1] = slope(n - 2);
+      for (let j = 1; j < n - 1; j++) {
+        const left = t[j] - t[j - 1], right = t[j + 1] - t[j];
+        out[j] = (right * slope(j - 1) + left * slope(j)) / (left + right);
+      }
       return new Curve(t, out); }, doc: "derivative over time: gradient(log(OD)) is the growth rate" },
     cumsum: { in: "C", out: "C", method: true, f: x => { let s = 0; const v = x.v.map(y => Number.isNaN(y) ? s : (s += y)); return new Curve(x.t, v); }, doc: "running sum (missing reads add 0)" },
     trapezoid: { in: "C", out: "N", f: x => { let s = 0, any = false; for (let j = 1; j < x.v.length; j++) { const d = (x.v[j] + x.v[j - 1]) / 2 * (x.t[j] - x.t[j - 1]);
       if (!Number.isNaN(d)) { s += d; any = true; } } return any ? s : NaN; }, doc: "area under the curve over time" }, trapz: { alias: "trapezoid" },
-    interp: { in: "A C C", out: "same", f: (x, xp, fp) => { const fv = onTimesOf(xp, fp); return each([x], v => interp1(v, xp.v, fv)); }, doc: "interp(x, xp, fp), as numpy: interp(5, OD.t, OD) is OD at 5 h" },
+    interp: { in: "A C C", out: "first", f: (x, xp, fp) => { const fv = onTimesOf(xp, fp); return each([x], v => interp1(v, xp.v, fv)); }, doc: "interp(x, xp, fp), as numpy: interp(5, OD.t, OD) is OD at 5 h" },
     cross: { in: "C N S?", out: "N", f: cross, doc: 'cross(x, level) = first time x rises to level; cross(x, level, "down") falls to it' },
   };
   for (const [k, d] of Object.entries(FUN)) if (d.alias) FUN[k] = { ...FUN[d.alias], doc: `same as ${d.alias}` };
@@ -160,7 +174,18 @@ const Expr = (() => {
     const and = () => { let a = not(); while (isOp("&")) { i++; const b = not(); a = bin(a, b, (x, y) => +(truthy(x) && truthy(y)), true); } return a; };
     const not = () => { if (isOp("~")) { i++; const a = num(not()); return node(a.type, lift([a], x => each([x], v => +!truthy(v), true))); } return cmp(); };
     const CMP = { "<": (x, y) => +(x < y), "<=": (x, y) => +(x <= y), ">": (x, y) => +(x > y), ">=": (x, y) => +(x >= y), "==": (x, y) => +(x === y), "!=": (x, y) => +(x !== y) };
-    const cmp = () => { let a = add(); while (isOp(...Object.keys(CMP))) { const o = toks[i++].v, b = add(); a = bin(a, b, CMP[o], true); } return a; };
+    const cmp = () => {
+      const first = add();
+      if (!isOp(...Object.keys(CMP))) return first;
+      const operands = [num(first)], tests = [];
+      while (isOp(...Object.keys(CMP))) {
+        tests.push(CMP[toks[i++].v]);
+        operands.push(num(add()));
+      }
+      const type = operands.some(a => a.type === "curve") ? "curve" : "number";
+      return node(type, lift(operands, (...args) =>
+        each(args, (...vals) => +tests.every((test, j) => test(vals[j], vals[j + 1])), true)));
+    };
     const add = () => { let a = mul(); while (isOp("+", "-")) { const o = toks[i++].v, b = mul(); a = bin(a, b, o === "+" ? (x, y) => x + y : (x, y) => x - y); } return a; };
     const MUL = { "*": (x, y) => x * y, "/": (x, y) => x / y, "//": (x, y) => Math.floor(x / y), "%": (x, y) => x - y * Math.floor(x / y) };
     const mul = () => { let a = unary(); while (isOp(...Object.keys(MUL))) { const o = toks[i++].v, b = unary(); a = bin(a, b, MUL[o]); } return a; };
@@ -179,7 +204,7 @@ const Expr = (() => {
         if (want === "S" ? a.type !== "string" : a.type === "string") throw err(`${name}(): argument ${k + 1} should be ${want === "S" ? "text in quotes" : "a number or curve"}`, pos);
         if (want === "C" && a.type !== "curve") throw err(`${name}() needs a curve${k ? ` as argument ${k + 1}` : ""}`, pos);
         if (want === "N" && a.type !== "number") throw err(`${name}(): argument ${k + 1} should be a number`, pos); });
-      const type = d.out === "same" ? (list.some(a => a.type === "curve") ? "curve" : "number") : d.out === "C" ? "curve" : "number";
+      const type = d.out === "first" ? list[0].type : d.out === "same" ? (list.some(a => a.type === "curve") ? "curve" : "number") : d.out === "C" ? "curve" : "number";
       return node(type, lift(list, d.f));
     }
     function atom() {
@@ -231,7 +256,7 @@ const Expr = (() => {
       }
       const parts = [sp.a, sp.b, sp.s];
       return node("curve", env => { const c = a.f(env); if (c === null) return null; const [x, y, s] = parts.map(q => q ? q.f(env) : null);
-        if ([x, y, s].some(v => v !== null && Number.isNaN(v))) return null; return take(c, sliceIdx(c.v.length, x, y, s)); });
+        if ([x, y].some(v => v !== null && Number.isNaN(v))) return null; return take(c, sliceIdx(c.v.length, x, y, s)); });
     }
     function loc(a) {
       const sp = sliceParts();
