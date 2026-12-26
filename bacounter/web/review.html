@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BaCounter review</title>
+<style>
+:root { --bg:#f6f7f9; --panel:#fff; --ink:#1d232b; --muted:#66707c; --line:#d9dee5; --accent:#2364c8;
+  --ok:#2ea043; --empty:#969696; --dense:#e68c14; --tntc:#d22828; --unreadable:#282828; --not_counted:#6e6ec8; --flag:#f0b400; }
+@media (prefers-color-scheme: dark) { :root { --bg:#14171c; --panel:#1d2128; --ink:#e7eaee; --muted:#9aa3ae; --line:#323843; --accent:#6aa0ff; } }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); background:var(--panel); }
+header h1 { font-size:16px; margin:0 8px 0 0; }
+header a { color:var(--accent); font-size:13px; }
+.badge { font-size:12px; padding:2px 8px; border-radius:10px; border:1px solid var(--line); color:var(--muted); }
+.badge.live { color:var(--ok); border-color:var(--ok); }
+main { display:grid; grid-template-columns: 220px minmax(0,1fr) 360px; gap:10px; padding:10px; height:calc(100vh - 52px); }
+@media (max-width: 1000px) { main { grid-template-columns:1fr; height:auto; } }
+section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; overflow:auto; }
+h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:4px 0 8px; }
+button, select, input, textarea { font:inherit; color:inherit; }
+button { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button:disabled { opacity:.5; cursor:default; }
+input, select, textarea { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:3px 6px; }
+.plist button { display:block; width:100%; text-align:left; margin:2px 0; }
+.plist button.active { border-color:var(--accent); outline:1px solid var(--accent); }
+.plate-wrap { position:relative; width:100%; }
+.plate-wrap img { width:100%; display:block; border-radius:4px; }
+.plate-wrap svg { position:absolute; inset:0; width:100%; height:100%; }
+circle.spot { fill:transparent; stroke-width:2.5; cursor:pointer; }
+circle.spot.sel { stroke-width:5; }
+circle.ring { fill:none; stroke:var(--flag); stroke-width:2; stroke-dasharray:6 4; pointer-events:none; }
+.chips span { display:inline-block; font-size:12px; background:#fff3cd; color:#5c4400; border-radius:10px; padding:1px 8px; margin:2px 3px 2px 0; }
+.kv { display:grid; grid-template-columns: 110px 1fr; gap:2px 8px; margin:8px 0; }
+.kv div:nth-child(odd) { color:var(--muted); }
+#zoom { width:100%; aspect-ratio:1; background:#000; border-radius:6px; cursor:crosshair; display:block; }
+.row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin:6px 0; }
+.warn { color:var(--tntc); font-size:13px; }
+.legend span { margin-right:10px; font-size:12px; white-space:nowrap; }
+.legend i { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:4px; vertical-align:middle; }
+.queue { font-size:12px; color:var(--muted); }
+kbd { border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font-size:11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BaCounter review</h1>
+  <span id="mode" class="badge">loading…</span>
+  <label>Reviewer <input id="who" size="10" placeholder="your name"></label>
+  <label><input type="checkbox" id="only-flagged"> show flags only</label>
+  <span class="queue" id="progress"></span>
+  <button id="prev-flag" title="previous spot to review (p)">◀ prev</button>
+  <button id="next-flag" class="primary" title="next spot to review (n)">next to review ▶</button>
+  <button id="download" hidden>Download reviews.json</button>
+  <a href="counts.csv" download>counts.csv</a>
+  <a href="manifest.json" target="_blank">manifest</a>
+</header>
+<main>
+  <section>
+    <h2>Plates</h2>
+    <div class="plist" id="plates"></div>
+    <h2 style="margin-top:14px">Legend</h2>
+    <div class="legend" id="legend"></div>
+    <p class="queue">Click a droplet to inspect it. In the zoom, click to add a colony marker and click a marker to remove it.
+      Keys: <kbd>n</kbd>/<kbd>p</kbd> next/previous to review, arrows move between wells, <kbd>a</kbd> accept, <kbd>s</kbd> save.</p>
+  </section>
+  <section>
+    <h2 id="plate-title">Plate</h2>
+    <div class="chips" id="plate-flags"></div>
+    <div class="plate-wrap"><img id="plate-img" alt="plate"><svg id="plate-svg"></svg></div>
+  </section>
+  <section>
+    <h2 id="spot-title">Spot</h2>
+    <svg id="zoom"></svg>
+    <div class="chips" id="spot-flags"></div>
+    <div id="spot-warn" class="warn"></div>
+    <div class="kv" id="spot-kv"></div>
+    <div class="row"><label>Status <select id="f-status"></select></label>
+      <label>Count <input id="f-count" type="number" min="0" style="width:80px" placeholder="markers"></label></div>
+    <div class="row"><textarea id="f-note" rows="2" style="width:100%" placeholder="note"></textarea></div>
+    <div class="row">
+      <button id="b-accept" title="keep the automatic result (a)">Accept auto</button>
+      <button id="b-save" class="primary" title="save and go to the next spot to review (s)">Save &amp; next</button>
+      <button id="b-reset">Reset markers</button>
+      <button id="b-clear">Clear review</button>
+    </div>
+    <div id="msg" class="queue"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const EMBEDDED = /*__BACOUNTER_PAYLOAD__*/null;
+const STATUS_COLOURS = { ok:"var(--ok)", empty:"var(--empty)", dense:"var(--dense)", tntc:"var(--tntc)",
+  unreadable:"var(--unreadable)", not_counted:"var(--not_counted)" };
+const $ = (id) => document.getElementById(id);
+const SVGNS = "http://www.w3.org/2000/svg";
+let DATA = EMBEDDED, API = false;
+let cur = { s: 0, p: 0, w: 0 };
+let editPts = null, editDirty = false;
+const store = (() => { try { return window.localStorage; } catch (e) { return null; } })();
+const LS_KEY = "bacounter-pending:" + location.pathname;
+let pending = {};
+
+function lsGet(k, d) { try { const v = store && store.getItem(k); return v === null || v === undefined ? d : JSON.parse(v); } catch (e) { return d; } }
+function lsSet(k, v) { try { if (store) store.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode */ } }
+function el(tag, attrs, parent) {
+  const n = tag.startsWith("svg:") ? document.createElementNS(SVGNS, tag.slice(4)) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) { if (k === "text") n.textContent = v; else n.setAttribute(k, v); }
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function plate() { return DATA.scans[cur.s].plates[cur.p]; }
+function spot() { return plate().spots[cur.w]; }
+function keyOf(si, pi, wi) { const sc = DATA.scans[si], pl = sc.plates[pi]; return sc.name + "|" + pl.label + "|" + pl.spots[wi].well; }
+function toReview(sp) { return (sp.flags.length > 0 && !sp.review) || sp.auto_changed; }
+
+function localFinal(sp, rv) {
+  // mirrors SpotRecord.final(): review fields override auto
+  const a = sp.auto || { status: "not_counted", raw_count: null, points: [] };
+  if (!rv) return { status: a.status, count: a.raw_count, points: a.points };
+  const points = rv.points ? rv.points : a.points;
+  let count = rv.count !== null && rv.count !== undefined && rv.count !== "" ? Number(rv.count) : (rv.points ? rv.points.length : a.raw_count);
+  let status = rv.status || ((rv.count !== null && rv.count !== undefined && rv.count !== "") || rv.points ? (count === 0 ? "empty" : "ok") : a.status);
+  return { status, count, points };
+}
+
+function applyPending() {
+  for (const [key, item] of Object.entries(pending)) {
+    DATA.scans.forEach((sc) => sc.plates.forEach((pl) => pl.spots.forEach((sp) => {
+      if (sc.name + "|" + pl.label + "|" + sp.well !== key) return;
+      if (item.review === null) { sp.review = null; const f = localFinal(sp, null); Object.assign(sp, { status: f.status, count: f.count, points: f.points }); return; }
+      const f = localFinal(sp, item.review);
+      sp.review = { status: item.review.status, count: item.review.count, edited_points: !!item.review.points,
+        accepted: !!item.review.accepted, note: item.review.note || "", by: item.review.by || "", pending: true };
+      Object.assign(sp, { status: f.status, count: f.count, points: f.points, value: f.count });
+    })));
+  }
+}
+
+async function load() {
+  try {
+    const r = await fetch("api/payload", { cache: "no-store" });
+    if (r.ok) { DATA = await r.json(); API = true; }
+  } catch (e) { /* static mode */ }
+  if (!DATA || !DATA.scans || !DATA.scans.length) { $("mode").textContent = "no results"; return false; }
+  if (!API) { pending = lsGet(LS_KEY, {}); applyPending(); }
+  $("mode").textContent = API ? "live: saves to session" : "read-only page: edits are kept in this browser";
+  $("mode").classList.toggle("live", API);
+  $("download").hidden = API;
+  return true;
+}
+
+function renderPlates() {
+  const box = $("plates"); box.replaceChildren();
+  DATA.scans.forEach((sc, si) => sc.plates.forEach((pl, pi) => {
+    const n = pl.spots.filter(toReview).length;
+    const b = el("button", { text: sc.name + " · plate " + pl.label + (n ? "  (" + n + " to review)" : "") }, box);
+    if (si === cur.s && pi === cur.p) b.classList.add("active");
+    b.onclick = () => { cur = { s: si, p: pi, w: 0 }; resetEdit(); renderAll(); };
+  }));
+  const lg = $("legend"); lg.replaceChildren();
+  for (const [k, c] of Object.entries(STATUS_COLOURS)) { const s = el("span", {}, lg); el("i", { style: "background:" + c }, s); s.append(k); }
+  const s = el("span", {}, lg); el("i", { style: "background:var(--flag)" }, s); s.append("to review");
+  let total = 0, left = 0;
+  DATA.scans.forEach((sc) => sc.plates.forEach((pl) => pl.spots.forEach((sp) => { if (sp.flags.length || sp.review) total++; if (toReview(sp)) left++; })));
+  $("progress").textContent = left + " spot(s) to review" + (total ? " · " + (total - left) + "/" + total + " done" : "");
+}
+
+function renderPlate() {
+  const pl = plate(), sc = DATA.scans[cur.s];
+  $("plate-title").textContent = sc.name + " · plate " + pl.label + " (" + pl.orientation + ", A1 " + pl.a1_corner + ", grid " + (pl.grid_source || "-") + ")";
+  const pf = $("plate-flags"); pf.replaceChildren();
+  for (const f of pl.qc) el("span", { text: f }, pf);
+  const img = $("plate-img");
+  if (img.getAttribute("src") !== pl.image) img.src = pl.image;
+  const draw = () => {
+    const svg = $("plate-svg"); svg.replaceChildren();
+    svg.setAttribute("viewBox", "0 0 " + img.naturalWidth + " " + img.naturalHeight);
+    const only = $("only-flagged").checked;
+    pl.spots.forEach((sp, wi) => {
+      if (only && !toReview(sp) && wi !== cur.w) return;
+      if (toReview(sp)) el("svg:circle", { class: "ring", cx: sp.c[0], cy: sp.c[1], r: pl.drop_r + 4 }, svg);
+      const c = el("svg:circle", { class: "spot" + (wi === cur.w ? " sel" : ""), cx: sp.c[0], cy: sp.c[1], r: pl.drop_r,
+        stroke: STATUS_COLOURS[sp.status] || "#000" }, svg);
+      el("svg:title", { text: sp.well + ": " + sp.status + " " + (sp.count === null ? "" : sp.count) + (sp.flags.length ? " [" + sp.flags.join(", ") + "]" : "") }, c);
+      c.onclick = () => { cur.w = wi; resetEdit(); renderAll(); };
+    });
+  };
+  if (img.complete && img.naturalWidth) draw(); else img.onload = draw;
+}
+
+function resetEdit() { editPts = spot().points.map((p) => p.slice()); editDirty = false; }
+
+function renderSpot() {
+  const pl = plate(), sp = spot();
+  if (!editPts) resetEdit();
+  $("spot-title").textContent = "Well " + sp.well;
+  const z = $("zoom"); z.replaceChildren();
+  const half = pl.pitch * 0.55;
+  z.setAttribute("viewBox", (sp.c[0] - half) + " " + (sp.c[1] - half) + " " + (2 * half) + " " + (2 * half));
+  const img = $("plate-img");
+  el("svg:image", { href: pl.image, x: 0, y: 0, width: img.naturalWidth || 1, height: img.naturalHeight || 1 }, z);
+  el("svg:circle", { cx: sp.c[0], cy: sp.c[1], r: pl.drop_r, fill: "none", stroke: STATUS_COLOURS[sp.status] || "#fff", "stroke-width": half / 80 }, z);
+  const mr = Math.max(half / 45, 0.8);
+  editPts.forEach((p, i) => {
+    const m = el("svg:circle", { cx: p[0], cy: p[1], r: mr, fill: "none", stroke: "#00dcff", "stroke-width": mr / 2.5, style: "cursor:pointer" }, z);
+    m.onclick = (ev) => { ev.stopPropagation(); editPts.splice(i, 1); editDirty = true; renderSpot(); };
+  });
+  z.onclick = (ev) => {
+    const pt = z.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+    const q = pt.matrixTransform(z.getScreenCTM().inverse());
+    editPts.push([Math.round(q.x * 100) / 100, Math.round(q.y * 100) / 100]); editDirty = true; renderSpot();
+  };
+  const fl = $("spot-flags"); fl.replaceChildren();
+  for (const f of sp.flags) el("span", { text: f }, fl);
+  $("spot-warn").textContent = sp.auto_changed ? "The automatic result changed since this spot was reviewed: please re-check." : "";
+  const a = sp.auto || {};
+  const rows = [
+    ["final", sp.status + (sp.count === null || sp.count === undefined ? "" : " · " + sp.count) + (sp.review ? (sp.review.pending ? " (unsaved review)" : " (reviewed" + (sp.review.by ? " by " + sp.review.by : "") + ")") : " (auto)")],
+    ["auto", (a.status || "-") + " · raw " + (a.raw_count ?? "-") + " · est " + (a.estimate ?? "-") + " · cover " + Math.round((a.coverage || 0) * 100) + "%"],
+    ["markers", editPts.length + (editDirty ? " (edited)" : "")],
+  ];
+  if (DATA.has_dilutions) rows.push(["CFU/mL", sp.cfu === null || sp.cfu === undefined ? "-" : Number(sp.cfu).toExponential(2) + (sp.dilution ? " (1:" + Number(sp.dilution).toExponential(0) + ")" : "")]);
+  const kv = $("spot-kv"); kv.replaceChildren();
+  for (const [k, v] of rows) { el("div", { text: k }, kv); el("div", { text: v }, kv); }
+  const sel = $("f-status"); sel.replaceChildren();
+  el("option", { value: "", text: "(from markers / auto)" }, sel);
+  for (const s of DATA.statuses) el("option", { value: s, text: s }, sel);
+  sel.value = (sp.review && sp.review.status) || "";
+  $("f-count").value = sp.review && sp.review.count !== null && sp.review.count !== undefined ? sp.review.count : "";
+  $("f-note").value = (sp.review && sp.review.note) || "";
+}
+
+function renderAll() { renderPlates(); renderPlate(); renderSpot(); }
+
+function flatSpots() {
+  const out = [];
+  DATA.scans.forEach((sc, si) => sc.plates.forEach((pl, pi) => pl.spots.forEach((sp, wi) => out.push([si, pi, wi, sp]))));
+  return out;
+}
+function gotoFlag(dir) {
+  const all = flatSpots();
+  const idx = all.findIndex(([si, pi, wi]) => si === cur.s && pi === cur.p && wi === cur.w);
+  for (let k = 1; k <= all.length; k++) {
+    const [si, pi, wi, sp] = all[(idx + dir * k + all.length * 2) % all.length];
+    if (toReview(sp)) { cur = { s: si, p: pi, w: wi }; resetEdit(); renderAll(); return true; }
+  }
+  $("msg").textContent = "Nothing left to review."; return false;
+}
+
+async function submit(review) {
+  const sc = DATA.scans[cur.s], pl = plate(), sp = spot();
+  const by = $("who").value.trim();
+  lsSet("bacounter-reviewer", by);
+  if (review) review.by = by;
+  const body = { scan: sc.name, plate: pl.label, well: sp.well, review, by };
+  if (API) {
+    const r = await fetch("api/review", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) { $("msg").textContent = "Save failed: " + (await r.text()); return false; }
+    const keep = { ...cur };
+    DATA = await (await fetch("api/payload", { cache: "no-store" })).json();
+    cur = keep;
+  } else {
+    pending[sc.name + "|" + pl.label + "|" + sp.well] = body;
+    lsSet(LS_KEY, pending); applyPending();
+  }
+  $("msg").textContent = "Saved " + sp.well + (API ? "" : " in this browser; download reviews.json when done");
+  return true;
+}
+
+function reviewFromForm() {
+  const status = $("f-status").value || null;
+  const countText = $("f-count").value.trim();
+  return { status, count: countText === "" ? null : Number(countText), points: editDirty ? editPts : null, note: $("f-note").value, accepted: false };
+}
+
+$("b-accept").onclick = async () => { if (await submit({ accepted: true, note: $("f-note").value })) { if (!gotoFlag(1)) { resetEdit(); renderAll(); } } };
+$("b-save").onclick = async () => { if (await submit(reviewFromForm())) { if (!gotoFlag(1)) { resetEdit(); renderAll(); } } };
+$("b-clear").onclick = async () => { if (await submit(null)) { resetEdit(); renderAll(); } };
+$("b-reset").onclick = () => { editPts = ((spot().auto || {}).points || []).map((p) => p.slice()); editDirty = true; renderSpot(); };
+$("next-flag").onclick = () => gotoFlag(1);
+$("prev-flag").onclick = () => gotoFlag(-1);
+$("only-flagged").onchange = () => renderPlate();
+$("download").onclick = () => {
+  const blob = new Blob([JSON.stringify({ by: $("who").value.trim(), reviews: Object.values(pending) }, null, 1)], { type: "application/json" });
+  const a = el("a", { href: URL.createObjectURL(blob), download: "reviews.json" }, document.body); a.click(); a.remove();
+};
+document.addEventListener("keydown", (ev) => {
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+  const pl = plate(), sp = spot();
+  const r = sp.well.charCodeAt(0) - 65, c = parseInt(sp.well.slice(1), 10) - 1;
+  const move = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[ev.key];
+  if (move) {
+    const want = String.fromCharCode(65 + r + move[0]) + (c + move[1] + 1);
+    const wi = pl.spots.findIndex((x) => x.well === want);
+    if (wi >= 0) { cur.w = wi; resetEdit(); renderAll(); ev.preventDefault(); }
+  } else if (ev.key === "n") gotoFlag(1);
+  else if (ev.key === "p") gotoFlag(-1);
+  else if (ev.key === "a") $("b-accept").click();
+  else if (ev.key === "s") $("b-save").click();
+});
+
+(async () => {
+  $("who").value = lsGet("bacounter-reviewer", "");
+  if (await load()) { renderAll(); }
+})();
+</script>
+</body>
+</html>
