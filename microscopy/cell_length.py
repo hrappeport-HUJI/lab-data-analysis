@@ -17,7 +17,9 @@ transform (kept as ``local_width_px`` for constriction and as a fallback).
 Each admitted founder is followed from its baseline frame to its last single frame (dividers) or
 its last valid frame (everything else). Outlines in several pieces, and single-frame jumps of more
 than ``glitch`` (fraction) from the founder's 5-frame running median, are kept in lengths.csv but
-left out of the summary. Growth rate is the Theil-Sen slope of ln(length) against time. Founders
+left out of the summary. A running median cannot test the first and last frames, so those are compared
+with a log-linear fit to the nearest interior frames; a cell that merely stops growing is not a glitch
+(see ``glitch_mask``). Growth rate is the Theil-Sen slope of ln(length) against time. Founders
 with fewer than ``min_frames`` usable outlines get no flags. Flags compare each founder with the
 other founders of the same condition:
 
@@ -261,6 +263,61 @@ def _robust_z(values, reference):
     return (v - med) / mad if mad > 0 else np.zeros_like(v), med
 
 
+def _endpoint_glitch(t, log_length, end, usable, limit, neighbours=4):
+    """Expected ln(length) of endpoint ``end`` when that frame is a glitch, else None.
+
+    A log-linear (Theil-Sen) fit to the nearest usable interior frames predicts the endpoint. Lengths
+    anywhere between the nearest interior length (growth paused) and the prediction (growth continued)
+    are plausible; only values more than ``limit`` (fraction) outside that range are glitches.
+    """
+    near = usable[np.argsort(np.abs(usable - end), kind="stable")[:neighbours]]
+    if len(near) < 2:
+        return None  # too short to separate a bad endpoint from growth
+    x = t[near] if np.ptp(t[near]) > 0 else near.astype(float)
+    x_end = t[end] if np.ptp(t[near]) > 0 else float(end)
+    slope = theilslopes(log_length[near], x)[0]
+    expected = float(np.median(log_length[near] + slope * (x_end - x)))
+    low, high = sorted((expected, float(log_length[near[0]])))
+    value = log_length[end]
+    if value > high + math.log1p(limit) or value < low + math.log1p(-min(limit, 0.99)):
+        return expected
+    return None
+
+
+def glitch_mask(lengths, times, limit: float) -> np.ndarray:
+    """Single-frame segmentation errors (slivers, merged neighbours) in one founder's length trace.
+
+    Interior frames are compared with the 5-frame running median. With edge padding that median always
+    equals the endpoint itself, so the first and last frames are tested by ``_endpoint_glitch`` instead.
+    """
+    L, t = np.asarray(lengths, float), np.asarray(times, float)
+    n = len(L)
+
+    def off_trend(values):
+        trend = ndimage.median_filter(values, size=min(5, n // 2 * 2 + 1), mode="nearest")
+        return np.abs(L / trend - 1) > limit
+
+    bad = off_trend(L)
+    if n < 4:
+        return bad
+    log_length = np.log(L)
+    interior = np.arange(1, n - 1)
+    usable = interior[~bad[1:-1]]
+    if len(usable) < 2:
+        usable = interior
+    repaired, ends = L.copy(), {}
+    for end in (0, n - 1):
+        expected = _endpoint_glitch(t, log_length, end, usable, limit)
+        ends[end] = expected is not None
+        if expected is not None:
+            repaired[end] = math.exp(expected)
+    # A bad endpoint also distorts the running median of its neighbours: test them again without it.
+    bad = off_trend(repaired)
+    for end, is_bad in ends.items():
+        bad[end] = is_bad
+    return bad
+
+
 def summarize(rows: list[dict], settings: Settings | None = None) -> tuple[list[dict], list[dict]]:
     """Add founder-width lengths to ``rows`` and return (rows, per-founder summary with flags)."""
     cfg = settings or Settings()
@@ -280,10 +337,9 @@ def summarize(rows: list[dict], settings: Settings | None = None) -> tuple[list[
             r["width_px"] = round(width, 2)
             r["length_px"] = round(area_length(r["area_px"], width), 2)
         # One-frame segmentation errors (slivers, merged neighbours) leave the length trend.
-        L = np.array([r["length_px"] for r in single])
-        trend = ndimage.median_filter(L, size=min(5, len(L) // 2 * 2 + 1), mode="nearest")
-        for r, value, expect in zip(single, L, trend):
-            r["glitch"] = bool(abs(value / expect - 1) > cfg.glitch)
+        bad = glitch_mask([r["length_px"] for r in single], [r["time_h"] for r in single], cfg.glitch)
+        for r, is_bad in zip(single, bad):
+            r["glitch"] = bool(is_bad)
         good = [r for r in single if not r["glitch"]] or single
         shape = [r for r in good if r["skeleton_ends"] == 2] or good
         t = np.array([r["time_h"] for r in good])

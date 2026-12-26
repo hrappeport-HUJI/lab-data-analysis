@@ -119,3 +119,58 @@ def test_cli_writes_tables_and_figure(tmp_path):
     header = (tmp_path / "out" / "founders.csv").read_text().splitlines()[0]
     assert "last_length_px" in header and "last_length_um" in header and "flags" in header
     assert (tmp_path / "out" / "length_traces.png").stat().st_size > 0
+
+
+def _trace(lengths, record=0, decision="divided", width=14.0, step_h=1 / 6):
+    """Synthetic measured outlines of one founder with exactly known lengths."""
+    return [
+        dict(position="0", condition="c", record=record, founder_id=f"F{record}", decision=decision, end_reason="",
+             frame=i, time_h=i * step_h, n_outlines=1, area_px=(length - width * cl.CAP) * width, n_parts=1,
+             centerline_px=length, fit_width_px=width, local_width_px=width, constriction=1.0, skeleton_ends=2)
+        for i, length in enumerate(lengths)
+    ]
+
+
+@pytest.mark.parametrize("frame", [0, 1, 5, 10, 11])
+@pytest.mark.parametrize("factor", [2.2, 0.4])
+def test_one_frame_glitch_is_rejected_wherever_it_occurs(frame, factor):
+    clean = [50 * 1.1**i for i in range(12)]
+    spiked = list(clean)
+    spiked[frame] *= factor
+    rows = _trace(spiked)
+    for record in range(1, 6):
+        rows += _trace(clean, record)
+    rows, founders = cl.summarize(rows)
+    f = founders[0]
+    assert [r["frame"] for r in rows if r["record"] == 0 and r["glitch"]] == [frame]
+    assert f["glitch_frames"] == 1 and f["flags"] == ""
+    kept = [x for i, x in enumerate(clean) if i != frame]
+    assert f["first_length_px"] == pytest.approx(kept[0], abs=0.01)
+    assert f["last_length_px"] == pytest.approx(kept[-1], abs=0.01)
+    assert f["growth_rate_per_h"] == pytest.approx(6 * math.log(1.1), rel=1e-3)
+    assert not any(r["glitch"] for r in rows if r["record"] > 0)
+
+
+def test_first_frame_merge_does_not_hide_long_no_division():
+    lengths = [40 * 1.1**i for i in range(12)]  # 2.85x overall, 2.59x from the second frame
+    lengths[0] *= 2.2
+    _, founders = cl.summarize(_trace(lengths, decision="unresolved"))
+    assert founders[0]["first_frame"] == 1
+    assert "long_no_division" in founders[0]["flags"].split()
+
+
+def test_real_endpoint_growth_changes_are_not_glitches():
+    hours = np.arange(10) / 6
+    traces = {
+        "fast": [30 * 1.37**i for i in range(10)],
+        "arrest": [30 * 1.37 ** min(i, 6) for i in range(10)],
+        "arrest_at_last_frame": [30 * 1.37 ** min(i, 8) for i in range(10)],
+        "lag": [30 * 1.2 ** max(i - 2, 0) for i in range(10)],
+        "short": [30, 33, 36, 40],
+    }
+    for name, lengths in traces.items():
+        assert not cl.glitch_mask(lengths, hours[: len(lengths)], 0.3).any(), name
+    # A long gap before the last frame: the cell paused, so growth predicted over the gap did not happen.
+    assert not cl.glitch_mask([30 * 1.1**i for i in range(8)] + [60], [*hours[:8], 4.0], 0.3).any()
+    # Too short to decide between a glitch and growth: kept, and such founders get no flags.
+    assert not cl.glitch_mask([30, 33, 90], hours[:3], 0.3).any()

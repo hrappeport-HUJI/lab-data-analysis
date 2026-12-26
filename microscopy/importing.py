@@ -16,7 +16,7 @@ def inspect(folder):
         with tifffile.TiffFile(p) as t:
             examples.append(
                 {
-                    "path": str(p.relative_to(root)),
+                    "path": p.relative_to(root).as_posix(),
                     "shape": list(t.series[0].shape),
                     "axes": t.series[0].axes,
                     "dtype": str(t.series[0].dtype),
@@ -140,7 +140,7 @@ def initialize(raw_root, config_path, destination):
                 "field": field,
                 "frame": frame,
                 "channel": channel,
-                "path": str(path.relative_to(raw_root)),
+                "path": path.relative_to(raw_root).as_posix(),
                 "shape": shape,
                 "dtype": dtype,
                 "time_s": time,

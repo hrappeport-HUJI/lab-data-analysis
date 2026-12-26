@@ -200,3 +200,71 @@ def test_numba_cache_helper_sets_writable_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("NUMBA_CACHE_DIR", str(custom))
     assert _ensure_writable_numba_cache() == custom
     assert custom.is_dir()
+
+
+def _filament_movie(lengths, times, **cfg):
+    """One rod with the given length per frame, plus normal cells that set the population median."""
+    images, planes = [], []
+    for f, length in enumerate(lengths):
+        img, lab = _make_phase_frame(shape=(200, 460), seed=50 + f)
+        _draw_rod(img, lab, 1, 60, 40, 40 + length)
+        for lid, x0 in [(2, 40), (3, 130), (4, 220)]:
+            _draw_rod(img, lab, lid, 150, x0, x0 + 55)
+        images.append(img)
+        planes.append(lab)
+    config = fil.FilamentConfig(filament_length_px=150.0, filament_factor=1.8, **cfg)
+    return fil.track_position(len(lengths), images.__getitem__, planes.__getitem__, times, condition="c", cfg=config)
+
+
+GROWING = [70, 95, 130, 175, 205, 240, 280]  # long from frame 3
+
+
+@pytest.mark.parametrize("missing, start, duration, untimed", [
+    ((), 0.5, 0.5, 0),
+    ((3,), None, 2 / 6, 1),  # first long frame
+    ((5,), 0.5, 0.5, 1),
+    ((6,), 0.5, 2 / 6, 1),  # last frame
+    ((3, 4, 5), None, None, 3),
+    ((3, 4, 5, 6), None, None, 4),
+])
+def test_missing_timestamps_never_become_hours(tmp_path, missing, start, duration, untimed):
+    times = [None if f in missing else f * 600.0 for f in range(7)]
+    res = _filament_movie(GROWING, times)
+    (track,) = res["tracks"]
+    assert track["start_h"] == (None if start is None else pytest.approx(start, abs=1e-3))
+    assert track["filament_duration_h"] == (None if duration is None else pytest.approx(duration, abs=1e-3))
+    assert track["untimed_long_frames"] == untimed and track["frames_long"] == 4
+    assert track["max_h"] == (None if 6 in missing else pytest.approx(1.0))
+    for row in res["track_frames"] + res["frame_quality"]:
+        assert row["time_h"] == (None if row["frame"] in missing else pytest.approx(row["frame"] / 6, abs=1e-3))
+    timed = [r for r in res["track_frames"] if r["time_h"] is not None]
+    slopes = [np.log(b["length_px"] / a["length_px"]) / (b["time_h"] - a["time_h"])
+              for i, a in enumerate(timed) for b in timed[i + 1:]]
+    assert track["elongation_rate_per_h"] == pytest.approx(np.median(slopes), abs=1e-3)
+
+    combined = fil.combine_positions([{**res, "tracks": [{**track, "confirmed": True}]}])
+    assert combined["conditions"]["c"]["median_duration_h"] == (
+        None if duration is None else pytest.approx(duration, abs=1e-3))
+    cache = fil.build_viewer_cache([res], {"0": times}, tmp_path / "cache")
+    assert "None" not in (cache / "explorer_metrics.csv").read_text(encoding="utf-8")
+
+
+def test_no_timestamps_gives_lengths_without_times():
+    (track,) = _filament_movie(GROWING, [None] * 7)["tracks"]
+    assert track["max_length_px"] > 250
+    for key in ("start_h", "max_h", "filament_duration_h", "elongation_rate_per_h"):
+        assert track[key] is None
+
+
+def test_growth_after_division_is_not_counted():
+    # Divides after frame 4 at 250 px; only one daughter is segmented and then grows past its mother.
+    lengths = [100, 130, 170, 210, 250, 125, 170, 220, 290, 345]
+    times = [f * 600.0 for f in range(10)]
+    (track,) = _filament_movie(lengths, times)["tracks"]
+    (truth,) = _filament_movie(lengths[:5], times[:5])["tracks"]
+    assert track["end"] == "divided" and track["division_frame"] == 5
+    assert track["max_length_px"] == pytest.approx(250, rel=0.08)  # width is estimated, 345 px later
+    assert track["filament_duration_h"] == pytest.approx(2 / 6, abs=1e-3)
+    same = ("frames", "frames_long", "first_long_frame", "max_frame", "last_frame", "start_h", "max_h",
+            "filament_duration_h", "max_length_px", "elongation_rate_per_h", "clean_fraction_long")
+    assert {k: track[k] for k in same} == {k: truth[k] for k in same}

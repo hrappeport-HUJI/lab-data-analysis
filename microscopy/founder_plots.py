@@ -74,14 +74,39 @@ class Data:
     result: Path
 
 
+TEXT_COLUMNS = ("id", "founder_id", "condition", "field", "biological_replicate", "measurement")
+
+
+def _read_table(path):
+    """Read a result CSV; in the naming columns only an empty cell is missing.
+
+    By default pandas also reads the names None, NA, null, nan, ... as missing, which silently removed
+    conditions (typically an untreated control) with such a name.
+    """
+    table = pd.read_csv(path)
+    text = [c for c in TEXT_COLUMNS if c in table]
+    if text:
+        table[text] = pd.read_csv(path, usecols=text, keep_default_na=False, na_values=[""])[text]
+    return table
+
+
+def _require_conditions(table, name):
+    empty = table.condition.isna() | (table.condition.astype(str).str.strip() == "")
+    if empty.any():
+        raise ValueError(f"{name}: {int(empty.sum())} of {len(table)} rows have an empty condition name. "
+                         "Name every field's condition in project.json and run the analysis again.")
+
+
 def load(result_dir, rate_window_min=30, relative_rate_min_PI=20, condition_names=None):
     """Read founders.csv and measurements.csv of one result folder and derive the founder metrics."""
     result = Path(result_dir)
-    f = pd.read_csv(result / "founders.csv")
-    m = pd.read_csv(result / "measurements.csv")
+    f = _read_table(result / "founders.csv")
+    m = _read_table(result / "measurements.csv")
     if condition_names:
         f["condition"] = f.condition.replace(condition_names)
         m["condition"] = m.condition.replace(condition_names)
+    _require_conditions(f, "founders.csv")
+    _require_conditions(m, "measurements.csv")
     ok = m[m.status == "ok"]
     for name, column in [("baseline_PI", "initial_PI"), ("baseline_YFP", "initial_YFP")]:
         base = ok[ok.measurement == name].groupby("founder_id").value.median()

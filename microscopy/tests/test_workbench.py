@@ -372,3 +372,47 @@ function updateResultMessage(){}
   }
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """)
+
+
+def test_every_automatic_outcome_opens_and_is_counted(project):
+    """Outcomes without a workbench button, and unknown ones, are unresolved with a visible reason."""
+    from microscopy.analysis import analyze
+    from microscopy.events import DECISIONS
+    from microscopy.storage import read_json, write_json
+
+    path = project.run_path(project.latest_run()) / "run.json"
+    data = read_json(path)
+    special = ["not_segmented", "pi_positive_death", "ghost_lysis", "from_a_newer_version"]
+    chosen = dict(zip([f["id"] for f in data["founders"] if not f["excluded_reason"]], special))
+    root = {f["id"]: f["observation_id"] for f in data["founders"]}
+    data["founder_events"] = {
+        fid: {"decision": decision, "tracking_end_reason": decision, "lower_frame": 0, "upper_frame": 0,
+              "last_identity_frame": -1 if decision == "not_segmented" else 0, "observation_ids": [root[fid]]}
+        for fid, decision in chosen.items()
+    }
+    write_json(path, data)
+
+    model = RunReviewModel(project.root)
+    assert len(model.all_effective()) == len(data["founders"])
+    for fid, decision in chosen.items():
+        record = model.effective(fid)
+        assert record["decision"] == record["original"]["decision"] == "unresolved"
+        assert decision.replace("_", " ") in record["original"]["note"]
+        model.render(record, 0)
+    unknown = model.effective(next(f for f, d in chosen.items() if d == "from_a_newer_version"))
+    assert "unrecognised decision 'from_a_newer_version'" in unknown["original"]["note"]
+
+    summary = analyze(project)
+    counts = summary["counts"]
+    assert sum(counts.values()) == summary["founders"] == len(data["founders"])
+    assert [counts[d] for d in special[:3]] == [1, 1, 1] and counts["unresolved"] == 1
+    assert set(counts) == {*DECISIONS, "unresolved"}
+    assert any("from_a_newer_version" in w for w in summary["warnings"])
+
+
+def test_counts_have_no_unresolved_key_for_known_outcomes(project):
+    from microscopy.events import DECISIONS, count_decisions
+
+    assert set(FROM_STORE) == set(DECISIONS)
+    counts, unknown = count_decisions([{"decision": d} for d in DECISIONS])
+    assert counts == dict.fromkeys(DECISIONS, 1) and unknown == []
