@@ -16,6 +16,7 @@ from ..events import summarize
 from ..images import read_frame
 from ..review import label_image
 from ..storage import Project
+from .review_store import CANONICAL_TO_VIEWER_DECISION
 from ._format import LEVELS, NATIVE, PIXEL_DTYPE, channel_name, component, overview_pixels, overview_shape
 
 
@@ -240,10 +241,7 @@ def _finite_number(value):
 
 
 def _record(row, event, timeline, obs_list=()):
-    decision = {
-        "division": "divided", "lost": "unresolved",
-        "exclude": "excluded", "no_division": "not_grown",
-    }.get(row["decision"], row["decision"])
+    decision = CANONICAL_TO_VIEWER_DECISION.get(row["decision"], row["decision"])
     divided = decision == "divided"
     rec = dict(
         founder_id=row["id"], x=row["initial_x"], y=row["initial_y"],
@@ -257,6 +255,7 @@ def _record(row, event, timeline, obs_list=()):
         pi_surge_frame=timeline.get(event.get("pi_surge_frame")),
         pi_high_frame=timeline.get(event.get("pi_high_frame")),
         baseline_frame=timeline[row["baseline_frame"]],
+        delayed_start=bool(row.get("delayed_start")),
     )
     for key in _EVENT_NUMERIC_FIELDS:
         val = _finite_number(event.get(key))

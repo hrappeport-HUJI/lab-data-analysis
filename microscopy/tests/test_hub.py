@@ -205,6 +205,7 @@ def test_hub_default_dataset_and_path_preserving_auth(tmp_path, monkeypatch):
                 "expected_revision": 0,
                 "action": "set_event",
                 "decision": "no_division",
+                "full_window_verified": True,
                 "failure_tags": ["false_division"],
                 "primary_tag": "false_division",
                 "actor": "Bob",

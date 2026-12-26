@@ -8,8 +8,17 @@ const tones = { division: "#69e9ae", "probably dead (PI)": "#ff4d8d", loss: "#ff
 const fates = { division: tones.division, "probably dead (PI)": tones["probably dead (PI)"], loss: tones.loss, "no division": "#7db8ff", exclusion: tones.exclusion, "not assessed": "#bccbd1" };
 const outcomes = {
   divided: "division",
+  division: "division",
+  lost: "loss",
+  loss: "loss",
+  ghost_lysis: "loss",
+  no_division: "no division",
+  "no division": "no division",
+  not_assessed: "not assessed",
   unresolved: "loss",
   excluded: "exclusion",
+  exclude: "exclusion",
+  exclusion: "exclusion",
   not_grown: "no division",
   pi_positive_death: "probably dead (PI)",
 };
@@ -341,18 +350,15 @@ function paint(id, tile) {
   ctx.putImageData(img, 0, 0);
 }
 const record = (i) => meta.records[i];
-const outcomeAliases = {
-  division: "division",
-  no_division: "no division",
-  not_assessed: "not assessed",
-  lost: "loss",
-  ghost_lysis: "loss",
+const reviewDecisions = {
+  division: "division", loss: "lost", exclusion: "exclude", "no division": "no_division",
 };
+function outcome(r) {
+  return Object.hasOwn(outcomes, r.decision) ? outcomes[r.decision] : "not assessed";
+}
 function kind(r) {
-  if ((r.decision === "not_grown" || r.decision === "no_division") && r.pi_status === "probably_dead") {
-    return "probably dead (PI)";
-  }
-  return outcomes[r.decision] ?? outcomeAliases[r.decision];
+  const label = outcome(r);
+  return label === "no division" && r.pi_status === "probably_dead" ? "probably dead (PI)" : label;
 }
 function when(r) {
   return { division: r.division_frame, "probably dead (PI)": r.pi_surge_frame ?? r.pi_high_frame ?? r.event_frame ?? r.last_valid_frame, loss: r.last_valid_frame, exclusion: r.baseline_frame ?? 0 }[
@@ -937,11 +943,8 @@ function applyServerFounderUpdate(updated, newRevision, targetPos = pos, targetF
   }
   if (targetMeta && updated && Array.isArray(targetMeta.records)) {
     const fid = targetFounderId != null ? String(targetFounderId) : (updated.founder_id != null ? String(updated.founder_id) : null);
-    let rec = fid != null ? targetMeta.records.find((r) => String(r.founder_id) === fid) : null;
-    if (!rec && targetPos === pos && chosen != null && targetMeta.records[chosen]) {
-      rec = targetMeta.records[chosen];
-    }
-    if (rec) Object.assign(rec, updated);
+    const index = targetMeta.records.findIndex((r) => String(r.founder_id) === fid);
+    if (index >= 0) targetMeta.records[index] = updated;
     if (positions.has(targetPos)) positions.set(targetPos, targetMeta);
   }
   if (targetPos === pos) {
@@ -991,6 +994,7 @@ async function submitReviewPayload(payload, { advanceNext = false } = {}) {
   const reqFounderId = payload.founder_id != null
     ? String(payload.founder_id)
     : (chosen != null && meta.records?.[chosen] ? String(meta.records[chosen].founder_id) : null);
+  let committed = false;
   reviewSaving = true;
   reviewConflict = null;
   card();
@@ -1020,6 +1024,7 @@ async function submitReviewPayload(payload, { advanceNext = false } = {}) {
       }
       return false;
     }
+    committed = true;
     applyServerFounderUpdate(res.body.founder, res.body.revision, reqPos, reqFounderId);
     if (stillSamePos) {
       if (stillSameFounder) editing = false;
@@ -1033,7 +1038,11 @@ async function submitReviewPayload(payload, { advanceNext = false } = {}) {
     return true;
   } catch (err) {
     if (pos === reqPos) {
-      reviewConflict = { message: "Save failed · " + (err?.message || String(err)) };
+      reviewConflict = {
+        message: (committed ? "Saved. Reload to refresh the display. " : "Save status unknown. Reload before retrying. ") +
+          (err?.message || String(err)),
+        reload: true,
+      };
       card();
     }
     return false;
@@ -1116,6 +1125,8 @@ function card() {
     box.textContent = reviewConflict.message;
     if (reviewConflict.current_revision != null) {
       box.textContent += " (server rev " + reviewConflict.current_revision + ")";
+    }
+    if (reviewConflict.reload || reviewConflict.current_revision != null) {
       const reloadBtn = button("Reload latest", () => reloadPositionMeta().catch(failure), box);
       reloadBtn.style.marginLeft = "6px";
     }
@@ -1127,7 +1138,8 @@ function card() {
     actions.className = "card-actions";
     const okBtn = button(reviewSaving ? "Saving…" : "Agree ✓", agree, actions);
     okBtn.className = "primary";
-    okBtn.disabled = reviewSaving;
+    okBtn.disabled = reviewSaving || !reviewDecisions[outcome(r)];
+    if (okBtn.disabled && !reviewSaving) okBtn.title = "Choose an outcome with Edit";
     const editBtn = button(
       "Edit",
       () => {
@@ -1147,12 +1159,12 @@ function card() {
     return;
   }
 
-  const choices = persisted
-    ? ["division", "no division", "loss", "exclusion"]
-    : Object.values(outcomes);
+  const choices = Object.keys(reviewDecisions);
+  if (!persisted) choices.push("probably dead (PI)");
   const select = document.createElement("select");
+  select.add(new Option("Choose an outcome…", ""));
   options(select, choices);
-  select.value = choices.includes(type) ? type : "no division";
+  select.value = choices.includes(outcome(r)) ? outcome(r) : "";
   function field(label, input, parent = el) {
     const l = document.createElement("label");
     l.append(label + " ", input);
@@ -1160,6 +1172,9 @@ function card() {
     return l;
   }
   field("Outcome", select);
+  const verified = document.createElement("input");
+  verified.type = "checkbox";
+  const verifyLabel = field("I verified identity throughout the recording", verified);
 
   let frameTouched = false;
   const evWrap = document.createElement("div");
@@ -1261,12 +1276,14 @@ function card() {
     const v = select.value;
     const needFrame = v === "division" || v === "loss";
     evLabel.hidden = !needFrame;
+    verifyLabel.hidden = v !== "no division";
+    if (verifyLabel.hidden) verified.checked = false;
+    saveBtn.disabled = nextBtn.disabled = reviewSaving || !v || (!verifyLabel.hidden && !verified.checked);
     if (needFrame && !frameTouched) {
       evIn.value = String(defaultEventFrameFor(r, v));
     }
   };
-  select.onchange = syncOutcomeFields;
-  syncOutcomeFields();
+  select.onchange = verified.onchange = syncOutcomeFields;
 
   const applyEdit = async (advanceNext) => {
     const v = select.value;
@@ -1274,8 +1291,11 @@ function card() {
     const base = Number.isInteger(r.baseline_frame) ? r.baseline_frame : 0;
     const rawEv = Number(evIn.value);
     const ev = Number.isFinite(rawEv) ? Math.round(rawEv) : f;
+    if (!v || (v === "no division" && !verified.checked)) return;
     let lo, up;
-    if (v === "division") {
+    if (!frameTouched && v === outcome(r) && (v === "division" || v === "loss")) {
+      [lo, up] = defaultIntervalFor(r, reviewDecisions[v]);
+    } else if (v === "division") {
       up = clamp(ev, Math.min(mf, base + 1), mf);
       lo = Math.max(base, up - 1);
     } else if (v === "loss") {
@@ -1288,8 +1308,9 @@ function card() {
     if (persisted) {
       const payload = {
         action: "set_event",
-        founder_id: r.founder_id,
-        decision: v,
+        founder_id: String(r.founder_id),
+        decision: reviewDecisions[v],
+        confidence: r.confidence,
         failure_tags: selectedTags,
         primary_tag: primaryTag,
         doublet_override: doubletOverride,
@@ -1301,7 +1322,7 @@ function card() {
         payload.lower_frame_idx = lo;
         payload.upper_frame_idx = up;
       } else if (v === "no division") {
-        payload.full_window_verified = true;
+        payload.full_window_verified = verified.checked;
       }
       await submitReviewPayload(payload, { advanceNext });
       return;
@@ -1332,9 +1353,8 @@ function card() {
   actions.className = "card-actions";
   const saveBtn = button(reviewSaving ? "Saving…" : "Save", () => applyEdit(false), actions);
   saveBtn.className = "primary";
-  saveBtn.disabled = reviewSaving;
   const nextBtn = button("Save & next", () => applyEdit(true), actions);
-  nextBtn.disabled = reviewSaving;
+  syncOutcomeFields();
   button(
     "Cancel",
     () => {
@@ -1349,29 +1369,27 @@ function card() {
 async function agree() {
   if (!$("review").checked || chosen == null) return;
   const r = record(chosen);
+  const canonical = reviewDecisions[outcome(r)];
+  if (!canonical || canonical === "no_division") {
+    editing = true;
+    card();
+    return;
+  }
   if (meta?.review_enabled) {
-    const rawKey = String(r.decision || "");
-    const canonical =
-      rawKey === "divided"
-        ? "division"
-        : rawKey === "unresolved"
-          ? "lost"
-          : rawKey === "excluded"
-            ? "exclude"
-            : "no_division";
     const payload = {
       action: "set_event",
-      founder_id: r.founder_id,
+      founder_id: String(r.founder_id),
       decision: canonical,
     };
+    for (const key of ["note", "confidence", "failure_tags", "primary_tag", "doublet_override", "pi_override", "exclude_reason"]) {
+      if (r[key] != null) payload[key] = r[key];
+    }
     if (canonical === "division" || canonical === "lost") {
       const [lo, up] = defaultIntervalFor(r, canonical);
       payload.lower_frame_idx = lo;
       payload.upper_frame_idx = up;
-    } else if (canonical === "no_division") {
-      payload.full_window_verified = true;
     } else if (canonical === "exclude") {
-      payload.exclude_reason = r.excluded_reason || r.exclude_reason || "confirmed";
+      payload.exclude_reason = r.exclude_reason || r.excluded_reason || "confirmed";
     }
     await submitReviewPayload(payload);
     return;
@@ -1386,7 +1404,7 @@ async function revertReview() {
   const r = record(chosen);
   await submitReviewPayload({
     action: "clear_event",
-    founder_id: r.founder_id,
+    founder_id: String(r.founder_id),
   });
 }
 
