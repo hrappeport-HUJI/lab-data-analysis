@@ -503,16 +503,23 @@ def test_fast_omnipose_roi_pack_unpack_and_zlib1(tmp_path):
     canvas, placements, _ = pack_active_rois(
         ph, bboxes, lo=lo, hi=hi, bg_median=bg_med, min_roi_size=128, context_pad=16
     )
-    assert len(placements) == 3
+    # Overlapping 'a' and 'b' merge into a single disjoint union tile; 'c' stays separate.
+    assert len(placements) == 2
     assert canvas.dtype == np.float32
     assert canvas.shape[0] % 16 == 0 and canvas.shape[1] % 16 == 0
     assert 0.0 <= float(canvas.min()) and float(canvas.max()) <= 1.0
+    # Verify pairwise disjointness across all packed placements
+    for i, a in enumerate(placements):
+        for b in placements[i + 1 :]:
+            assert not (a.sy0 < b.sy1 and b.sy0 < a.sy1 and a.sx0 < b.sx1 and b.sx0 < a.sx1)
 
-    # Paint one distinct object at center of each packed slot
+    # Paint one distinct object at center of each founder inside its placement
     m_canvas = np.zeros(canvas.shape, dtype=np.int32)
-    for k, pl in enumerate(placements, start=1):
-        cy = pl.ty0 + pl.height // 2
-        cx = pl.tx0 + pl.width // 2
+    for k, (fid, (y0, y1, x0, x1)) in enumerate(bboxes.items(), start=1):
+        gy, gx = (y0 + y1) // 2, (x0 + x1) // 2
+        pl = next(p for p in placements if p.sy0 <= gy < p.sy1 and p.sx0 <= gx < p.sx1)
+        cy = pl.ty0 + (gy - pl.sy0)
+        cx = pl.tx0 + (gx - pl.sx0)
         m_canvas[cy - 6 : cy + 7, cx - 10 : cx + 11] = k
 
     unpacked = unpack_mosaic_labels(m_canvas, placements, (H, W))
@@ -528,6 +535,64 @@ def test_fast_omnipose_roi_pack_unpack_and_zlib1(tmp_path):
     with np.load(p_sync) as z1, np.load(p_async) as z2:
         assert np.array_equal(z1["labels"], unpacked)
         assert np.array_equal(z2["labels"], unpacked)
+
+
+def test_mosaic_no_tile_seam_split_and_full_frame_fallback():
+    """Overlapping founder ROIs must never slice a seam-straddling cell into two labels."""
+    H, W = 512, 512
+    ph = _make_bg((H, W), val=2000.0, noise=10.0, seed=131)
+    # Two nearby founders whose 160x160 ROIs overlap around x=180
+    bboxes = {
+        "f1": (120, 150, 120, 150),
+        "f2": (120, 150, 210, 240),
+    }
+    lo, hi, bg_med = normalize_frame_quantiles(ph)
+
+    # 1. Default mode merges overlapping ROIs into one disjoint union tile -> zero seams.
+    canvas, placements, _ = pack_active_rois(
+        ph, bboxes, lo=lo, hi=hi, bg_median=bg_med, min_roi_size=160, context_pad=16
+    )
+    assert len(placements) == 1
+    pl = placements[0]
+    assert pl.sy0 <= 120 and pl.sy1 >= 150 and pl.sx0 <= 120 and pl.sx1 >= 240
+
+    # 2. Even with merge_overlapping=False, unpack_mosaic_labels resolves overlap per object
+    # so a rod sitting squarely across the midpoint seam (x=165..195) stays one intact label.
+    canvas_ov, placements_ov, _ = pack_active_rois(
+        ph,
+        bboxes,
+        lo=lo,
+        hi=hi,
+        bg_median=bg_med,
+        min_roi_size=160,
+        context_pad=16,
+        merge_overlapping=False,
+    )
+    assert len(placements_ov) == 2
+    m_ov = np.zeros(canvas_ov.shape, dtype=np.int32)
+    # Paint the same global bacterium (y=130..140, x=165..195) inside BOTH tiles
+    for k, p in enumerate(placements_ov, start=1):
+        ly0, ly1 = 130 - p.sy0, 140 - p.sy0
+        lx0, lx1 = 165 - p.sx0, 195 - p.sx0
+        m_ov[p.ty0 + ly0 : p.ty0 + ly1, p.tx0 + lx0 : p.tx0 + lx1] = k
+
+    unpacked_ov = unpack_mosaic_labels(m_ov, placements_ov, (H, W))
+    seam_labels = np.unique(unpacked_ov[130:140, 165:195])
+    seam_labels = seam_labels[seam_labels > 0]
+    assert len(seam_labels) == 1, f"Cell was split across tile seam into {seam_labels}"
+    assert int(np.sum(unpacked_ov == seam_labels[0])) == 10 * 30
+
+    # 3. Dense ROIs covering >= 75% of the frame fall back to a single full-frame placement.
+    dense_bboxes = {
+        f"d{i}": (r * 110, r * 110 + 40, c * 110, c * 110 + 40)
+        for i, (r, c) in enumerate((r, c) for r in range(4) for c in range(4))
+    }
+    ff_canvas, ff_placements, _ = pack_active_rois(
+        ph, dense_bboxes, lo=lo, hi=hi, bg_median=bg_med, min_roi_size=160, context_pad=16
+    )
+    assert len(ff_placements) == 1
+    assert (ff_placements[0].sy0, ff_placements[0].sy1, ff_placements[0].sx0, ff_placements[0].sx1) == (0, H, 0, W)
+    assert ff_canvas.shape == (H, W)
 
 
 def test_pipeline_founder_v2_end_to_end(tmp_path):
