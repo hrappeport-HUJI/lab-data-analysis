@@ -114,3 +114,22 @@ def test_mask_filename_numbers_are_not_interchangeable(tmp_path):
         ob._load_mask_stack(tmp_path, "0", [0, 2])
     masks = ob._load_mask_stack(tmp_path, "0", [0, 2], frame_pattern=r"Pos\d+_mask_(?P<frame>\d+)")
     assert [mask[0, 0] for mask in masks] == [0, 2]
+
+
+def test_backdated_division_reaches_the_review_record(tmp_path):
+    raw, masks, out = tmp_path / "raw", tmp_path / "masks", tmp_path / "out"
+    images(raw, "Phase", range(6), size=96)
+    masks.mkdir()
+    stack = np.zeros((6, 96, 96), dtype=np.int32)
+    for f, length in enumerate([40, 44, 50, 58, 64, 68]):
+        stack[f, 42:54, 48 - length // 2:48 + length // 2] = 1
+        if f >= 2:  # Separated at 1.25x growth, before the 1.4x that confirms it.
+            stack[f, 42:54, 47:49] = 0
+            stack[f, 42:54, 49:][stack[f, 42:54, 49:] == 1] = 2
+        tifffile.imwrite(raw / "Pos0" / "Phase" / f"img_{f}.tif", (2000 - 1000 * (stack[f] > 0)).astype(np.uint16))
+    np.save(masks / "Pos0.npy", stack)
+    ob.run_onboarding(raw, out, presets=["founder_v2"], frame_interval_s=60, masks_dir=masks)
+    record, = json.loads((out / "cache" / "0" / "tracking.json").read_text())["records"]
+    assert (record["decision"], record["last_single_frame"], record["division_frame"]) == ("divided", 1, 2)
+    assert record["flags"] == ["division_backdated"] and record["reviewed"] is False
+    assert "reason" not in record  # That field is the reviewer's own exclusion reason.

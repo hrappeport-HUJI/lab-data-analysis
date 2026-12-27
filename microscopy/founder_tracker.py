@@ -16,7 +16,9 @@ colony-wide object graphs. Key mechanisms:
    single-frame transient contact merge splitting via prior-footprint EDT.
 5. **Physically grounded fate calling**:
    - ``division``: confirmed ``>= 2`` daughters for ``persist`` frames after
-     reaching ``growth * area0``.
+     reaching ``growth * area0``. Growth only confirms the call: the division is
+     dated to the first frame of the unbroken two-daughter run, and the flag
+     ``division_backdated`` marks calls whose run began before the growth was reached.
    - ``pi_positive_death``: in-track PI surge above background noise floor
      sustained for ``pi_streak`` frames (safe against healthy cells with
      decaying elevated frame-0 PI), plus persistent high-level baseline dead
@@ -937,6 +939,8 @@ class _FounderState:
     max_length: float
     last_length: float
     counts: list[tuple[int, int]]
+    # Daughters seen on each tracked frame before the growth rule is applied to ``counts``
+    raw_counts: dict[int, int] = field(default_factory=dict)
     initial_count: int = 1
     is_doublet: bool = False
     missing: int = 0
@@ -1766,12 +1770,20 @@ class FieldTracker:
 
             n_daughters = big_count if m_sum >= div_growth * st.area0 else st.initial_count
             st.counts.append((frame_idx, n_daughters))
+            st.raw_counts[frame_idx] = big_count
             st.last_seen = frame_idx
             st.prev_f = frame_idx
 
             div_frame = _first_division(st.counts, cfg.persist, min_count=st.initial_count + 1)
             if div_frame is not None:
                 div_idx = next(i for i, (fr, _) in enumerate(st.counts) if fr == div_frame)
+                # Growth confirms a division but does not date it: a founder that starts close to
+                # dividing separates before it has grown enough. Index 0 is the founder itself.
+                while div_idx > 1 and st.raw_counts[st.counts[div_idx - 1][0]] > st.initial_count:
+                    div_idx -= 1
+                if st.counts[div_idx][0] != div_frame:
+                    div_frame = st.counts[div_idx][0]
+                    st.flags.append("division_backdated")
                 lo_frame = st.counts[div_idx - 1][0] if div_idx > 0 else 0
                 newly_finished[fid] = self._finalize(
                     st, "division", div_frame, lo_frame, div_frame, "division"

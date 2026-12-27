@@ -961,3 +961,61 @@ def test_bright_object_beside_a_dividing_cell_does_not_track_that_cell():
         assert backend.tracker.active_ids() == ["o1"]
         events = backend.finish(0)
     assert events["o2"]["decision"] == "not_segmented" and events["o2"]["observation_ids"] == ["o2"]
+
+
+def _growing_founder(start, *, frames=16, birth_area=300, doubling=8, grow=True, split_from=None, noise=0.0, seed=0):
+    """Label stack of one 12 px wide cell; it splits at twice the birth area, or from ``split_from`` on.
+
+    Returns ``(labels, first frame drawn as two cells)``.
+    """
+    rng = np.random.default_rng(seed)
+    stack, first_split = [], None
+    for f in range(frames):
+        area = birth_area * start * (2 ** (f / doubling) if grow else 1) * (1 + noise * rng.normal())
+        length = area / 12
+        labels = np.zeros((120, 200), dtype=np.int32)
+        spans = [(100, length, 1)]
+        if f and ((grow and area >= 2 * birth_area * 0.999) or (split_from is not None and f >= split_from)):
+            first_split = f if first_split is None else first_split
+            spans = [(100 - length / 4 - 1, length / 2 - 1, 1), (100 + length / 4 + 1, length / 2 - 1, 2)]
+        for centre, size, label in spans:
+            labels[54:67, int(np.ceil(centre - size / 2)):int(centre + size / 2) + 1] = label
+        stack.append(labels)
+    return stack, first_split
+
+
+@pytest.mark.parametrize(("start", "backdated"), [
+    (1.0, False), (1.2, False), (1.4, False), (1.5, False), (1.7, True), (1.9, True)])
+def test_division_is_dated_to_the_first_two_daughter_frame(start, backdated):
+    labels, split = _growing_founder(start)
+    result = track_founder(labels, 60, 100)
+    assert result.decision == "division"
+    assert (result.lower_frame, result.upper_frame, result.event_frame) == (split - 1, split, split)
+    assert ("division_backdated" in result.flags) is backdated
+    assert result.to_dict()["flags"] == result.flags
+
+
+def test_oversegmented_cell_that_does_not_grow_never_divides():
+    for seed in range(40):
+        labels, _ = _growing_founder(1.5, grow=False, frames=30, split_from=3, noise=0.08, seed=seed)
+        result = track_founder(labels, 60, 100)
+        assert result.decision == "no_division", seed
+        assert "division_backdated" not in result.flags
+
+
+def test_backdating_stops_at_a_single_cell_frame():
+    # A one-frame false split at frame 2 is separated from the real division by single-cell frames.
+    labels, split = _growing_founder(1.0)
+    labels[2] = _growing_founder(1.0, split_from=2)[0][2]
+    result = track_founder(labels, 60, 100)
+    assert (result.lower_frame, result.upper_frame) == (split - 1, split)
+    assert "division_backdated" not in result.flags
+
+
+def test_backdated_lower_bound_is_the_last_observed_single_cell_frame():
+    # The cell is not segmented on frame 2, so the split may have happened on frame 2 or 3.
+    labels, _ = _growing_founder(1.7, split_from=3)
+    labels[1], labels[2] = _growing_founder(1.7, grow=False)[0][1], np.zeros_like(labels[2])
+    result = track_founder(labels, 60, 100)
+    assert (result.decision, result.lower_frame, result.upper_frame) == ("division", 1, 3)
+    assert "division_backdated" in result.flags and result.contains_gap

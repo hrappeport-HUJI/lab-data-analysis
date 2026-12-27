@@ -1010,6 +1010,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "r_last": res.r_last,
                         "r_post": res.r_post,
                         "delta_r": res.delta_r,
+                        "flags": list(res.flags),
                     }
                     f0_scores = res.frame0_scores or {}
                     for src_key, dst_key in _F0_SCORE_COLUMNS:
@@ -1043,6 +1044,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "r_last": res.r_last,
                         "r_post": res.r_post,
                         "delta_r": res.delta_r,
+                        "flags": " ".join(res.flags),
                         "segmentation_method": seg_method,
                     }
                     for src_key, dst_key in _F0_SCORE_COLUMNS:

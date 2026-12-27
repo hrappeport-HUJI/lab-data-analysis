@@ -256,6 +256,7 @@ def _record(row, event, timeline, obs_list=()):
         pi_high_frame=timeline.get(event.get("pi_high_frame")),
         baseline_frame=timeline[row["baseline_frame"]],
         delayed_start=bool(row.get("delayed_start")),
+        flags=list(event.get("flags") or ()),
     )
     for key in _EVENT_NUMERIC_FIELDS:
         val = _finite_number(event.get(key))
