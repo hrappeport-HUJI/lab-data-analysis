@@ -6,6 +6,7 @@ jobs:
   python:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.10', '3.12']
     steps:
@@ -17,3 +18,14 @@ jobs:
       - run: python -m pytest microscopy/tests plate_reader/tests skills/data-viewer/tests
       - run: node --check microscopy/web/app.js
       - run: for f in skills/data-viewer/web/modules/*.js; do node --check "$f"; done
+      - run: node skills/data-viewer/tests/expr_test.js
+  scanlag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e './scanlag_analyser[dev]'
+      - run: python -m pytest tests --ignore=tests/test_device.py --ignore=tests/test_finetune.py --ignore=tests/test_unet.py -k "not test_review_window and not test_flag_kinds"
+        working-directory: scanlag_analyser
