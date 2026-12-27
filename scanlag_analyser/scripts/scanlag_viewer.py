@@ -4,7 +4,8 @@
                                      [--color-by COLUMN] [--split-by COLUMN] [--split-style shade|style|color]
 
 Reads <results>/analysis/all_colonies.csv (run scanlag_analysis.py first) and <results>/conditions.csv, and
-writes <results>/analysis/viewer.html (or --out): one point per included colony. Several results folders (e.g.
+writes <results>/analysis/viewer.html (or --out): one point per included colony, plus a CFU view per plate when
+whole-plate counts are available. Several results folders (e.g.
 the scan days of one experiment) go into one page; then --out is required, every folder must have been analysed
 with the same fit settings, and when a scanner name occurs in two folders every scanner is prefixed with its
 folder's name. The page has
@@ -91,6 +92,57 @@ def load(results: Path) -> tuple[pd.DataFrame, list[str], list[str], dict]:
     return df, extra, layout_order, fit
 
 
+def plate_counts(folder: Path) -> pd.DataFrame:
+    """Join the whole-plate summary to the map independently of the colony table."""
+    layout, summary = folder / "conditions.csv", folder / "summary.csv"
+    if not layout.exists() or not summary.exists():
+        return pd.DataFrame()
+    counts = pd.read_csv(summary, dtype={"scanner": str})
+    if "n_whole_plate" not in counts:
+        return pd.DataFrame()
+    from scanlag.analysis.conditions import read_layout
+
+    counts["plate"] = counts["plate"].astype(str).str.removeprefix("plate_").astype(int)
+    keys = ["scanner", "plate"]
+    mapped, _ = group_columns(layout, read_layout(layout))
+    df = mapped.merge(counts[keys + ["n_whole_plate"]], on=keys, how="left", validate="one_to_one")
+    return df
+
+
+def cfu_config(plates, fields, color):
+    """Generate exact count limits once. Scale both limits by the same factor as the count."""
+    import numpy as np
+    from scipy.stats import chi2
+
+    counts = pd.to_numeric(plates["n_whole_plate"], errors="coerce")
+    valid = (counts >= 0) & (counts % 1 == 0)
+    if not valid.any():
+        return None
+    df = plates.loc[valid].copy()
+    n = counts[valid].astype(int)
+    df["plate_id"] = df["scanner"] + " · plate " + df["plate"].astype(str)
+    if df.plate_id.duplicated().any():
+        raise ValueError("Duplicate plate IDs across runs. Use distinct results folder names.")
+    for c in fields:
+        df[c] = df[c].fillna("(none)").astype(str)
+    df["count"] = n
+    df["low"] = np.where(n == 0, 0., chi2.ppf(.025, 2 * n) / 2)
+    df["high"] = chi2.ppf(.975, 2 * (n + 1)) / 2
+
+    def positive(name):
+        values = pd.to_numeric(df.get(name, pd.Series(index=df.index, dtype=float)), errors="coerce")
+        return values.where((values > 0) & np.isfinite(values))
+
+    factor = positive("cfu_per_mL_factor").fillna(positive("dilution_factor") * 1000 / positive("plated_uL"))
+    df["factor"] = factor.astype(object).where(np.isfinite(factor), None)
+    x = next((c for c in ("T_w_h", "T_w", "cohort", "day") if c in fields), "condition")
+    return {"plates": df[fields + ["count", "low", "high", "factor"]].to_dict("records"),
+            "fields": fields, "missing": int((~valid).sum()), "x": x,
+            "color": color if color in fields else "condition",
+            "shape": "bio_rep" if "bio_rep" in fields else "",
+            "shade": "dilution_row" if "dilution_row" in fields else ""}
+
+
 def experiment_name(folders: list[Path]) -> str:
     names = {f.resolve().parent.name if f.name.startswith("scanlag_results") else f.resolve().name for f in folders}
     return names.pop() if len(names) == 1 else " + ".join(sorted(names))
@@ -104,10 +156,13 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
     if any(f != fits[0] for f in fits[1:]):
         sys.exit("the results folders were analysed with different fit settings ("
                  + "; ".join(f"{f}: {fit}" for f, fit in zip(folders, fits)) + "): re-run scanlag_analysis.py with the same options")
-    scanner_sets = [set(d["scanner"]) for d, *_ in loaded]
+    summaries = [plate_counts(f) for f in folders]
+    scanner_sets = [set(d["scanner"]) | set(p.get("scanner", [])) for (d, *_), p in zip(loaded, summaries)]
     if sum(map(len, scanner_sets)) != len(set().union(*scanner_sets)):   # a scanner name in two folders
-        for f, (d, *_rest) in zip(folders, loaded):
+        for f, (d, *_rest), p in zip(folders, loaded, summaries):
             d["scanner"] = f.name + "/" + d["scanner"]
+            if not p.empty:
+                p["scanner"] = f.name + "/" + p["scanner"]
     df = pd.concat([d for d, *_ in loaded], ignore_index=True)
     extra = ordered(c for _, ex, *_ in loaded for c in ex)
     for c in extra:
@@ -192,6 +247,15 @@ def build(results, out: Path, plotly: str, color_by: str | None, split_by: str |
                              "scale": "log", "title": "1 − CDF: fraction of colonies above x (for lag: not yet appeared)"}},
         "columns": {**cats, **nums},
     }
+    if any(not p.empty for p in summaries):
+        fields = ["condition", *extra, "scanner", "plate_id"]
+        cfg = cfu_config(pd.concat(summaries, ignore_index=True), fields, first)
+        if cfg:
+            cfg["missing_runs"] = sum(p.empty for p in summaries)
+            spec["features"]["cfu"] = cfg
+            conditions = set(cond_order) | {p["condition"] for p in cfg["plates"]}
+            spec["subtitle"] = (f"{len(df)} timed colonies · {len(conditions)} conditions · "
+                                f"{len(cfg['plates'])} plates with whole-plate counts")
     keep = ["key", *spec["columns"]]
     sys.path.insert(0, str(find_data_viewer()))
     from build_viewer import write_viewer

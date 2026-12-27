@@ -1,0 +1,20 @@
+<section class="card" id="cfu-card">
+  <div class="cfu-controls">
+    <label>Measure<select id="cfu-unit"><option value="ml">CFU/mL</option><option value="plate">CFU/plate</option></select></label>
+    <label>X axis<select id="cfu-x"></select></label>
+    <label>Colour<select id="cfu-color"></select></label>
+    <label>Shade<select id="cfu-shade"></select></label>
+    <label>Shape<select id="cfu-shape"></select></label>
+  </div>
+  <div class="cfu-options">
+    <strong id="cfu-n"></strong>
+    <label><input type="checkbox" id="cfu-ci" checked>95% count intervals</label>
+    <label><input type="checkbox" id="cfu-log" checked>Symmetric log</label>
+    <label><input type="checkbox" id="cfu-spread" checked>Spread repeats</label>
+  </div>
+  <p id="cfu-warning" role="status"></p>
+  <div id="cfu-plot"></div>
+  <p class="hint">Each point is a whole plate, including any counted rim colonies. CFU/mL uses that plate’s conversion factor. Intervals reflect Poisson counting uncertainty only. Repeated plates from the same culture are related. Spreading repeats shifts only their display positions.</p>
+  <p class="hint">Plate filters carry across tabs. Colony filters and point removals do not alter plate counts or per-plate medians. A median needs at least one measured colony.</p>
+  <details><summary>Plate values and intervals</summary><div class="tw"><table id="cfu-values"></table></div></details>
+</section>

@@ -52,6 +52,9 @@ button.btn:disabled { opacity: .5; cursor: default; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .views { display: flex; flex-wrap: wrap; gap: 6px; }
 .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; display: inline-block; }
+#filters summary { font-size: 12.5px; cursor: pointer; color: var(--accent); }
+#filters details > div { display: grid; gap: 10px; padding: 9px 3px 3px 0; max-height: 40vh; overflow: auto; }
+#filters .frow { overflow-wrap: anywhere; }
 .fgroup { display: grid; gap: 4px; }
 .frow { display: grid; grid-template-columns: auto auto 1fr auto; gap: 7px; align-items: center; font-size: 13px; }
 .fhead { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--muted); }
@@ -169,7 +172,7 @@ td.name { font-family: var(--sans); font-size: 12.5px; }
   <main class="stack">
     <div class="card">
       <div id="plot"></div>
-      <p class="hint">Histograms: fraction of each group, same scale in every lane; solid line = median, dotted = mean. Drag to zoom (sets the limits), double-click to reset, the camera icon saves an SVG.</p>
+      <p class="hint"><strong id="hist-count"></strong>Histograms: fraction of each group, same scale in every lane; solid line = median, dotted = mean. Drag to zoom (sets the limits), double-click to reset, the camera icon saves an SVG.</p>
       <div class="note" id="note"></div>
       <div class="pick" id="pick" hidden></div>
     </div>
@@ -379,9 +382,9 @@ const sd = a => { if (a.length < 2) return NaN; const m = mean(a); return Math.s
 
 // ---------------------------------------------------------------- axes
 const zone = k => COLS[k]?.zone ?? 1;
-function tf(axis) {
-  const v = state[axis], c = zone(v);
-  if (state.scale[axis] !== "log") return { f: x => x, inv: x => x, ticks: null };
+function tf(axis) { return axisTransform(state.scale[axis], zone(state[axis])); }
+function axisTransform(scale, c) {
+  if (scale !== "log") return { f: x => x, inv: x => x, ticks: null };
   const f = x => Math.asinh(x / (2 * c)) / Math.LN10;
   return { f, inv: t => 2 * c * Math.sinh(t * Math.LN10),
     ticks: (lo, hi) => {
@@ -432,7 +435,8 @@ function styleOf(g, row) {
   return { color: mix(base, t), symbol: SYMBOLS[m.ai % SYMBOLS.length], dash: "solid", pattern: "" };
 }
 const cut = (t, n) => (t = String(t), t.length > n ? t.slice(0, n - 1) + "…" : t);
-const laneLabel = g => { const m = GMETA.get(g); return m && m.b != null ? `${cut(m.a, 8)}<br>${cut(m.b, 8)}` : cut(g, 8); };
+// Keep plots usable in browsers without WebGL.
+const scatterType = document.createElement("canvas").getContext("webgl") ? "scattergl" : "scatter";
 function darkPage() { const c = (getComputedStyle(document.body).backgroundColor.match(/\d+/g) || [255, 255, 255]).map(Number);
   return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) < 128; }
 const groupTitle = () => state.splitBy ? `${L(state.colorBy)} × ${L(state.splitBy)}` : L(state.colorBy);
@@ -486,8 +490,10 @@ function draw() {
   if (anyBand) { const h = y1 - y0; bandY = y1 + .08 * h; y1 = y1 + .16 * h; }
   const inLim = r => { const a = Tx.f(r[state.x]), b = Ty.f(r[state.y]); return a >= x0 && a <= x1 && b >= y0 && b <= yData1; };
   const traces = [], shapes = [], annotations = [];
-  const n = groups.length, lanes = state.hist === "lanes" && n > 1;
-  const mainX = [0, .80], mainY = [0, lanes && state.splitBy ? .70 : .74], topY = [.78, 1], sideX = [.83, 1];  // room for two-line lane labels
+  const n = groups.length, lanes = state.hist === "lanes" && n > 1 && n <= 8;
+  const plotWidth = Math.max(240, document.getElementById("plot").clientWidth - 74);
+  const side = lanes ? Math.min(.34, Math.max(.20, 200 / plotWidth)) : .20;
+  const mainX = [0, 1 - side], mainY = [0, lanes ? .70 : .74], topY = [.78, 1], sideX = [1 - side + .03, 1];
   const layout = { margin: { l: 64, r: 10, t: 10, b: 52 }, showlegend: true, hovermode: "closest", dragmode: "zoom",
     legend: { orientation: "h", x: 0, y: -0.12, font: { size: 11.5, color: ink } },
     paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { family: css("--sans"), color: ink, size: 12 },
@@ -501,7 +507,7 @@ function draw() {
     .map(k => `${short(k)}: ${COLS[k].kind === "category" ? (r[k] ?? "–") : fmt(r[k])}`).join("<br>")}`;
   groups.forEach((g, gi) => {
     const { used, band, removed, outl } = sel[g], st = styleOf(g), col = st.color, sym = st.symbol;
-    const pt = (arr, extra) => ({ type: "scattergl", mode: "markers", legendgroup: g, x: arr.map(r => Tx.f(r[state.x])), y: arr.map(r => Ty.f(r[state.y])),
+    const pt = (arr, extra) => ({ type: scatterType, mode: "markers", legendgroup: g, x: arr.map(r => Tx.f(r[state.x])), y: arr.map(r => Ty.f(r[state.y])),
       customdata: arr.map(r => r._i), hovertext: arr.map(r => hover(r) + `<br><i>${state.excluded.has(r._id) ? "click to put back" : "click to remove"}</i>`), hoverinfo: "text", ...extra });
     const solid = used.filter(r => !when(S.hollow_when, r)), hollow = used.filter(r => when(S.hollow_when, r));
     traces.push(pt(solid, { name: `${g} (${used.length})`, marker: { color: col, symbol: sym, size: 8, opacity: .82, line: { color: panel, width: .6 } } }));
@@ -535,7 +541,7 @@ function draw() {
     return { g, hx: hist(u.map(r => Tx.f(r[state.x])), x0, x1), hy: hist(u.map(r => Ty.f(r[state.y])), y0, yData1),
       mx: [median(u.map(r => r[state.x])), mean(u.map(r => r[state.x]))], my: [median(u.map(r => r[state.y])), mean(u.map(r => r[state.y]))] }; });
   const top = Math.max(1e-9, ...H.flatMap(h => [...h.hx.c, ...h.hy.c])) * 1.12;
-  const laneCount = lanes ? n : 1, gap = .012;
+  const laneCount = lanes ? n : 1, gap = .006;
   H.forEach((h, k) => {
     const lane = lanes ? k : 0, st = styleOf(h.g), col = st.color, ty = `y${2 + lane}`, tx = `x${2 + lane}`;
     const th = (topY[1] - topY[0] - gap * (laneCount - 1)) / laneCount, tw = (sideX[1] - sideX[0] - gap * (laneCount - 1)) / laneCount;
@@ -552,11 +558,17 @@ function draw() {
     shapes.push({ type: "line", xref: "paper", x0: mainX[0], x1: mainX[1], yref: ty, y0: 0, y1: 0, line: { color: line, width: 1 } });
     shapes.push({ type: "line", yref: "paper", y0: mainY[0], y1: mainY[1], xref: tx, x0: 0, x1: 0, line: { color: line, width: 1 } });
     if (lanes) {
-      annotations.push({ xref: "paper", x: mainX[1] + .005, yref: ty, y: top * .5, text: h.g, showarrow: false, xanchor: "left", font: { size: 11, color: col } });
-      annotations.push({ xref: tx, x: top * .5, yref: "paper", y: mainY[1] + .005, text: laneLabel(h.g), hovertext: h.g, showarrow: false, yanchor: "bottom", font: { size: 10.5, color: col } });
+      const count = sel[h.g].used.length, full = `${h.g} (${count})`;
+      const id = "①②③④⑤⑥⑦⑧"[k];
+      const available = Math.floor(side * plotWidth / 6);
+      const title = `${id} ${cut(h.g, Math.max(3, available - 6 - String(count).length))} (${count})`;
+      annotations.push({ xref: "paper", x: mainX[1] + .005, yref: ty, y: top * .5, text: title, hovertext: full, showarrow: false, xanchor: "left", font: { size: 11, color: col } });
+      annotations.push({ xref: tx, x: top * .5, yref: "paper", y: mainY[1] + .005, text: tw * plotWidth > 24 ? `${id}<br>${count}` : id, hovertext: full, showarrow: false, yanchor: "bottom", font: { size: 10.5, color: col } });
     }
   });
   Plotly.react("plot", traces, layout, { responsive: true, displaylogo: false, modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"], toImageButtonOptions: { format: "svg", filename: `${state.x}_vs_${state.y}` } });
+  const points = groups.reduce((total, g) => total + sel[g].used.length, 0);
+  document.getElementById("hist-count").textContent = `${points} paired points${anyBand ? " · " + groups.reduce((t, g) => t + sel[g].band.length, 0) + " without Y in the band" : ""}${state.hist === "lanes" && n > 8 ? " · Overlaid above 8 groups" : ""}. `;
   const outside = groups.flatMap(g => sel[g].used).filter(r => !inLim(r)).length;
   document.getElementById("note").textContent = outside ? `${outside} point${outside > 1 ? "s" : ""} lie outside the axis limits${state.limfilter ? " and are left out of the statistics" : " but still count in the statistics"}.` : "";
   const stats = statsFor(sel, groups, inLim);
@@ -583,9 +595,10 @@ function renderStats({ within, between }) {
   document.getElementById("t-within").innerHTML = `<thead><tr><th>${groupTitle()}</th><th>n</th><th>${short(state.x)} median (mean)</th><th>${short(state.y)} median (mean)</th><th>Spearman ρ</th><th>p</th><th>Holm p</th></tr></thead><tbody>` +
     within.map(w => `<tr><td class="name"><span class="sw" style="vertical-align:-1px;margin-right:6px;background:${styleOf(w.group).color}"></span>${w.group}</td><td>${w.n}</td><td>${fmt(w.x_median)} (${fmt(w.x_mean)})</td><td>${fmt(w.y_median)} (${fmt(w.y_mean)})</td>` +
       `<td>${isFinite(w.rho) ? (w.rho >= 0 ? "+" : "") + w.rho.toFixed(2) : "–"}</td><td>${fmtP(w.p)}</td><td class="${w.p_holm < .05 ? "sig" : ""}">${fmtP(w.p_holm)} ${stars(w.p_holm)}</td></tr>`).join("") + "</tbody>";
+  const counts = new Map(within.map(w => [w.group, w.n]));
   document.getElementById("t-between").innerHTML = between.length ? `<thead><tr><th>Comparison</th><th>Mann-Whitney p</th><th>Holm p</th></tr></thead><tbody>` + between.map(b =>
     `<tr><td class="name" colspan="3"><b>${short(b.variable)}</b>${isFinite(b.kruskal_p) ? ` · Kruskal-Wallis p ${fmtP(b.kruskal_p)} ${stars(b.kruskal_p)}` : ""}</td></tr>` +
-    b.pairs.map(p => `<tr><td class="name">${p.a} vs ${p.b}</td><td>${fmtP(p.p)}</td><td class="${p.p_holm < .05 ? "sig" : ""}">${fmtP(p.p_holm)} ${stars(p.p_holm)}</td></tr>`).join("")).join("") + "</tbody>"
+    b.pairs.map(p => `<tr><td class="name">${esc(p.a)} (${counts.get(p.a)}) vs ${esc(p.b)} (${counts.get(p.b)})</td><td>${fmtP(p.p)}</td><td class="${p.p_holm < .05 ? "sig" : ""}">${fmtP(p.p_holm)} ${stars(p.p_holm)}</td></tr>`).join("")).join("") + "</tbody>"
     : `<tbody><tr><td class="name">Show two or more groups to compare them.</td></tr></tbody>`;
 }
 function renderExcluded() {
@@ -601,24 +614,46 @@ function renderExcluded() {
 }
 
 // ---------------------------------------------------------------- controls
+function buildFilters(rows = ROWS, fields = S.filters || [], redraw = draw) {
+  const fbox = document.getElementById("filters");
+  fbox.replaceChildren(fbox.querySelector("legend"));
+  const more = document.createElement("details"), panel = document.createElement("div");
+  more.append(document.createElement("summary"), panel);
+  const main = [S.color_by, S.split_by, ...fields].filter(Boolean);
+  const visible = new Set([...new Set(main)].filter(c => fields.includes(c) && COLS[c].order.length <= 8).slice(0, 2));
+  for (const c of fields) {
+    const totals = new Map();
+    for (const r of rows) totals.set(r[c], (totals.get(r[c]) || 0) + 1);
+    const wrap = document.createElement("div"); wrap.className = "fgroup";
+    wrap.innerHTML = `<div class="fhead"><span>${esc(L(c))}</span><span><button type="button" data-all>all</button> · <button type="button" data-none>none</button></span></div>`;
+    COLS[c].order.forEach(v => { const n = totals.get(v) || 0;
+      const row = document.createElement("label"); row.className = "frow";
+      row.innerHTML = `<input type="checkbox"><span class="sw" style="background:${colorOf(c, v)}"></span><span></span><span class="count">${n}</span>`;
+      row.children[2].textContent = v; const cbx = row.querySelector("input"); cbx.dataset.col = c; cbx.dataset.val = v;
+      cbx.onchange = () => { cbx.checked ? state.filters[c].add(v) : state.filters[c].delete(v); redraw(); }; wrap.appendChild(row); });
+    wrap.querySelector("[data-all]").onclick = () => { state.filters[c] = new Set(COLS[c].order); redraw(); };
+    wrap.querySelector("[data-none]").onclick = () => { state.filters[c] = new Set(); redraw(); };
+    (visible.has(c) ? fbox : panel).appendChild(wrap);
+  }
+  if (panel.childElementCount) fbox.appendChild(more);
+  syncFilters();
+}
+function syncFilters() {
+  const changed = new Set();
+  document.querySelectorAll("#filters input[type=checkbox]").forEach(c => {
+    c.checked = state.filters[c.dataset.col].has(c.dataset.val);
+    if (!c.checked && c.closest("details")) changed.add(L(c.dataset.col));
+  });
+  const summary = document.querySelector("#filters summary");
+  if (summary) summary.textContent = "More filters" + (changed.size ? " · active: " + [...changed].join(", ") : "");
+}
+
 function buildControls() {
   document.getElementById("title").textContent = S.title || "Data viewer";
   document.title = S.title || "Data viewer";
   document.getElementById("subtitle").textContent = S.subtitle || `${N} rows`;
   document.getElementById("notes").textContent = S.notes || "";
-  const fbox = document.getElementById("filters");
-  (S.filters || []).forEach(c => {
-    const wrap = document.createElement("div"); wrap.className = "fgroup";
-    wrap.innerHTML = `<div class="fhead"><span>${L(c)}</span><span><button type="button" data-all>all</button> · <button type="button" data-none>none</button></span></div>`;
-    COLS[c].order.forEach(v => { const n = ROWS.filter(r => r[c] === v).length;
-      const row = document.createElement("label"); row.className = "frow";
-      row.innerHTML = `<input type="checkbox"><span class="sw" style="background:${colorOf(c, v)}"></span><span></span><span class="count">${n}</span>`;
-      row.children[2].textContent = v; const cbx = row.querySelector("input"); cbx.dataset.col = c; cbx.dataset.val = v;
-      cbx.onchange = () => { cbx.checked ? state.filters[c].add(v) : state.filters[c].delete(v); draw(); }; wrap.appendChild(row); });
-    wrap.querySelector("[data-all]").onclick = () => { state.filters[c] = new Set(COLS[c].order); draw(); };
-    wrap.querySelector("[data-none]").onclick = () => { state.filters[c] = new Set(); draw(); };
-    fbox.appendChild(wrap);
-  });
+  buildFilters();
   const cbs = document.getElementById("colorby"); cbs.innerHTML = CAT.map(c => `<option value="${c}">${L(c)}</option>`).join("");
   cbs.onchange = () => { state.colorBy = cbs.value; if (state.splitBy === state.colorBy) state.splitBy = ""; draw(); };
   const sbs = document.getElementById("splitby"); sbs.innerHTML = `<option value="">(none)</option>` + CAT.map(c => `<option value="${c}">${L(c)}</option>`).join("");
@@ -796,7 +831,7 @@ function syncControls() {
   document.querySelectorAll("#splitby option").forEach(o => o.disabled = o.value === state.colorBy);
   document.querySelectorAll("[data-split]").forEach(b => { b.setAttribute("aria-pressed", String(b.dataset.split === state.splitStyle)); b.disabled = !state.splitBy; });
   document.querySelectorAll("[data-hist]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.hist === state.hist)));
-  document.querySelectorAll("#filters input[type=checkbox]").forEach(c => c.checked = state.filters[c.dataset.col].has(c.dataset.val));
+  syncFilters();
   document.getElementById("fence").value = state.fence;
   for (const k of ["outliers", "band", "limfilter", "showexcl", "trend"]) document.getElementById(k).checked = state[k];
 }

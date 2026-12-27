@@ -70,6 +70,8 @@ Syntax follows numpy (`web/expr.js`; parsed into closures, never `eval`ed):
 - Agents: `window.viewer.add_observable({name, expr})` and `remove_observable({name})`.
 - A module with curves provides them through `OBS.curves` (see `timeseries.js`), and hears changes through the `derivedChanged` hook.
 
+The sidebar shows up to two short filters, prioritising the default colour and split. **More filters** holds the rest and names any restricted fields while closed. Histogram labels count the pairs feeding those histograms. The 1 − CDF legend and total count all eligible observations of its selected variable, which can differ from the paired count.
+
 ## Modules (optional features)
 
 Switch a module on by naming it in `spec["features"]`; a module not named is not put in the page.
@@ -79,6 +81,7 @@ Switch a module on by naming it in `spec["features"]`; a module not named is not
 | `links` | `[{"name": "Open in review viewer", "url": "http://host:8891/?founder={id}"}]` | Adds links to the card that opens when a point is clicked. `{column}` placeholders, `{id}` is the row id. |
 | `timeseries` | `{"series": {id: {channel: {"t": [...], "v": [...]}}}, "channels": {...}, "panels": [{"name", "series_col", "events", "channels", "x", "scale"}], "show": [0, 1]}` (full format at the top of `web/modules/timeseries.js`) | Stacked curve panels under the plot, as many as the viewer chooses. Each panel picks a kind of curve (a row column naming the series, e.g. the source or the regrowth well), a measured channel, a time axis (absolute or since an event of the row) and linear or log. Clicking a point or a curve highlights that row's curves in every panel, with its events as dashed lines, and rings the point. Curves of rows that are filtered out or removed are hidden. Keep the series to what a person will look at (a few MB at most), since they are embedded in the page. |
 | `cdf` | `{"column": "lag_h", "columns": ["lag_h", "growth"], "scale": "log", "x_scale": "linear", "title": "...", "y_label": "..."}` | A card under the plot with 1 − CDF ("survival") step curves of one numeric column, one per group (colour, and split if set) in the group's colour and line style, following the filters and removed points (not the automatic outlier removal or the Y band, so tails stay in). A menu picks the column among `columns` (default all numeric); x and y each switch between linear and log (`x_scale`, `scale` set the start). |
+| `cfu` | `{"fields": ["condition", "plate_id"], "plates": [...], "x": "condition", "color": "condition"}` | Adds a **Plate CFU** tab. Each unique plate has string values for every listed filter, including `plate_id`, and numeric `count`, `low`, `high` (95% limits), and optional `factor` for CFU/mL. Use the plate summary so zeros are included. Optional `shade` and `shape` select other plate fields. X can also be a per-plate median of any numeric observable. |
 | `chat` | `{"placeholder": "an example question"}` | A chat box answered by Claude. Works only when the page is published as a claude.ai artifact with `capabilities: {"sample": {}}`; elsewhere it says so. Uses the viewer's own Claude account. |
 
 Without modules, clicking a point rings it and opens a card with all its values and a Remove / Put back button.

@@ -1,0 +1,11 @@
+body:not(.show-cfu) #cfu-card, .show-cfu #views, .show-cfu .stack > :not(#cfu-card),
+.show-cfu .rail > :not(#filters) { display: none; }
+#cfu-tabs { margin-bottom: 12px; }
+#cfu-tabs button { font-size: 14px; padding: 7px 16px; }
+.cfu-controls { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+.cfu-controls label { display: grid; min-width: 0; }
+.cfu-options { display: flex; align-items: center; gap: 8px 20px; flex-wrap: wrap; margin: 16px 0 6px; font-size: 13px; }
+#cfu-warning { color: var(--muted); font-size: 13px; }
+#cfu-warning:empty { display: none; }
+#cfu-plot { width: 100%; height: clamp(420px, 60vh, 680px); }
+#cfu-card summary { cursor: pointer; margin-top: 14px; font-size: 13px; color: var(--accent); }

@@ -148,6 +148,20 @@ def check_spec(df, spec):
             errs.append(f"cdf: scale must be 'log' or 'linear', not {cdf.get('scale')!r}")
         if cdf.get("x_scale", "linear") not in ("log", "linear"):
             errs.append(f"cdf: x_scale must be 'log' or 'linear', not {cdf.get('x_scale')!r}")
+    cfu = (spec.get("features") or {}).get("cfu")
+    if cfu is not None:
+        fields = set(cfu.get("fields", []))
+        if "plate_id" not in fields or not fields.issubset(spec.get("filters", [])):
+            errs.append("cfu: fields must be filters including plate_id")
+        if fields.intersection({"count", "low", "high", "factor"}):
+            errs.append("cfu: count, low, high and factor are reserved plate measurements")
+        if cfu.get("x") not in fields or any(cfu.get(k) and cfu[k] not in fields for k in ("color", "shade", "shape")):
+            errs.append("cfu: choose x and groupings from the plate fields")
+        plates = cfu.get("plates", [])
+        if not plates or len({p.get("plate_id") for p in plates}) != len(plates):
+            errs.append("cfu: supply one record per unique plate_id")
+        if any(not (fields | {"count", "low", "high"}).issubset(p) for p in plates):
+            errs.append("cfu: each plate needs its field values, count, low and high")
     if errs:
         raise ValueError("data-viewer spec problems:\n  " + "\n  ".join(errs))
 
@@ -298,6 +312,9 @@ def bundle(df, spec):
             # no colour group, so it would silently vanish from every plot.
             data[name] = [NO_VALUE if pd.isna(v) else str(v) for v in s]
             seen = set(data[name])
+            cfu = (spec.get("features") or {}).get("cfu")
+            if cfu and name in cfu["fields"]:  # plates with no colony rows still need a checkbox
+                seen.update(p[name] for p in cfu["plates"])
             order = [str(v) for v in meta.get("order", [])]
             meta["order"] = order + sorted(seen - set(order) - {NO_VALUE}) + ([NO_VALUE] if NO_VALUE in seen and NO_VALUE not in order else [])
     ids = [str(v) for v in df[spec["id"]]] if spec.get("id") else [str(i) for i in range(len(df))]
@@ -347,6 +364,9 @@ def agent_guide(b, data_note):
         "  where = [{column, op, value}], op one of == != < <= > >= in 'not in' 'is null' 'not null'.",
         f"Features in this page: {', '.join(s.get('features') or {}) or 'none'}.",
     ]
+    if (s.get("features") or {}).get("cfu"):
+        lines.append("Plate CFU: spec.features.cfu.plates holds one record per plate, including zeros. "
+                     "count, low and high are whole-plate counts and 95% limits. Multiply by factor for CFU/mL.")
     return "<!--\n" + "\n".join(lines).replace("-->", "- ->") + "\n-->"
 
 

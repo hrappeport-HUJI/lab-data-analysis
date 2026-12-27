@@ -96,6 +96,11 @@ def test_spec_errors_are_reported_together():
 def test_page_code_parses(tmp_path):
     df, spec = toy()
     spec["features"] = {name: ({} if name != "links" else [{"name": "S", "url": "http://h/{id}"}]) for name in bv.available_modules()}
+    df["plate_id"] = "p"
+    spec["columns"]["plate_id"] = {"kind": "category", "label": "Plate"}
+    spec["filters"].append("plate_id")
+    spec["features"]["cfu"] = {"fields": ["plate_id"], "x": "plate_id",
+                               "plates": [{"plate_id": "p", "count": 40, "low": 29, "high": 54}]}
     bv.write_viewer(df, spec, tmp_path / "v.html")
     code = scripts((tmp_path / "v.html").read_text(encoding="utf-8"))[-1]
     (tmp_path / "page.js").write_text(code, encoding="utf-8")
@@ -560,3 +565,42 @@ return [initial,selected.x,identity,cleared,curves,error.includes('panel'),ROWS[
 """)
     assert got == [[[1, [0, 1, 2]], [2, [-1, 0, 1]]], [-1, 0, 1], "d", True,
                    [[2, 4, 6], [8, 10, 12]], True, 10, 3]
+
+
+@pytest.mark.skipif(_chrome() is None, reason="no Chrome for a headless render check")
+def test_plate_tab_and_filtered_counts(tmp_path):
+    df, spec = toy()
+    df["plate_id"] = ["p1", "p2"] * 20
+    spec["columns"]["plate_id"] = {"kind": "category", "label": "Plate", "order": ["p1", "p2", "p3"]}
+    spec["filters"].append("plate_id")
+    spec["columns"]["other"] = {"kind": "category", "label": "Other"}
+    df["other"] = "constant"
+    spec["filters"].append("other")
+    spec["features"] = {"cdf": {"column": "x"}, "cfu": {
+        "fields": ["grp", "plate_id"], "color": "grp", "x": "grp",
+        "plates": [{"plate_id": "p1", "grp": "a", "count": 23, "low": 14, "high": 35, "factor": 10},
+                   {"plate_id": "p2", "grp": "b", "count": 12, "low": 6, "high": 21, "factor": None},
+                   {"plate_id": "p3", "grp": "b", "count": 0, "low": 0, "high": 3.689, "factor": 10}]}}
+    page, stub = tmp_path / "cfu.html", tmp_path / "plot.js"
+    stub.write_text(PLOT_STUB)
+    bv.write_viewer(df, spec, page, plotly=str(stub))
+    got = _probe_page(page, """
+const get = id => document.getElementById(id), tabs = get('cfu-tabs').children;
+const collapsed = !document.querySelector('#filters details').open;
+const counts = [get('hist-count').textContent, get('cdf-count').textContent];
+const label = get('plot').layout.annotations.some(a => a.text.includes('b (18)'));
+tabs[1].click();
+const toggle = (id, val) => {get(id).value = val; get(id).onchange();};
+get('cfu-log').click();
+const points = () => get('cfu-plot').data.flatMap(t => t.y);
+const ml = points();
+toggle('cfu-unit', 'plate');
+const raw = points();
+toggle('cfu-x', 'median:x');
+const medians = points();
+document.querySelector('#filters input[data-val="a"]').click();
+tabs[0].click();
+return [collapsed,counts,label,ml,raw,medians,get('hist-count').textContent,get('cdf-count').textContent];
+""")
+    assert got == [True, ["39 paired points. ", "n = 40"], True, [230, 0], [23, 12, 0], [23, 12],
+                   "19 paired points. ", "n = 20"]

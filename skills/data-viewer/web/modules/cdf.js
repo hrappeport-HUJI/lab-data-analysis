@@ -46,19 +46,21 @@ CDF.draw = () => {
   document.querySelectorAll("[data-cdf-scale]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.cdfScale === CDF.scale[b.dataset.cdfAxis])));
   const ink = css("--ink"), muted = css("--muted"), line = css("--line"), col = CDF.col, logY = CDF.scale.y === "log", logX = CDF.scale.x === "log";
   const traces = [];
-  let minPos = 1, hiddenX = 0;
+  let minPos = 1, hiddenX = 0, total = 0;
   for (const g of groupsShown()) {
     const vals = ROWS.filter(r => groupKey(r) === g && passFilters(r) && !state.excluded.has(r._id) && ok(r[col])).map(r => r[col]);
     const c = CDF.curve(vals); if (!c.n) continue;
+    total += c.n;
     minPos = Math.min(minPos, 1 / c.n);
     // A log y axis cannot show the final 0 (the curve ends at 1/n); a log x axis cannot show values <= 0.
     const keep = c.y.map((y, i) => (!logY || y > 0) && (!logX || c.x[i] > 0));
     if (logX) hiddenX += vals.filter(v => v <= 0).length;
-    const st = styleOf(g);
-    traces.push({ type: "scatter", mode: "lines", line: { shape: "hv", color: st.color, dash: st.dash, width: 2 }, name: `${g} (${c.n})`, legendgroup: g,
+    const st = styleOf(g), single = keep.filter(Boolean).length === 1;
+    traces.push({ type: "scatter", mode: single ? "markers" : "lines", marker: {color: st.color, size: 7}, line: { shape: "hv", color: st.color, dash: st.dash, width: 2 }, name: `${g} (${c.n})`, legendgroup: g,
       x: c.x.filter((_, i) => keep[i]), y: c.y.filter((_, i) => keep[i]),
-      hovertemplate: `<b>${g}</b><br>${short(col)} %{x:.4g}<br>above: %{y:.3g}<extra></extra>` });
+      hovertemplate: `<b>${g} (${c.n})</b><br>${short(col)} %{x:.4g}<br>above: %{y:.3g}<extra></extra>` });
   }
+  document.getElementById("cdf-count").textContent = `n = ${total}`;
   const yLabel = CDF.cfg.y_label || `Fraction with ${short(col)} above x`;
   const axis = { gridcolor: line, linecolor: muted, showline: true, zeroline: false, ticks: "outside", tickcolor: muted, exponentformat: "power" };
   const layout = { margin: { l: 64, r: 12, t: 10, b: 52 }, showlegend: true, hovermode: "closest",

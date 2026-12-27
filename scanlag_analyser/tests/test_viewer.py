@@ -82,3 +82,30 @@ def test_several_folders_in_one_page(tmp_path):
         mod.build([day1, day2], tmp_path / "r2.html", "cdn", None)
     with pytest.raises(SystemExit):
         mod.build([day1], tmp_path / "r3.html", "cdn", "condition", "condition")
+
+
+def test_cfu_uses_mapped_plate_counts_even_without_tracks(tmp_path):
+    mod = load_script()
+    day1, day2 = results(tmp_path / "first"), results(tmp_path / "second")
+    for d in (day1, day2):
+        (d / "conditions.csv").write_text(
+            "condition,scanner,plates,cfu_per_mL_factor,dilution_factor,plated_uL\n"
+            "A,s1,1-3,3000000,,\nB,s1,4-6,,900000,100\nA,s2,1-3,,,\nB,s2,4-6,,,\n"
+            "empty,s3,1,3000000,,\n")
+        (d / "summary.csv").write_text(
+            "scanner,plate,n_whole_plate\ns1,plate_1,13\ns1,plate_4,8\ns2,plate_1,2\n"
+            "s3,plate_1,0\ns2,plate_2,\ns4,plate_1,99\n")
+    out = mod.build([day1, day2], tmp_path / "v.html", "cdn", None)
+    from build_viewer import read_viewer_data
+
+    df, spec = read_viewer_data(out)
+    cfg = spec["features"]["cfu"]
+    plates = {p["plate_id"]: p for p in cfg["plates"]}
+    assert len(df) == 240 and len(plates) == 8 and cfg["missing"] == 18
+    assert plates["first/s1 · plate 1"]["count"] == 13
+    assert plates["second/s1 · plate 4"]["factor"] == 9000000
+    assert plates["first/s2 · plate 1"]["factor"] is None
+    blank = plates["first/s3 · plate 1"]
+    assert blank["count"] == blank["low"] == 0 and blank["high"] == pytest.approx(3.688879, rel=1e-5)
+    assert blank["factor"] == 3000000
+    assert "empty" in spec["columns"]["condition"]["order"]
