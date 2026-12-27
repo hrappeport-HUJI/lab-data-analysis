@@ -12,7 +12,7 @@ Built-in presets
 - ``colony_fluorescence``: Segment colonies per frame (from an optional mask
   directory or contrast thresholding), export per-frame colony area and
   background-subtracted fluorescence across all fluorescence channels
-  (``colony_fluorescence.csv``), and populate the viewer's colony mask layer.
+  (``colony_fluorescence.csv``, with a ``mask_status`` per frame), and populate the viewer's colony mask layer.
 - ``founder_v2``: Run ``FieldTracker`` + ``group_frame0_founders`` (using
   either ``--masks-dir`` or Omnipose) to call division lag times, PI-positive
   deaths, losses, doublets, and exclusions, writing full founder overlays,
@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 import numpy as np
 from scipy import ndimage
+from skimage.filters import threshold_otsu
 import tifffile
 
 from . import micromanager
@@ -427,6 +428,113 @@ def _threshold_colony_mask(plane: np.ndarray, *, dark_cells: bool = True) -> np.
     return mask
 
 
+MASK_STATUS_WARNINGS = {
+    "ring_unresolved": "a colony has a hole that looks like agar or a bright centre; the hole is not measured",
+    "background_unreliable": "too little colony-free area to find the background; colonies may be missed or measured as rings",
+}
+
+
+def _colony_mask(plane: np.ndarray) -> tuple[np.ndarray, str]:
+    """Colony mask for fluorescence, with large colonies measured whole instead of as a rim.
+
+    ``_threshold_colony_mask`` compares each pixel with its sigma=12 px surroundings, so the centre of
+    a colony wider than that is its own background and drops out. Here the background is a smooth
+    surface fitted to the pixels outside the colonies. An object is replaced only if it is larger than
+    a 30 px radius disc and the threshold mask covers under 90% of it; others keep that mask exactly.
+    A colony too faint to have any pixel in the threshold mask is still missed.
+
+    The status is ``ok``, ``hollow_corrected`` (at least one colony replaced), ``ring_unresolved`` (a
+    large object still encloses a hole, which is left empty) or ``background_unreliable`` (too little
+    colony-free area, or so many colonies that the threshold mask misses them).
+
+    Founder detection must keep ``_threshold_colony_mask``: filling would join neighbouring cells.
+    """
+    arr = np.asarray(plane, dtype=np.float32)
+    rim_mask = _threshold_colony_mask(arr)
+    outside = ~ndimage.maximum_filter(ndimage.binary_fill_holes(rim_mask), 17)
+    if outside.mean() < 0.2:
+        return rim_mask, "background_unreliable"
+
+    height, width = arr.shape
+    step = min(8, max(1, min(height, width) // 32))
+    smooth = ndimage.uniform_filter(arr, 5)
+    grid_y = np.arange(0, height, step, dtype=np.float32)[:, None] / height - 0.5
+    grid_x = np.arange(0, width, step, dtype=np.float32)[None, :] / width - 0.5
+    y, x = np.broadcast_arrays(grid_y, grid_x)
+    terms = np.stack([np.ones_like(x), x, y, x * x, y * y, x * y], axis=-1)
+    values, candidates = smooth[::step, ::step], outside[::step, ::step]
+
+    def fit(keep, n_terms=6):
+        c = np.linalg.lstsq(terms[keep][:, :n_terms], values[keep], rcond=None)[0]
+        residual = values - terms[..., :n_terms] @ c
+        centred = residual[keep] - np.median(residual[keep])
+        return c, residual, 1.4826 * float(np.median(np.abs(centred))) + 1e-6
+
+    # Leave out colonies that the threshold mask missed: first against a plane, because a curved surface
+    # can bend into a faint colony, then against the full surface.
+    for n_terms in (3, 6):
+        candidates = candidates & ~_separate_dark_class(fit(candidates, n_terms)[1], candidates)
+    keep = candidates
+    for _ in range(4):
+        if keep.sum() < 4 * terms.shape[-1]:
+            return rim_mask, "background_unreliable"
+        coefficients, residual, noise = fit(keep)
+        keep = candidates & (np.abs(residual) < 4 * noise)
+
+    c0, cx, cy, cxx, cyy, cxy = coefficients.astype(np.float32)
+    full_y = np.arange(height, dtype=np.float32)[:, None] / height - 0.5
+    full_x = np.arange(width, dtype=np.float32)[None, :] / width - 0.5
+    darkness = (c0 + cy * full_y + cyy * full_y ** 2) + (cx + cxy * full_y) * full_x + cxx * full_x ** 2 - smooth
+
+    # Within each dark region, a colony is every pixel at least half as dark as that region's rim.
+    regions, n_regions = ndimage.label((darkness > 4 * noise) | rim_mask)
+    region_area = np.bincount(regions.ravel(), minlength=n_regions + 1)
+    minimum_area = np.pi * 30 ** 2
+    mask, status = rim_mask.copy(), "ok"
+    for region_id, box in enumerate(ndimage.find_objects(regions), start=1):
+        if region_area[region_id] <= minimum_area:
+            continue
+        region, rim = regions[box] == region_id, rim_mask[box]
+        rim_pixels = region & rim
+        if not rim_pixels.any():
+            continue
+        half_dark = max(0.5 * float(np.median(darkness[box][rim_pixels])), 4 * noise)
+        objects, n_objects = ndimage.label(rim_pixels | (region & (darkness[box] > half_dark)))
+        area = np.bincount(objects.ravel(), minlength=n_objects + 1)
+        rim_area = np.bincount(objects[rim_pixels], minlength=n_objects + 1)
+        for object_id in np.flatnonzero(area > minimum_area):
+            if object_id == 0 or rim_area[object_id] == 0:
+                continue
+            whole = objects == object_id
+            if rim_area[object_id] < 0.9 * area[object_id]:
+                mask[box] |= whole
+                status = "hollow_corrected" if status == "ok" else status
+            if ndimage.binary_fill_holes(whole).sum() > 1.1 * area[object_id]:
+                status = "ring_unresolved"
+
+    unmasked = ~mask[::step, ::step]
+    if (_separate_dark_class(residual, unmasked)).mean() > 0.1:
+        return rim_mask, "background_unreliable"
+    return mask, status
+
+
+def _separate_dark_class(residual: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """Pixels in ``where`` forming a dark class clearly separate from the rest; empty if there is none.
+
+    The best split of noise or of a smooth gradient separates two halves by under 3.5 times their
+    spread. Colonies have sharp edges and separate by far more.
+    """
+    values = residual[where]
+    if values.size < 2 or np.ptp(values) <= 1e-6 * max(1.0, float(np.abs(values).max())):
+        return np.zeros_like(where)
+    dark = residual <= threshold_otsu(values)
+    low, high = residual[where & dark], residual[where & ~dark]
+    if not low.size or not high.size:
+        return np.zeros_like(where)
+    spread = np.sqrt((low.var() * low.size + high.var() * high.size) / values.size)
+    return where & dark if high.mean() - low.mean() > 5 * spread else np.zeros_like(where)
+
+
 def _build_sources(field_info: dict[str, Any], structure: str):
     frames = field_info["frames"]
     frame_to_idx = {fr: idx for idx, fr in enumerate(frames)}
@@ -493,12 +601,15 @@ def _check_cancelled(ctx: dict[str, Any]) -> None:
 def _cache_focus_metadata(sources, structure, n_frames, monitor):
     """Score remaining frames in acquisition order as the cache reads each plane."""
     scores = [None] * n_frames
+    statuses = [None] * n_frames  # "scored", or "not_assessable" without enough cells to judge focus
     defocused = []
     if structure in sources:
         indices, read = sources[structure]
         ordinals = {idx: ordinal for ordinal, idx in enumerate(indices)}
         for ordinal, ratio in monitor.focus_scores.items():
             scores[indices[ordinal]] = round(ratio, 3)
+        for ordinal, status in monitor.focus_status.items():
+            statuses[indices[ordinal]] = status
         defocused.extend(indices[i] for i in monitor.defocused_frames)
 
         def read_with_focus(idx):
@@ -509,10 +620,11 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
                     defocused.append(idx)
                 if ordinal in monitor.focus_scores:
                     scores[idx] = round(monitor.focus_scores[ordinal], 3)
+                statuses[idx] = monitor.focus_status.get(ordinal)
             return plane
 
         sources[structure] = (indices, read_with_focus)
-    return {"focus_scores": scores, "defocused_frames": defocused}
+    return {"focus_scores": scores, "focus_status": statuses, "defocused_frames": defocused}
 
 
 def effective_min_cell_area(
@@ -587,6 +699,7 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
     n_pos = len(entries)
     entries_out = []
     csv_rows: list[dict[str, Any]] = []
+    warnings: list[str] = []
     fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
 
     with _new_cache(out_dir) as root:
@@ -602,14 +715,16 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
             indices = sources.get(structure, ([], None))[0]
             pre_masks = _load_mask_stack(masks_dir, pos, structure_frames, ctx["mask_numbering"], ctx["mask_frame_pattern"])
             colony_stack = {}
+            mask_statuses: dict[str, int] = {}
 
             for ordinal, (idx, fr) in enumerate(zip(indices, structure_frames)):
                 _check_cancelled(ctx)
                 if pre_masks is not None:
-                    mask = pre_masks[ordinal] > 0
+                    mask, mask_status = pre_masks[ordinal] > 0, "precomputed"
                 else:
                     phase_path = finfo["paths"][structure][fr]
-                    mask = _threshold_colony_mask(tifffile.imread(phase_path))
+                    mask, mask_status = _colony_mask(tifffile.imread(phase_path))
+                mask_statuses[mask_status] = mask_statuses.get(mask_status, 0) + 1
                 colony_stack[idx] = mask
                 area_px = int(mask.sum())
                 bg_mask = ~ndimage.binary_dilation(mask, iterations=4)
@@ -621,6 +736,7 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                     "frame": fr,
                     "time_s": times[idx] if times[idx] is not None else "",
                     "colony_area_px": area_px,
+                    "mask_status": mask_status,
                 }
                 for ch in fluor_channels:
                     path = finfo["paths"].get(ch, {}).get(fr)
@@ -640,6 +756,11 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                     row[f"{ch}_sum_net"] = round(float(net.sum()), 3) if net is not None else None
                 csv_rows.append(row)
 
+            for status, meaning in MASK_STATUS_WARNINGS.items():
+                if status in mask_statuses:
+                    warnings.append(f"Pos {pos}: {status} in {mask_statuses[status]} of {len(indices)} frames: {meaning}")
+                    _emit_progress(ctx, f"[{pos_idx}/{n_pos}] WARNING {warnings[-1]}")
+
             _write_position(
                 root,
                 entry,
@@ -652,6 +773,7 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
                     "frames": frames,
                     "structure_channel": structure,
                     "preset": "colony_fluorescence",
+                    "mask_status": mask_statuses,
                 },
             )
             entries_out.append(entry)
@@ -670,6 +792,7 @@ def _run_colony_fluorescence(ctx: dict[str, Any]) -> dict[str, Any]:
         "positions": len(entries_out),
         "colony_fluorescence_csv": str(metrics_out),
         "n_rows": len(csv_rows),
+        "warnings": warnings,
     }
 
 
@@ -1010,6 +1133,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "r_last": res.r_last,
                         "r_post": res.r_post,
                         "delta_r": res.delta_r,
+                        "flags": list(res.flags),
                     }
                     f0_scores = res.frame0_scores or {}
                     for src_key, dst_key in _F0_SCORE_COLUMNS:
@@ -1043,6 +1167,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "r_last": res.r_last,
                         "r_post": res.r_post,
                         "delta_r": res.delta_r,
+                        "flags": " ".join(res.flags),
                         "segmentation_method": seg_method,
                     }
                     for src_key, dst_key in _F0_SCORE_COLUMNS:

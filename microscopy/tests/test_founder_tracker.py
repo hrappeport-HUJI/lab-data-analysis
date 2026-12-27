@@ -168,28 +168,130 @@ def test_grazing_neighbor_and_transient_1frame_contact_vs_persistent_fusion():
     assert res_b.event_frame == 3
 
 
-def test_focus_qc_pause_does_not_burn_max_gap():
-    shape = (128, 160)
-    labs, phs = [], []
-    for f in range(12):
-        ph = _make_bg(shape, val=2000.0, noise=5.0, seed=40 + f)
-        lbl = np.zeros(shape, dtype=np.int32)
-        # Put high-contrast sharp anchors on focused frames
-        _draw_rod(lbl, ph, 1, 60, 40, 60)
-        _draw_rod(lbl, ph, 2, 30, 80, 110)
-        _draw_rod(lbl, ph, 3, 95, 25, 55)
-        if 3 <= f <= 9:
-            # 7 consecutive defocused frames (> max_gap=5!) blurred smoothly
-            ph = ndi.gaussian_filter(ph, sigma=4.0)
-            lbl[:] = 0  # Omnipose fails during defocus
-        labs.append(lbl)
-        phs.append(ph)
+def _focus_field(n_cells, *, size=512, seed=0):
+    """Noise-free phase image and labels of ``n_cells`` separate rods with bright halos."""
+    rng = np.random.default_rng(seed)
+    labels = np.zeros((size, size), dtype=np.int32)
+    image = np.full((size, size), 2000.0, dtype=np.float32)
+    centres = np.stack(np.meshgrid(np.arange(40, size - 30, 44), np.arange(40, size - 30, 44)), -1).reshape(-1, 2)
+    y, x = np.mgrid[-20:21, -20:21]
+    for label, (cy, cx) in enumerate(rng.permutation(centres)[:n_cells], start=1):
+        angle = rng.uniform(0, np.pi)
+        along, across = x * np.cos(angle) + y * np.sin(angle), y * np.cos(angle) - x * np.sin(angle)
+        distance = np.hypot(np.maximum(np.abs(along) - 9, 0), across)
+        window = np.s_[cy - 20:cy + 21, cx - 20:cx + 21]
+        labels[window][distance <= 6] = label
+        image[window] = np.select([distance <= 6, distance <= 9], [1300, 2240], image[window])
+    return ndi.gaussian_filter(image, 1), labels
 
-    assert compute_focus_score(phs[5]) < 0.60 * compute_focus_score(phs[0])
-    res = track_founder(labs, 60.0, 50.0, phase_seq=phs)
-    assert res.contains_defocus_pause
-    assert res.decision == "no_division"
-    assert res.last_identity_frame == 11
+
+def _exposure(image, *, blur=0.0, noise=20.0, seed=0):
+    image = ndi.gaussian_filter(image, blur) if blur else image
+    return (image + np.random.default_rng(seed).normal(0, noise, image.shape)).astype(np.float32)
+
+
+def _focus_tracker(labels, phase0, **config):
+    y, x = np.argwhere(labels == 1).mean(axis=0)
+    return FieldTracker(labels, {"F": (y, x)}, phase0=phase0, cfg=TrackerConfig(**config))
+
+
+@pytest.mark.parametrize("n_cells", [5, 12, 60])
+@pytest.mark.parametrize("noise", [2.0, 20.0])
+def test_focus_score_follows_blur_in_sparse_fields(n_cells, noise):
+    image, labels = _focus_field(n_cells)
+    scores, whole_frame = [], []
+    sharp = _exposure(image, noise=noise)
+    for blur in (0, 2, 3, 5, 8):
+        tracker = _focus_tracker(labels, sharp)
+        frame = _exposure(image, blur=blur, noise=noise, seed=1)
+        assert tracker.check_focus_and_shift(1, frame, shift_override=(0, 0))[0]  # Pausing is off by default.
+        scores.append(tracker.focus_scores[1])
+        whole_frame.append(compute_focus_score(frame) / compute_focus_score(sharp))
+    assert scores[0] == pytest.approx(1, abs=0.05)
+    assert scores[1] < 0.75 and scores[2] < 0.55 and scores[3] < 0.35 and scores[4] < 0.2
+    assert np.all(np.diff(scores) < 0)
+    if n_cells == 5:
+        assert min(whole_frame) > 0.9  # The previous whole-frame score did not see any of these blurs.
+
+
+@pytest.mark.parametrize("n_cells", [5, 60])
+def test_sharp_low_noise_or_dimmer_frame_does_not_look_blurred(n_cells):
+    image, labels = _focus_field(n_cells)
+    sharp = _exposure(image)
+    for frame in (_exposure(image, noise=10, seed=1), _exposure(image, noise=2, seed=2),
+                  0.3 * _exposure(image, noise=10, seed=3)):
+        tracker = _focus_tracker(labels, sharp, focus_drop_ratio=0.6)
+        assert tracker.check_focus_and_shift(1, frame, shift_override=(0, 0))[0]
+        assert tracker.focus_scores[1] == pytest.approx(1, abs=0.06)
+    assert compute_focus_score(_exposure(image, noise=10, seed=1)) < 0.6 * compute_focus_score(sharp)
+
+
+@pytest.mark.parametrize("n_cells", [1, 4])
+def test_focus_is_not_assessable_with_fewer_than_five_cells(n_cells):
+    image, labels = _focus_field(n_cells)
+    tracker = _focus_tracker(labels, _exposure(image), focus_drop_ratio=0.9)
+    assert tracker.check_focus_and_shift(1, _exposure(image, blur=8), shift_override=(0, 0))[0]
+    assert tracker.focus.focus_status == {0: "not_assessable", 1: "not_assessable"}
+    assert tracker.focus_scores == {} and tracker.defocused_frames == [] and tracker.last_focus_ratio == 1
+
+
+def test_focus_cells_follow_stage_drift():
+    image, labels = _focus_field(12)
+    tracker = _focus_tracker(labels, _exposure(image))
+    for frame in range(1, 5):  # 9 px per frame, further than the 5 px margin around each mask.
+        moved = np.roll(image, (9 * frame, -9 * frame), (0, 1))
+        focused, dy, dx = tracker.check_focus_and_shift(frame, _exposure(moved, seed=frame))
+        assert focused and (round(dy), round(dx)) == (-9, 9)
+        tracker.step(frame, np.roll(labels, (9 * frame, -9 * frame), (0, 1)), _exposure(moved, seed=frame),
+                     shift_override=(dy, dx), force_focused=True)
+        assert tracker.focus_scores[frame] == pytest.approx(1, abs=0.08)
+
+
+def test_focus_ignores_cells_without_labels_and_new_label_numbers():
+    # Later frames label only tracked cells, with new numbers; other cells must not count as background.
+    image, labels = _focus_field(60)
+    tracker = _focus_tracker(np.where(labels <= 8, labels, 0), _exposure(image))
+    for frame in range(1, 7):
+        renumbered = np.where((labels > 0) & (labels <= 8), (labels + frame) % 8 + 1, 0)
+        tracker.step(frame, renumbered, _exposure(image, seed=frame), shift_override=(0, 0))
+        assert tracker.focus_scores[frame] == pytest.approx(1, abs=0.05)
+    assert all(len(past) == 5 for past in tracker.focus._history.values())
+    tracker.check_focus_and_shift(7, _exposure(image, blur=3), shift_override=(0, 0))
+    assert tracker.focus_scores[7] < 0.55
+
+
+def test_blurred_frame_without_segmented_cells_does_not_end_focus_scoring():
+    image, labels = _focus_field(12)
+    tracker = _focus_tracker(labels, _exposure(image))
+    for frame in range(1, 4):
+        tracker.step(frame, np.zeros_like(labels), _exposure(image, blur=4, seed=frame), shift_override=(0, 0))
+        assert tracker.focus.focus_status[frame] == "scored"
+    assert tracker.focus_scores[1] < 0.5
+    assert max(tracker.focus.focus_sharpness[f] for f in (1, 2, 3)) < 0.5 * tracker.focus.focus_sharpness[0]
+    for frame in range(4, 8):
+        tracker.step(frame, np.zeros_like(labels), _exposure(image, seed=frame), shift_override=(0, 0))
+    assert tracker.focus.focus_status[7] == "not_assessable"  # The reference masks are too old.
+
+
+def test_focus_qc_pause_does_not_burn_max_gap():
+    image, labels = _focus_field(8)
+    sequence = [(_exposure(image, blur=4 if 3 <= f <= 9 else 0, seed=f),
+                 np.zeros_like(labels) if 3 <= f <= 9 else labels) for f in range(12)]
+    y, x = np.argwhere(labels == 1).mean(axis=0)
+
+    def track(**config):
+        return track_founder([lab for _, lab in sequence], y, x, phase_seq=[ph for ph, _ in sequence],
+                             shifts={f: (0, 0) for f in range(12)}, cfg=TrackerConfig(**config))
+
+    paused = track(focus_drop_ratio=0.6)  # 7 consecutive defocused frames, more than max_gap=5
+    assert paused.contains_defocus_pause
+    assert paused.decision == "no_division"
+    assert paused.last_identity_frame == 11
+    # Off by default: the blurred frames count as missing.
+    unpaused = track()
+    assert TrackerConfig().focus_drop_ratio == 0
+    assert not unpaused.contains_defocus_pause
+    assert (unpaused.decision, unpaused.tracking_end_reason) == ("lost", "missing")
 
 
 def test_pi_positive_death_in_track_vs_healthy_high_baseline_decay():
@@ -767,21 +869,20 @@ def test_raw_small_fragment_cannot_confirm_division(minimum, decision):
 
 
 def test_focus_metadata_across_preflight_and_direct_step():
-    sharp = _make_bg()
-    labels = np.zeros(sharp.shape, dtype=np.int32)
-    _draw_rod(labels, sharp, 1, 60, 40, 60)
-    tracker = FieldTracker(labels, {"F": (60, 50)}, phase0=sharp)
-    blurred = ndi.gaussian_filter(sharp, 3)
-    ratio = compute_focus_score(blurred) / compute_focus_score(sharp)
+    image, labels = _focus_field(8)
+    sharp, blurred = _exposure(image), _exposure(image, blur=3)
+    tracker = _focus_tracker(labels, sharp, focus_drop_ratio=0.6)
     assert not tracker.check_focus_and_shift(1, blurred)[0]
     tracker.pause_defocused(1)
     tracker.step(2, labels, phase_image=sharp)
     tracker.step(3, labels, phase_image=blurred)
     assert tracker.defocused_frames == [1, 3]
-    assert tracker.focus_scores == pytest.approx({0: 1, 1: ratio, 2: 1, 3: ratio})
+    assert tracker.focus_scores == pytest.approx({0: 1, 1: tracker.focus_scores[3], 2: 1, 3: tracker.focus_scores[1]})
+    assert tracker.focus_scores[1] < 0.6
     result = tracker.finish(3)["F"]
     assert result.contains_defocus_pause
     assert result.tracking_end_reason == "defocus_truncated"
+    assert tracker.focus.check_focus(4, blurred) and tracker.focus.focus_status[4] == "not_assessable"
 
 
 def test_runner_loads_pretrained_model(monkeypatch, tmp_path):
@@ -829,8 +930,10 @@ def test_onboarding_focus_timeline_after_tracking_finishes(tmp_path):
     for preset in manifest["presets"]:
         data = json.loads((out / f"cache_{preset}" / "0" / "tracking.json").read_bytes())
         assert data["records"] == []
-        assert data["defocused_frames"] == [1]
-        assert data["focus_scores"] == [1.0, 0.0, 1.0]
+        # No cells to measure focus at, so the blank frame is not called defocused either.
+        assert data["defocused_frames"] == []
+        assert data["focus_scores"] == [None] * 3
+        assert data["focus_status"] == ["not_assessable"] * 3
         assert data["min_cell_area_px"] == 29
 
 @pytest.mark.parametrize(("threshold", "remaining_area"), [(25, 27), (28, 0)])
@@ -961,3 +1064,61 @@ def test_bright_object_beside_a_dividing_cell_does_not_track_that_cell():
         assert backend.tracker.active_ids() == ["o1"]
         events = backend.finish(0)
     assert events["o2"]["decision"] == "not_segmented" and events["o2"]["observation_ids"] == ["o2"]
+
+
+def _growing_founder(start, *, frames=16, birth_area=300, doubling=8, grow=True, split_from=None, noise=0.0, seed=0):
+    """Label stack of one 12 px wide cell; it splits at twice the birth area, or from ``split_from`` on.
+
+    Returns ``(labels, first frame drawn as two cells)``.
+    """
+    rng = np.random.default_rng(seed)
+    stack, first_split = [], None
+    for f in range(frames):
+        area = birth_area * start * (2 ** (f / doubling) if grow else 1) * (1 + noise * rng.normal())
+        length = area / 12
+        labels = np.zeros((120, 200), dtype=np.int32)
+        spans = [(100, length, 1)]
+        if f and ((grow and area >= 2 * birth_area * 0.999) or (split_from is not None and f >= split_from)):
+            first_split = f if first_split is None else first_split
+            spans = [(100 - length / 4 - 1, length / 2 - 1, 1), (100 + length / 4 + 1, length / 2 - 1, 2)]
+        for centre, size, label in spans:
+            labels[54:67, int(np.ceil(centre - size / 2)):int(centre + size / 2) + 1] = label
+        stack.append(labels)
+    return stack, first_split
+
+
+@pytest.mark.parametrize(("start", "backdated"), [
+    (1.0, False), (1.2, False), (1.4, False), (1.5, False), (1.7, True), (1.9, True)])
+def test_division_is_dated_to_the_first_two_daughter_frame(start, backdated):
+    labels, split = _growing_founder(start)
+    result = track_founder(labels, 60, 100)
+    assert result.decision == "division"
+    assert (result.lower_frame, result.upper_frame, result.event_frame) == (split - 1, split, split)
+    assert ("division_backdated" in result.flags) is backdated
+    assert result.to_dict()["flags"] == result.flags
+
+
+def test_oversegmented_cell_that_does_not_grow_never_divides():
+    for seed in range(40):
+        labels, _ = _growing_founder(1.5, grow=False, frames=30, split_from=3, noise=0.08, seed=seed)
+        result = track_founder(labels, 60, 100)
+        assert result.decision == "no_division", seed
+        assert "division_backdated" not in result.flags
+
+
+def test_backdating_stops_at_a_single_cell_frame():
+    # A one-frame false split at frame 2 is separated from the real division by single-cell frames.
+    labels, split = _growing_founder(1.0)
+    labels[2] = _growing_founder(1.0, split_from=2)[0][2]
+    result = track_founder(labels, 60, 100)
+    assert (result.lower_frame, result.upper_frame) == (split - 1, split)
+    assert "division_backdated" not in result.flags
+
+
+def test_backdated_lower_bound_is_the_last_observed_single_cell_frame():
+    # The cell is not segmented on frame 2, so the split may have happened on frame 2 or 3.
+    labels, _ = _growing_founder(1.7, split_from=3)
+    labels[1], labels[2] = _growing_founder(1.7, grow=False)[0][1], np.zeros_like(labels[2])
+    result = track_founder(labels, 60, 100)
+    assert (result.decision, result.lower_frame, result.upper_frame) == ("division", 1, 3)
+    assert "division_backdated" in result.flags and result.contains_gap

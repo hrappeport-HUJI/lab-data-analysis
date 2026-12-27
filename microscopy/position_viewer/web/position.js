@@ -1118,6 +1118,8 @@ function card() {
     line("p", "PI: " + r.pi_override + " (human)");
   }
   if (reason) line("p", "Reason: " + reason);
+  if (r.flags?.includes("division_backdated"))
+    line("p", "Check: division was dated back to the first frame with two daughters");
 
   if (reviewConflict) {
     const box = document.createElement("div");
