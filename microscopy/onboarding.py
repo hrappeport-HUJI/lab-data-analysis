@@ -601,12 +601,15 @@ def _check_cancelled(ctx: dict[str, Any]) -> None:
 def _cache_focus_metadata(sources, structure, n_frames, monitor):
     """Score remaining frames in acquisition order as the cache reads each plane."""
     scores = [None] * n_frames
+    statuses = [None] * n_frames  # "scored", or "not_assessable" without enough cells to judge focus
     defocused = []
     if structure in sources:
         indices, read = sources[structure]
         ordinals = {idx: ordinal for ordinal, idx in enumerate(indices)}
         for ordinal, ratio in monitor.focus_scores.items():
             scores[indices[ordinal]] = round(ratio, 3)
+        for ordinal, status in monitor.focus_status.items():
+            statuses[indices[ordinal]] = status
         defocused.extend(indices[i] for i in monitor.defocused_frames)
 
         def read_with_focus(idx):
@@ -617,10 +620,11 @@ def _cache_focus_metadata(sources, structure, n_frames, monitor):
                     defocused.append(idx)
                 if ordinal in monitor.focus_scores:
                     scores[idx] = round(monitor.focus_scores[ordinal], 3)
+                statuses[idx] = monitor.focus_status.get(ordinal)
             return plane
 
         sources[structure] = (indices, read_with_focus)
-    return {"focus_scores": scores, "defocused_frames": defocused}
+    return {"focus_scores": scores, "focus_status": statuses, "defocused_frames": defocused}
 
 
 def effective_min_cell_area(

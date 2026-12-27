@@ -353,16 +353,22 @@ def _position_labels(entry, tracking):
 @lru_cache(maxsize=128)
 def _stack_focus(path, mtime_ns):
     import numpy as np
-    from microscopy.founder_tracker import FocusMonitor, TrackerConfig
+    from microscopy.founder_tracker import compute_focus_score
 
     stack = np.load(path, mmap_mode="r", allow_pickle=False)
     if stack.ndim != 3:
         raise ValueError("Expected a frame-by-height-by-width Phase stack")
-    monitor = FocusMonitor(TrackerConfig(focus_drop_ratio=0.60, focus_baseline_frames=3))
+    # Old caches hold no focus scores and no cell masks, so this badge can only use the whole frame.
+    defocused, scores, focused = [], [], []
     for frame, image in enumerate(stack):
-        monitor.check_focus(frame, image)
-    scores = [monitor.focus_scores.get(i) for i in range(len(stack))]
-    return monitor.defocused_frames, scores
+        score = compute_focus_score(image)
+        baseline = float(np.median(focused[:3])) if focused else score
+        scores.append(score / baseline if baseline > 0 else None)
+        if baseline > 0 and score < 0.60 * baseline:
+            defocused.append(frame)
+        else:
+            focused.append(score)
+    return defocused, scores
 
 
 def _position_focus(pos, tracking, roots):

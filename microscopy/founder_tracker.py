@@ -9,8 +9,10 @@ colony-wide object graphs. Key mechanisms:
 2. **Phase-darkness label filter** removing Omnipose background-ripple
    hallucinations (labels whose median phase / frame background median exceeds
    ``dark_ratio_max``, default ``0.85``, i.e. refractility ``r > -0.15``).
-3. **Focus-QC pause** based on contrast-normalized Laplacian variance so
-   transiently defocused frames pause tracking without burning ``max_gap``.
+3. **Focus score** measured at the cells and compared with each cell's own recent
+   sharpness (:class:`FocusMonitor`). Scores are recorded for every frame; pausing
+   on them is off (``focus_drop_ratio=0``) until a threshold is calibrated on real
+   frames. When enabled, defocused frames pause tracking without burning ``max_gap``.
 4. **Dynamic-bbox Voronoi-constrained tracking** (``slide=4``, ``through=True``,
    ``max_gap=5``, ``growth=1.4``, ``frac=0.2``, ``persist=2``) with
    single-frame transient contact merge splitting via prior-footprint EDT.
@@ -95,9 +97,11 @@ class TrackerConfig:
     drift_max_err: float = 0.08
     drift_max_jump: float = 30.0
 
-    # Focus quality control
-    focus_drop_ratio: float = 0.60
-    focus_baseline_frames: int = 3
+    # Focus quality control (see FocusMonitor). A frame whose score falls below focus_drop_ratio pauses
+    # tracking; 0 never pauses and only records scores.
+    focus_drop_ratio: float = 0.0
+    focus_baseline_frames: int = 5
+    focus_min_cells: int = 5
 
     # Observational PI trajectory & epistemic annotation (non-circular by default:
     # PI does NOT terminate tracking unless terminate_on_pi=True)
@@ -263,7 +267,12 @@ def estimate_frame_shift(
 
 
 def compute_focus_score(phase_image: np.ndarray) -> float:
-    """Compute robust background-normalized Laplacian median sharpness."""
+    """Whole-frame sharpness: median absolute Laplacian over the background median.
+
+    Not used for tracking. It mostly measures camera noise in the background, so it hardly reacts to blur
+    in sparse fields and drops when the noise does. The Position Viewer uses it for caches that recorded no
+    focus scores, where no cell masks are available. Tracking uses :func:`cell_sharpness`.
+    """
     h, w = phase_image.shape[:2]
     if h >= 1024 and w >= 1024:
         sub = phase_image[h // 4 : (3 * h) // 4 : 2, w // 4 : (3 * w) // 4 : 2].astype(np.float32)
@@ -274,6 +283,51 @@ def compute_focus_score(phase_image: np.ndarray) -> float:
         lo, hi = np.percentile(sub, [1.0, 99.0])
         bg_med = max(float(hi - lo), 1.0)
     return float(np.median(np.abs(ndi.laplace(sub / bg_med))))
+
+
+def cell_sharpness(
+    phase_image: np.ndarray, labels: np.ndarray, dark_ratio_max: float = TrackerConfig.dark_ratio_max,
+) -> dict[int, float]:
+    """Edge sharpness of every labelled cell, by label; empty when too little background is visible.
+
+    A cell scores the 90th percentile of the smoothed (sigma 1.5 px) gradient inside its mask dilated by
+    5 px, minus the same percentile in empty background, over the background median. Empty background is
+    more than 15 px from any label and any phase-dark pixel, because labels may cover only tracked cells.
+    """
+    image = phase_image.astype(np.float32)
+    smooth = ndi.gaussian_filter(image, 1.5)
+    dy, dx = np.gradient(smooth)
+    occupied = (labels > 0) | (smooth < dark_ratio_max * fast_bg_median(image))
+    empty = ndi.maximum_filter(occupied.view(np.uint8), 31) == 0
+    if np.count_nonzero(empty) < 500:
+        return {}
+    ys, xs = np.nonzero(empty[::2, ::2])  # A quarter of the background gives the same percentiles.
+    ys, xs = 2 * ys, 2 * xs
+    background = float(np.median(image[ys, xs]))
+    if background <= 0:
+        return {}
+    noise = float(np.percentile(np.hypot(dy[ys, xs], dx[ys, xs]), 90))
+    near = np.where(labels > 0, labels, ndi.maximum_filter(labels, 11))
+    inside = near > 0
+    owners, values = near[inside], np.hypot(dy[inside], dx[inside])
+    order = np.argsort(owners, kind="stable")
+    ids, starts = np.unique(owners[order], return_index=True)
+    return {int(i): (float(np.percentile(v, 90)) - noise) / background
+            for i, v in zip(ids, np.split(values[order], starts[1:]))}
+
+
+def _shift_labels(labels: np.ndarray, dy: float, dx: float) -> np.ndarray:
+    """Move labels by the estimated drift: a pixel at ``(y, x)`` goes to ``(y - dy, x - dx)``."""
+    iy, ix = int(round(dy)), int(round(dx))
+    if iy == 0 and ix == 0:
+        return labels
+    height, width = labels.shape
+    out = np.zeros_like(labels)
+    if abs(iy) < height and abs(ix) < width:
+        out[max(0, -iy):min(height, height - iy), max(0, -ix):min(width, width - ix)] = (
+            labels[max(0, iy):min(height, height + iy), max(0, ix):min(width, width + ix)]
+        )
+    return out
 
 
 def merge_small_labels(labels: np.ndarray, min_area_px: int, *, drop_isolated: bool = True) -> np.ndarray:
@@ -986,42 +1040,105 @@ class _FounderState:
 
 
 class FocusMonitor:
-    """Accumulate framewise sharpness against the early focused baseline."""
+    """Score each frame's sharpness at the cells, before that frame is segmented.
 
-    def __init__(self, cfg: TrackerConfig, phase0: np.ndarray | None = None):
+    The cells are those of the previous usable frame, moved by the estimated drift. A cell's ratio is its
+    :func:`cell_sharpness` over the median of its last ``focus_baseline_frames`` accepted frames, which it
+    inherits from the cell it overlaps in the frame before. The frame's score is the median ratio. With
+    fewer than ``focus_min_cells`` such cells the frame is ``not_assessable`` and never pauses tracking.
+
+    ``focus_scores`` holds scored frames only and ``focus_status`` every checked frame. ``focus_sharpness``
+    holds the median sharpness before dividing by the baseline: while pausing is off, blurred frames are
+    accepted too, so within a long blurred stretch the baseline adapts and the score returns towards 1.
+    """
+
+    def __init__(self, cfg: TrackerConfig, phase0: np.ndarray | None = None, labels0: np.ndarray | None = None):
         self.cfg = cfg
         self.defocused_frames: list[int] = []
         self.focus_scores: dict[int, float] = {}
+        self.focus_status: dict[int, str] = {}
+        self.focus_sharpness: dict[int, float] = {}
         self.last_frame = -1
-        self.focus_history: list[float] = []
-        self.baseline_focus: float | None = None
+        # 1.0 when a frame cannot be assessed: only a measured loss of focus vetoes ghost-lysis calls.
         self.last_focus_ratio: float = 1.0
+        self._cells: np.ndarray | None = None
+        self._cells_shift = (0.0, 0.0)
+        self._cells_age = 0
+        self._history: dict[int, list[float]] = {}
+        self._pending: dict[int, float] = {}
         if phase0 is not None:
-            self.check_focus(0, phase0)
+            self.last_frame = 0
+            self.focus_status[0] = "not_assessable"
+            sharpness = cell_sharpness(phase0, labels0, cfg.dark_ratio_max) if labels0 is not None else {}
+            if len(sharpness) >= cfg.focus_min_cells:
+                self._cells = labels0
+                self._history = {cell: [value] for cell, value in sharpness.items()}
+                self.focus_scores[0] = 1.0
+                self.focus_status[0] = "scored"
+                self.focus_sharpness[0] = float(np.median(list(sharpness.values())))
 
-    def check_focus(self, frame_idx: int, phase_image: np.ndarray | None) -> bool:
-        """Evaluate focus once even when segmentation preflights the same frame."""
+    def check_focus(
+        self, frame_idx: int, phase_image: np.ndarray | None, shift: tuple[float, float] = (0.0, 0.0),
+    ) -> bool:
+        """Score a frame once, even when segmentation preflights it; False means tracking should pause.
+
+        ``shift`` is the stage drift accumulated since frame 0.
+        """
         if self.last_frame == frame_idx:
             return frame_idx not in self.defocused_frames
-        is_focused = True
         self.last_focus_ratio = 1.0
-        if phase_image is not None:
-            self.last_frame = frame_idx
-            score = compute_focus_score(phase_image)
-            if self.baseline_focus is not None and self.baseline_focus > 0.0:
-                self.last_focus_ratio = float(score / self.baseline_focus)
-                self.focus_scores[frame_idx] = self.last_focus_ratio
-                if score < self.cfg.focus_drop_ratio * self.baseline_focus:
-                    is_focused = False
-                    self.defocused_frames.append(frame_idx)
-            if is_focused:
-                self.focus_history.append(score)
-                if frame_idx == 0 or len(self.focus_history) <= self.cfg.focus_baseline_frames:
-                    self.baseline_focus = float(np.median(self.focus_history))
-                if frame_idx == 0 and score > 0:
-                    self.focus_scores[0] = 1.0
+        self._pending = {}
+        if phase_image is None:
+            return True
+        self.last_frame = frame_idx
+        self.focus_status[frame_idx] = "not_assessable"
+        if self._cells is None:
+            return True
+        self._pending = cell_sharpness(phase_image, self._shifted_cells(shift), self.cfg.dark_ratio_max)
+        baselines = {cell: float(np.median(past)) for cell, past in self._history.items() if past}
+        scored = [cell for cell in self._pending if baselines.get(cell, 0.0) > 0]
+        if len(scored) < self.cfg.focus_min_cells:
+            return True
+        ratio = max(0.0, float(np.median([self._pending[cell] / baselines[cell] for cell in scored])))
+        self.last_focus_ratio = self.focus_scores[frame_idx] = ratio
+        self.focus_status[frame_idx] = "scored"
+        self.focus_sharpness[frame_idx] = float(np.median([self._pending[cell] for cell in scored]))
+        if self.cfg.focus_drop_ratio > 0 and ratio < self.cfg.focus_drop_ratio:
+            self.defocused_frames.append(frame_idx)
+            return False
+        return True
 
-        return is_focused
+    def accept(self, labels: np.ndarray, shift: tuple[float, float]) -> None:
+        """Use an accepted frame's cells, now segmented, as the reference for the next frame."""
+        for cell, value in self._pending.items():
+            past = self._history.setdefault(cell, [])
+            past.append(value)
+            del past[: -self.cfg.focus_baseline_frames]
+        self._pending = {}
+        cells = np.unique(labels[labels > 0])
+        if cells.size < self.cfg.focus_min_cells:
+            # Segmentation finds few cells in a blurred frame. Keep the last good reference for as long as
+            # tracking itself bridges missing cells.
+            self._cells_age += 1
+            if self._cells_age > self.cfg.max_gap:
+                self._cells = None
+            return
+        history: dict[int, list[float]] = {}
+        if self._cells is not None:
+            previous = self._shifted_cells(shift)
+            both = (labels > 0) & (previous > 0)
+            pairs, overlap = np.unique(np.stack([labels[both], previous[both]]), axis=1, return_counts=True)
+            for k in np.argsort(overlap, kind="stable"):  # The largest overlap is written last.
+                history[int(pairs[0, k])] = list(self._history.get(int(pairs[1, k]), []))
+        self._cells, self._cells_shift, self._cells_age, self._history = labels, shift, 0, history
+
+    def close(self) -> None:
+        """Stop scoring: once tracking ends there are no current cell masks."""
+        self._cells = None
+
+    def _shifted_cells(self, shift: tuple[float, float]) -> np.ndarray:
+        assert self._cells is not None
+        return _shift_labels(self._cells, shift[0] - self._cells_shift[0], shift[1] - self._cells_shift[1])
 
 
 class FieldTracker:
@@ -1062,7 +1179,7 @@ class FieldTracker:
 
         self.prev_usable_labels = l0
         self.prev_phase_bin = _central_binned(phase0, self.cfg.drift_bin)[0] if phase0 is not None else None
-        self.focus = FocusMonitor(self.cfg, phase0)
+        self.focus = FocusMonitor(self.cfg, phase0, l0)
 
         pop_stats = compute_frame0_population_stats(l0)
         bg_pi0 = fast_bg_median(pi0) if pi0 is not None else None
@@ -1291,15 +1408,8 @@ class FieldTracker:
                 if err_f <= self.cfg.drift_max_err and float(np.hypot(cand_dy, cand_dx)) <= self.cfg.drift_max_jump:
                     dy, dx = cand_dy, cand_dx
 
-        return self.focus.check_focus(frame_idx, phase_image), dy, dx
-
-    @property
-    def focus_history(self) -> list[float]:
-        return self.focus.focus_history
-
-    @property
-    def baseline_focus(self) -> float | None:
-        return self.focus.baseline_focus
+        shift = (self.cum_dy + dy, self.cum_dx + dx)
+        return self.focus.check_focus(frame_idx, phase_image, shift), dy, dx
 
     @property
     def last_focus_ratio(self) -> float:
@@ -1429,6 +1539,9 @@ class FieldTracker:
             labs_f = filter_phase_dark_labels(labels, phase_image, bg_median=bg_p, dark_ratio_max=cfg.dark_ratio_max)
         else:
             labs_f = labels
+
+        if phase_image is not None:
+            self.focus.accept(labs_f, (self.cum_dy, self.cum_dx))
 
         newly_finished: dict[str, FounderResult] = {}
         n_active_start = sum(1 for st in self.states.values() if st.active)
@@ -1899,6 +2012,7 @@ class FieldTracker:
 
     def finish(self, recording_last_frame: int | None = None) -> dict[str, FounderResult]:
         """Finalize any remaining active founders at end of recording."""
+        self.focus.close()
         if recording_last_frame is None:
             recording_last_frame = self.last_frame
         results: dict[str, FounderResult] = {}
