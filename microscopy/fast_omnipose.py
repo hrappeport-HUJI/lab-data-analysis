@@ -96,6 +96,47 @@ def normalize_array(image: np.ndarray, lo: float, hi: float) -> np.ndarray:
     return np.clip(out, 0.0, 1.0, out=out if out.dtype == np.float32 and image is not out else None)
 
 
+def _merge_overlapping_boxes(
+    raw_boxes: Sequence[tuple[str, int, int, int, int]],
+    gap_px: int = 4,
+) -> list[tuple[str, int, int, int, int]]:
+    """Merge overlapping or near-touching ROI boxes to a pairwise-disjoint fixed point."""
+    groups: list[list[Any]] = [
+        [[fid], int(y0), int(y1), int(x0), int(x1)]
+        for fid, y0, y1, x0, x1 in raw_boxes
+    ]
+    merged = True
+    while merged:
+        merged = False
+        i = 0
+        while i < len(groups):
+            fids_a, ay0, ay1, ax0, ax1 = groups[i]
+            j = i + 1
+            while j < len(groups):
+                fids_b, by0, by1, bx0, bx1 = groups[j]
+                if (
+                    ay0 < by1 + gap_px
+                    and by0 < ay1 + gap_px
+                    and ax0 < bx1 + gap_px
+                    and bx0 < ax1 + gap_px
+                ):
+                    fids_a.extend(fids_b)
+                    ay0 = min(ay0, by0)
+                    ay1 = max(ay1, by1)
+                    ax0 = min(ax0, bx0)
+                    ax1 = max(ax1, bx1)
+                    groups[i] = [fids_a, ay0, ay1, ax0, ax1]
+                    groups.pop(j)
+                    merged = True
+                else:
+                    j += 1
+            i += 1
+    return [
+        ("+".join(sorted(fids)), y0, y1, x0, x1)
+        for fids, y0, y1, x0, x1 in groups
+    ]
+
+
 def pack_active_rois(
     phase_image: np.ndarray,
     active_bboxes: Mapping[str, tuple[int, int, int, int]],
@@ -105,8 +146,17 @@ def pack_active_rois(
     min_roi_size: int = 160,
     context_pad: int = 16,
     align_multiple: int = 16,
+    merge_overlapping: bool = True,
+    merge_gap_px: int = 4,
+    full_frame_area_ratio: float = 0.75,
 ) -> tuple[np.ndarray, list[TilePlacement], tuple[float, float, float]]:
     """Pack active-founder bounding boxes into a compact FP32 normalized canvas.
+
+    When ``merge_overlapping`` is True (default), overlapping or near-touching
+    founder ROIs are merged into pairwise-disjoint union boxes before packing so
+    cells never straddle an internal tile seam. If the packed canvas reaches
+    ``full_frame_area_ratio`` of the full frame, a single full-frame placement
+    is returned instead.
 
     Uses shelf bin-packing sorted by descending tile height so large filaments
     do not inflate the slot height of compact single cells, while keeping at
@@ -130,10 +180,7 @@ def pack_active_rois(
         return np.full((sz, sz), norm_med, dtype=np.float32), [], (float(lo), float(hi), float(bg_median))
 
     H, W = phase_image.shape[:2]
-    items: list[tuple[str, int, int, int, int, int, int]] = []
-    total_slot_area = 0
-    max_slot_w = 0
-
+    raw_boxes: list[tuple[str, int, int, int, int]] = []
     for fid, (y0, y1, x0, x1) in active_bboxes.items():
         cy = 0.5 * (y0 + y1)
         cx = 0.5 * (x0 + x1)
@@ -145,6 +192,17 @@ def pack_active_rois(
         rx1 = min(W, rx0 + req_w)
         ry0 = max(0, ry1 - req_h)
         rx0 = max(0, rx1 - req_w)
+        raw_boxes.append((fid, ry0, ry1, rx0, rx1))
+
+    if merge_overlapping and len(raw_boxes) > 1:
+        packed_boxes = _merge_overlapping_boxes(raw_boxes, gap_px=max(0, int(merge_gap_px)))
+    else:
+        packed_boxes = raw_boxes
+
+    items: list[tuple[str, int, int, int, int, int, int]] = []
+    total_slot_area = 0
+    max_slot_w = 0
+    for fid, ry0, ry1, rx0, rx1 in packed_boxes:
         ch = ry1 - ry0
         cw = rx1 - rx0
         slot_h = ch + 2 * context_pad
@@ -180,10 +238,31 @@ def pack_active_rois(
     canvas_h = max(align_multiple, int(math.ceil(used_h / align_multiple) * align_multiple))
     canvas_w = max(align_multiple, int(math.ceil(used_w / align_multiple) * align_multiple))
 
-    canvas = np.full((canvas_h, canvas_w), norm_med, dtype=np.float32)
-    placements: list[TilePlacement] = []
     inv_scale = np.float32(1.0 / scale)
     lo_f = np.float32(lo)
+
+    if full_frame_area_ratio > 0 and (canvas_h * canvas_w) >= full_frame_area_ratio * (H * W):
+        ff_h = max(align_multiple, int(math.ceil(H / align_multiple) * align_multiple))
+        ff_w = max(align_multiple, int(math.ceil(W / align_multiple) * align_multiple))
+        canvas = np.full((ff_h, ff_w), norm_med, dtype=np.float32)
+        crop = (phase_image.astype(np.float32) - lo_f) * inv_scale
+        np.clip(crop, 0.0, 1.0, out=crop)
+        canvas[:H, :W] = crop
+        full_pl = TilePlacement(
+            founder_id="+".join(sorted(active_bboxes)),
+            sy0=0,
+            sy1=H,
+            sx0=0,
+            sx1=W,
+            ty0=0,
+            tx0=0,
+            center_y=0.5 * H,
+            center_x=0.5 * W,
+        )
+        return canvas, [full_pl], (float(lo), float(hi), float(bg_median))
+
+    canvas = np.full((canvas_h, canvas_w), norm_med, dtype=np.float32)
+    placements: list[TilePlacement] = []
 
     for fid, sy0, sy1, sx0, sx1, ty0, tx0 in coords:
         h_v = sy1 - sy0
@@ -303,9 +382,26 @@ def unpack_mosaic_labels(
             xx = np.minimum(np.arange(w_v, dtype=np.float32), (w_v - 1) - np.arange(w_v, dtype=np.float32))[None, :]
             margin = np.minimum(yy, xx)
             dst_mgn = best_margin[pl.sy0 : pl.sy1, pl.sx0 : pl.sx1]
-            take = fg & ((dst_lbl == 0) | (margin > dst_mgn))
-            dst_lbl[take] = mapped[take]
-            dst_mgn[take] = margin[take]
+            # Resolve overlaps atomically per object rather than pixel-by-pixel so
+            # a cell straddling an overlap seam is never sliced into two labels.
+            for local_id in range(next_lbl - len(uniq_ids), next_lbl):
+                omask = mapped == local_id
+                if not omask.any():
+                    continue
+                obj_mgn = float(margin[omask].mean())
+                overlapped = dst_lbl[omask]
+                prev_ids = np.unique(overlapped[overlapped > 0])
+                if prev_ids.size == 0:
+                    dst_lbl[omask] = local_id
+                    dst_mgn[omask] = obj_mgn
+                else:
+                    prev_mgn = float(dst_mgn[omask][overlapped > 0].max())
+                    if obj_mgn > prev_mgn:
+                        beaten = np.isin(out, prev_ids)
+                        out[beaten] = 0
+                        best_margin[beaten] = -1.0
+                        dst_lbl[omask] = local_id
+                        dst_mgn[omask] = obj_mgn
         else:
             dst_lbl[fg] = mapped[fg]
 
