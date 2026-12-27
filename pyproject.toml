@@ -11,15 +11,18 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "pandas>=2", "tifffile>=2023.7", "
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+bacounter = ["openpyxl>=3"]
 
 [project.scripts]
 lab-microscopy = "microscopy.cli:main"
+bacounter = "bacounter.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["microscopy*"]
+include = ["microscopy*", "bacounter*"]
 
 [tool.setuptools.package-data]
+bacounter = ["web/*.html"]
 microscopy = ["web/*.html", "web/*.js", "web/*.css", "workbench/web/*.html", "workbench/web/*.js", "workbench/web/*.css", "position_viewer/web/*.html", "position_viewer/web/*.js", "position_viewer/web/*.css"]
 
 [tool.pytest.ini_options]
-testpaths = ["microscopy/tests", "plate_reader/tests", "skills/data-viewer/tests"]
+testpaths = ["microscopy/tests", "plate_reader/tests", "skills/data-viewer/tests", "bacounter/tests"]

@@ -1274,6 +1274,8 @@ class HubManager:
                 experiment_type="scanlag",
                 plates_per_scanner=n_plates,
             )
+        elif spec.job_config_fn is not None:
+            scan_res = self.scan_raw(str(raw_path), experiment_type=spec.id)
         else:
             from ..onboarding import validate_model_options
 
@@ -1377,6 +1379,14 @@ class HubManager:
                     "auto_default_layout": auto_default_layout,
                     "exclude_specs": exclude_specs,
                 }
+                reviews_db_path = None
+            elif spec.job_config_fn is not None:
+                # Plug-in experiment types (e.g. BaCounter spot plates) build their own job config.
+                job_cfg = dict(
+                    spec.job_config_fn(payload, raw_path=raw_path, run_out=out_dir / "output", scan=scan_res),
+                    experiment_type=spec.id,
+                    presets=presets_clean,
+                )
                 reviews_db_path = None
             else:
                 run_out = out_dir / "output"

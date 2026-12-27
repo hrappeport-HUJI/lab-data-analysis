@@ -7,6 +7,8 @@ Built-in experiment types
 - ``scanlag``: Flatbed-scanner agar-plate time-lapse (ScanLag Analyser: U-Net /
   classical plate segmentation, density check, QC report, appearance-time &
   growth-rate histograms, and interactive colony viewer).
+- ``spotplate``: 96-spot agar plate scans counted by BaCounter (``bacounter/``),
+  with a browser review page and optional CFU/mL from ``dilution_plates.csv``.
 
 Future assay types (e.g. plate reader, flow cytometry, time-kill curves) can be
 registered via :func:`register_experiment_type`.
@@ -56,6 +58,10 @@ class ExperimentType:
     scan_fn: Callable[..., dict[str, Any]] | None = None
     run_fn: Callable[..., dict[str, Any]] | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
+    # Optional: build the job config for a Hub submission (types other than the
+    # built-in microscopy/scanlag branches). Called as
+    # ``job_config_fn(payload, raw_path=..., run_out=..., scan=...)``.
+    job_config_fn: Callable[..., dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         presets = self.presets_fn() if self.presets_fn is not None else []
@@ -937,5 +943,55 @@ register_experiment_type(
             ],
             "default_plates_per_scanner": 6,
         },
+    )
+)
+
+
+# ---------------- Spot plates (BaCounter) ----------------
+
+def _bacounter_web_review():
+    try:
+        from bacounter import web_review
+    except ImportError:  # repo root not on sys.path (e.g. started from another folder)
+        root = str(Path(__file__).resolve().parents[2])
+        if root not in sys.path:
+            sys.path.append(root)
+        from bacounter import web_review
+    return web_review
+
+
+def _scan_spotplate_dispatch(*args, **kwargs) -> dict[str, Any]:
+    return _bacounter_web_review().hub_scan(*args, **kwargs)
+
+
+def _run_spotplate_dispatch(cfg: dict[str, Any], **kwargs) -> dict[str, Any]:
+    provenance = execution_provenance(Path(__file__).resolve().parents[2] / "bacounter")
+    return dict(_bacounter_web_review().hub_run(cfg, **kwargs), **provenance)
+
+
+def _spotplate_job_config(*args, **kwargs) -> dict[str, Any]:
+    return _bacounter_web_review().hub_job_config(*args, **kwargs)
+
+
+def _spotplate_presets() -> list[dict[str, Any]]:
+    return _bacounter_web_review().hub_presets()
+
+
+register_experiment_type(
+    ExperimentType(
+        id="spotplate",
+        label="Spot plates (BaCounter)",
+        short_label="Spot plates",
+        icon="🔢",
+        description="96-spot agar plate scans: colony counts per droplet, TNTC/dense flags, QC review page, and CFU/mL from dilution_plates.csv.",
+        input_label="Folder of spot-plate scans (.tif / .png / .jpg; dilution_plates.csv here or one level up)",
+        input_placeholder=r"Click Browse… or paste path (e.g. D:\NQBLabHub\raw\SpotPlates)",
+        map_kind="plates",
+        viewer_kind="static_artifacts",
+        default_presets=("bacounter_count",),
+        presets_fn=_spotplate_presets,
+        scan_fn=_scan_spotplate_dispatch,
+        run_fn=_run_spotplate_dispatch,
+        job_config_fn=_spotplate_job_config,
     )
 )
