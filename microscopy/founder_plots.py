@@ -14,18 +14,22 @@ Definitions (per founder)
   initial_YFP    background-corrected mean YFP in the baseline outline (``baseline_YFP``)
   lag_h          midpoint of the first-division interval, in hours
 Per-frame value: mean inside the outline minus the median of a 3-10 px ring that excludes all cells.
+
+Figures are descriptive unless ``comparisons`` names pairs of conditions. Founders of one culture are not
+independent, so a requested pair is tested on the medians of its biological replicates, never on founders.
 """
 from dataclasses import dataclass
-import hashlib
-import itertools
 from pathlib import Path
+import textwrap
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.scale import SymmetricalLogTransform
-from scipy.stats import kruskal, mannwhitneyu, rankdata, theilslopes
+from scipy.stats import spearmanr, theilslopes
+
+from .stats import pairwise
 
 VARIABLES = {
     "initial_PI": "Initial PI (ADU/pixel)",
@@ -55,8 +59,12 @@ DEFAULTS = dict(
     log_linear_zone=None,        # {variable: half-width of the linear part of a log axis}
     bins=22, normalize_histograms=True,
     marginal_style="lanes",      # "lanes": one row (top) / column (side) per condition; "overlay": all on one axis
-    strain_summary=True,         # table under each panel: n, median (mean) per condition and between-condition tests
-    exclude_outliers=True, outlier_fence=3.0,
+    strain_summary=True,         # table under each panel: n, median (mean) per condition
+    comparisons=(),              # planned pairs of conditions, e.g. [("A", "B")]; none: descriptive only
+    test_unit="biological_replicate",            # or "field", which also needs allow_field_inference=True
+    allow_field_inference=False, # True: you confirm that fields are independent, exchangeable units
+    min_units=3,                 # units needed per condition; 3 vs 3 can never give p < 0.10, 4 vs 4 gives 0.029
+    exclude_outliers=False, outlier_fence=3.0,
     include_non_dividers=False,
     trend_lines=True,
     no_yfp=(),                   # conditions without a YFP signal; left out of YFP figures
@@ -135,22 +143,21 @@ def load(result_dir, rate_window_min=30, relative_rate_min_PI=20, condition_name
 
 # ============================================================ statistics
 
-def _permutation_rho(x, y, seed):
-    a, b = rankdata(x).astype(float), rankdata(y).astype(float)
-    a -= a.mean(); b -= b.mean()
-    den = np.linalg.norm(a) * np.linalg.norm(b)
-    if len(x) < 3 or den == 0:
-        return np.nan, np.nan
-    rho, observed, n = float(a @ b / den), abs(a @ b), len(a)
-    if n <= 8:
-        perms = np.array(list(itertools.permutations(range(n))))
-        return rho, float(np.mean(np.abs(b[perms] @ a) >= observed - 1e-12))
-    rng, extreme, total = np.random.default_rng(seed), 0, 0
-    for start in range(0, 19999, 5000):
-        size = min(5000, 19999 - start)
-        perms = rng.permuted(np.broadcast_to(b, (size, n)), axis=1)
-        extreme += np.count_nonzero(np.abs(perms @ a) >= observed - 1e-12); total += size
-    return rho, (extreme + 1) / (total + 1)
+OUTCOMES = {"division": "divided", "no_division": "no division", "lost": "lost", "exclude": "excluded"}
+
+
+def _outcomes(founders, condition):
+    """Founders per outcome in one condition; every founder is counted exactly once."""
+    decisions = founders[founders.condition == condition].decision
+    counts = {name: int((decisions == key).sum()) for key, name in OUTCOMES.items()}
+    counts["other"] = len(decisions) - sum(counts.values())
+    return counts
+
+
+def _rho(x, y):
+    if len(x) < 3 or x.nunique() < 2 or y.nunique() < 2:
+        return np.nan
+    return float(spearmanr(x, y).statistic)
 
 
 def _outlier_mask(values, variable, fence):
@@ -187,25 +194,21 @@ def _select(f, condition, x, y, s):
 
 
 def statistics(data, figure, *settings, **overrides):
-    """Spearman rho per condition (two-sided permutation p, Holm across the figure) and Theil-Sen fit."""
+    """Per condition: Spearman rho, Theil-Sen fit and founders per outcome. Descriptive, without p values."""
     s = _settings(settings, overrides)
     x, y = FIGURES[figure]
     rows, removed = [], []
     for condition in _conditions(data, s, figure):
         used, extra, out = _select(data.founders, condition, x, y, s)
         removed.extend(out.id.tolist())
-        seed = int(hashlib.sha256(f"{figure}/{condition}".encode()).hexdigest()[:8], 16)
-        rho, p = _permutation_rho(used[x].to_numpy(), used[y].to_numpy(), seed)
         fit = theilslopes(used[y], used[x]) if len(used) >= 3 and used[x].nunique() > 1 else None
         rows.append({"figure": figure, "condition": condition, "n": len(used), "n_not_shown_in_stats": len(extra),
-                     "n_outliers_removed": len(out), "spearman_rho": rho, "p": p,
+                     "n_outliers_removed": len(out),
+                     **{"n_" + k.replace(" ", "_"): v for k, v in _outcomes(data.founders, condition).items()},
+                     "spearman_rho": _rho(used[x], used[y]),
                      "theil_sen_slope": fit.slope if fit else np.nan,
                      "theil_sen_intercept": fit.intercept if fit else np.nan})
-    valid, prev = sorted([r for r in rows if np.isfinite(r["p"])], key=lambda r: r["p"]), 0
-    for i, r in enumerate(valid):
-        prev = max(prev, min(1, r["p"] * (len(valid) - i))); r["p_holm"] = prev
     table = pd.DataFrame(rows)
-    table["p_holm"] = [r.get("p_holm", np.nan) for r in rows]
     table.attrs["removed_ids"] = removed  # plain list: pandas compares attrs when combining tables
     return table
 
@@ -319,98 +322,116 @@ def _lanes(ax, samples, bins, colors, horizontal, normalize):
     (ax.set_xticks if horizontal else ax.set_yticks)([])
 
 
-def _holm(ps):
-    order, out, prev = np.argsort(ps), np.empty(len(ps)), 0.0
-    for i, k in enumerate(order):
-        prev = max(prev, min(1.0, ps[k] * (len(ps) - i))); out[k] = prev
-    return out
+def _comparisons(data, figure, s):
+    """Unit-level tests of the requested pairs for both variables of a figure, with a reason where untested.
 
-
-def _between(samples):
-    """Kruskal-Wallis across >2 conditions, and two-sided Mann-Whitney per pair with Holm correction."""
-    samples = [(c, np.asarray(v, float)) for c, v in samples if len(v) >= 3]
-    names = [c for c, _ in samples]
-    kw = kruskal(*[v for _, v in samples]).pvalue if len(samples) > 2 else np.nan
-    pairs = list(itertools.combinations(range(len(samples)), 2))
-    ps = np.array([mannwhitneyu(samples[a][1], samples[b][1]).pvalue for a, b in pairs])
-    holm = _holm(ps) if len(ps) else ps
-    return kw, [(names[a], names[b], p, h) for (a, b), p, h in zip(pairs, ps, holm)]
+    Holm correction covers all pairs and both variables of the figure."""
+    pairs = [tuple(pair) for pair in s["comparisons"]]
+    known = set(data.founders.condition)
+    for pair in pairs:
+        if len(pair) != 2 or pair[0] == pair[1] or not set(pair) <= known:
+            raise ValueError(f"comparisons needs pairs of two different conditions from {sorted(known)}, not {pair}")
+    pairs = list({frozenset(pair): pair for pair in pairs}.values())  # A repeated pair is one test.
+    shown = _conditions(data, s, figure)
+    testable = [pair for pair in pairs if set(pair) <= set(shown)]
+    unit = s["test_unit"]
+    used = pd.concat([_select(data.founders, c, *FIGURES[figure], s)[0] for c in shown] or [data.founders.iloc[:0]])
+    if unit not in used:
+        used = used.assign(**{unit: np.nan})
+    values = pd.concat([used.assign(metric=v, value=used[v])[["condition", "metric", "value", unit]]
+                        for v in FIGURES[figure]])
+    rows = pairwise(values, testable, unit, s["allow_field_inference"], s["min_units"])
+    tested = {(row["metric"], row["condition_1"], row["condition_2"]) for row in rows}
+    for variable in FIGURES[figure]:
+        for a, b in pairs:
+            if (variable, a, b) not in tested:
+                rows.append({"metric": variable, "condition_1": a, "condition_2": b, "unit": unit, "p_raw": None,
+                             "p_holm": None, "status": "no_plotted_founders"})
+    reasons = {
+        "ok": "",
+        "field_exchangeability_not_confirmed": "fields are not confirmed as independent units (allow_field_inference)",
+        "missing_biological_replicate": "some founders have no biological replicate ID",
+        "paired_design_requires_another_test": f"the same {unit.replace('_', ' ')} is in both conditions; "
+                                               "this needs a paired test",
+        "too_many_exact_allocations_use_a_test_adapter": "too many units for the exact test",
+        "no_plotted_founders": "a condition has no founders in this figure",
+    }
+    for row in rows:
+        units = f"{row.get('n_units_1')} vs {row.get('n_units_2')} units"
+        row["reason"] = reasons.get(row["status"], f"{units}, fewer than min_units={s['min_units']}")
+    return rows
 
 
 def strain_differences(data, figure, *settings, **overrides):
-    """Per panel and variable: n, median and mean per condition, and between-condition tests.
+    """Per panel and variable: n, median and mean per condition, then the requested unit-level tests.
 
-    Uses the founders a figure shows as filled markers (outliers removed). Pairwise p values are
-    Holm-corrected within one panel and variable; Kruskal-Wallis is reported for panels of 3+ conditions."""
+    Uses the founders a figure shows as filled markers. A test is listed for every panel that shows one of
+    its conditions. ``kind`` is "summary" or "unit-level test"; ``reason`` says why a pair was not tested."""
     s = _settings(settings, overrides)
     keep = set(_conditions(data, s, figure))
+    tests = _comparisons(data, figure, s)
     rows = []
     for group in _panels(data, s):
         group = [c for c in group if c in keep]
         used = {c: _select(data.founders, c, *FIGURES[figure], s)[0] for c in group}
         for var in FIGURES[figure]:
-            samples = [(c, used[c][var].dropna().to_numpy()) for c in group]
-            kw, pairs = _between(samples) if len(group) > 1 else (np.nan, [])
-            for c, v in samples:
-                rows.append({"figure": figure, "panel": " + ".join(group), "variable": var, "kind": "summary",
-                             "condition": c, "n": len(v), "median": np.median(v) if len(v) else np.nan,
-                             "mean": np.mean(v) if len(v) else np.nan, "p": np.nan, "p_holm": np.nan})
-            if np.isfinite(kw):
-                rows.append({"figure": figure, "panel": " + ".join(group), "variable": var, "kind": "Kruskal-Wallis",
-                             "condition": "all", "p": kw, "p_holm": np.nan})
-            for a, b, p, h in pairs:
-                rows.append({"figure": figure, "panel": " + ".join(group), "variable": var, "kind": "Mann-Whitney",
-                             "condition": f"{a} vs {b}", "p": p, "p_holm": h})
-    return pd.DataFrame(rows)
+            shared = {"figure": figure, "panel": " + ".join(group), "variable": var}
+            for c in group:
+                v = used[c][var].dropna().to_numpy()
+                rows.append({**shared, "kind": "summary", "condition": c, "n": len(v),
+                             "median": np.median(v) if len(v) else np.nan, "mean": np.mean(v) if len(v) else np.nan})
+            for t in tests:
+                if t["metric"] == var and {t["condition_1"], t["condition_2"]} & set(group):
+                    rows.append({**shared, "kind": "unit-level test",
+                                 "condition": f"{t['condition_1']} vs {t['condition_2']}", "unit": t["unit"],
+                                 "n_units_1": t.get("n_units_1"), "n_units_2": t.get("n_units_2"),
+                                 "p": t["p_raw"], "p_holm": t["p_holm"], "status": t["status"], "reason": t["reason"]})
+    columns = ["figure", "panel", "variable", "kind", "condition", "n", "median", "mean", "unit", "n_units_1",
+               "n_units_2", "p", "p_holm", "status", "reason"]
+    table = pd.DataFrame(rows, columns=columns)
+    numeric = ["n", "median", "mean", "n_units_1", "n_units_2", "p", "p_holm"]
+    table[numeric] = table[numeric].astype(float)
+    return table
 
 
 def _fmt(v):
     return "–" if not np.isfinite(v) else f"{v:.3g}" if abs(v) < 1000 else f"{v:.0f}"
 
 
-def _p(p):
-    stars = "***" if p < .001 else "**" if p < .01 else "*" if p < .05 else "ns"
-    return f"{p:.1g} {stars}" if p >= 1e-99 else f"<1e-99 {stars}"
-
-
-def _summary_text(table, x, y, group):
-    """Monospace block: per-condition n / median (mean), then the between-condition tests."""
-    if table.empty:
-        return ""
-    t = table[table.kind == "summary"]
+def _summary_text(table, founders, x, y, group, medians=True):
+    """Monospace block: median (mean) per condition, founders per outcome, then the requested tests."""
     w = max(len(c) for c in group) + 2
-    head = f"{'':{w}}{'n':>5}   {'median (mean)':<24}{'median (mean)'}"
-    sub = f"{'':{w}}{'':>5}   {VARIABLES[x].split(' (')[0]:<24}{VARIABLES[y].split(' (')[0]}"
-    lines = [sub, head]
+    lines = []
+    if medians:
+        t = table[table.kind == "summary"]
+        lines += [f"{'':{w}}{'':>5}   {VARIABLES[x].split(' (')[0]:<24}{VARIABLES[y].split(' (')[0]}",
+                  f"{'':{w}}{'n':>5}   {'median (mean)':<24}{'median (mean)'}"]
+        for c in group:
+            rx = t[(t.condition == c) & (t.variable == x)].iloc[0]
+            ry = t[(t.condition == c) & (t.variable == y)].iloc[0]
+            lines.append(f"{c:{w}}{int(ry.n):>5}   {_fmt(rx['median']) + ' (' + _fmt(rx['mean']) + ')':<24}"
+                         f"{_fmt(ry['median'])} ({_fmt(ry['mean'])})")
+    lines.append("All founders by outcome:")
     for c in group:
-        rx, ry = t[(t.condition == c) & (t.variable == x)], t[(t.condition == c) & (t.variable == y)]
-        if rx.empty:
-            continue
-        rx, ry = rx.iloc[0], ry.iloc[0]
-        lines.append(f"{c:{w}}{int(ry.n):>5}   {_fmt(rx['median']) + ' (' + _fmt(rx['mean']) + ')':<24}"
-                     f"{_fmt(ry['median'])} ({_fmt(ry['mean'])})")
-    if len(group) > 1:
-        lines.append("Between strains (Mann-Whitney, Holm-corrected" + (", Kruskal-Wallis across all):" if len(group) > 2 else "):"))
-        for var in (x, y):
-            tv = table[table.variable == var]
-            kw = tv[tv.kind == "Kruskal-Wallis"]
-            pairs = [f"{r.condition.replace(' vs ', '–')} {_p(r.p_holm)}" for r in tv[tv.kind == "Mann-Whitney"].itertuples()]
-            name = VARIABLES[var].split(" (")[0]
-            first = f"  {name}: " + (f"KW p {_p(kw.p.iloc[0])}; " if len(kw) else "")
-            chunks, line = [], first
-            for pr in pairs:
-                if len(line) + len(pr) > 96:
-                    chunks.append(line.rstrip("; ")); line = "    "
-                line += pr + "; "
-            chunks.append(line.rstrip("; "))
-            lines.extend(chunks)
+        counts = _outcomes(founders, c)
+        lines.append(f"{c:{w}}" + ", ".join(f"{n} {name}" for name, n in counts.items() if n or name != "other"))
+    tests = table[table.kind == "unit-level test"]
+    if tests.empty:
+        return "\n".join(lines + ["Descriptive only: no comparison requested for this panel"])
+    if (tests.status == "ok").any():
+        lines.append(f"Exact rank test on {tests.unit.iloc[0].replace('_', ' ')} medians, Holm-corrected:")
+    for t in tests.itertuples():
+        name = f"{VARIABLES[t.variable].split(' (')[0]}, {t.condition}: "
+        result = (f"p = {t.p:.3g}, Holm p = {t.p_holm:.3g}, n = {t.n_units_1:.0f} vs {t.n_units_2:.0f}"
+                  if t.status == "ok" else f"Descriptive only: {t.reason}")
+        lines += textwrap.wrap(name + result, 96, initial_indent="  ", subsequent_indent="    ")
     return "\n".join(lines)
 
 
 def _panel_axes(fig, spec, normalize, s=None, n_lanes=1, summary_lines=0, legend_rows=1):
     lanes = (s or {}).get("marginal_style", "overlay") == "lanes" and n_lanes > 1
     top_h, side_w = (min(1 + .32 * n_lanes, 2.2), min(.9 + .25 * n_lanes, 1.9)) if lanes else (1, 1)
-    sub = spec.subgridspec(5, 2, height_ratios=[.25 + .4 * legend_rows, top_h, 4.2, .55 if summary_lines else .01,
+    sub = spec.subgridspec(5, 2, height_ratios=[.35 + .48 * legend_rows, top_h, 4.2, .55 if summary_lines else .01,
                                                 .14 * summary_lines + .01],
                            width_ratios=[4.2, side_w], hspace=.05, wspace=.04)
     leg = fig.add_subplot(sub[0, :]); leg.axis("off")
@@ -443,8 +464,11 @@ def _finish(fig, s):
 def plot(data, figure, *settings, **overrides):
     """Draw one figure (a key of FIGURES): one panel per group of conditions, marginal histograms.
 
-    Returns the statistics table; ``table.attrs["removed_ids"]`` lists founders dropped as outliers
-    (``removed_outliers`` turns several tables into one founder table)."""
+    The text under each panel always counts all founders by outcome, because a lag plot shows only dividers.
+
+    Returns the statistics table (``strain_differences`` returns the summaries and requested tests);
+    ``table.attrs["removed_ids"]`` lists founders dropped as outliers (``removed_outliers`` turns several
+    tables into one founder table)."""
     s = _settings(settings, overrides)
     x, y = FIGURES[figure]
     zone = {**LINEAR_ZONE, **(s["log_linear_zone"] or {})}
@@ -465,8 +489,8 @@ def plot(data, figure, *settings, **overrides):
     if lag and not isinstance(s["y_limits"], (tuple, list)):
         ylim = {i: (min(0, lo) if s["y_scale"] == "linear" else lo, hi) for i, (lo, hi) in ylim.items()}
 
-    diffs = strain_differences(data, figure, s) if s["strain_summary"] else pd.DataFrame()
-    texts = {i: _summary_text(diffs[diffs.panel == " + ".join(g)] if len(diffs) else diffs, x, y, g)
+    diffs = strain_differences(data, figure, s)
+    texts = {i: _summary_text(diffs[diffs.panel == " + ".join(g)], data.founders, x, y, g, s["strain_summary"])
              for i, g in enumerate(panels)}
     n_text = max([t.count("\n") + 1 if t else 0 for t in texts.values()])
     cols = min(s["columns"], len(panels)); rows = -(-len(panels) // cols)
@@ -511,8 +535,7 @@ def plot(data, figure, *settings, **overrides):
             else:
                 _hist(top, np.clip(np.r_[used[x], extra[x]], x0, x1), xb, color, False, s["normalize_histograms"])
                 _hist(side, np.clip(used[y], y0, y1), yb, color, True, s["normalize_histograms"])
-            stat = (f"ρ {r.spearman_rho:+.2f}, p {r.p:.2g} (Holm {r.p_holm:.2g})" if np.isfinite(r.p)
-                    else "too few for a test")
+            stat = f"ρ {r.spearman_rho:+.2f} (descriptive)" if np.isfinite(r.spearman_rho) else "ρ undefined"
             what = f"{r.n} divided" if lag else f"{r.n} founders"
             if len(extra):
                 what += f", {len(extra)} {'no division' if lag else 'non-dividers'} (hollow)"
