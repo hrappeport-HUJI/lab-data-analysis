@@ -6,6 +6,7 @@ import math
 from functools import lru_cache
 from pathlib import Path
 
+from ..engine.contract import EVENT_FIELDS, FRAME_FIELDS, has_event_fields
 from ._format import natural_key
 
 OUTCOME_MAP = {
@@ -79,6 +80,16 @@ CSV_METRIC_SPECS = {
     "f0_refractility0": {"label": "Initial refractility", "short": "refractility", "scale": "linear"},
     "f0_baseline_yfp_net": {"label": "Initial YFP (net ADU)", "short": "initial YFP", "scale": "log", "zone": 100},
     "f0_doublet_score": {"label": "Doublet score", "short": "doublet score", "scale": "linear"},
+    "first_kink_frame": {"label": "First kink (K) frame", "short": "K frame", "scale": "linear"},
+    "visible_septum_frame": {"label": "Visible septum (S) frame", "short": "S frame", "scale": "linear"},
+    "physical_separation_frame": {"label": "Physical separation (P) frame", "short": "P frame", "scale": "linear"},
+    "confirmation_frame": {"label": "Confirmation frame", "short": "confirmation", "scale": "linear"},
+    "raw_division_frame": {"label": "Automatic division frame", "short": "auto division", "scale": "linear"},
+    "filament_onset_frame": {"label": "Filament onset frame", "short": "onset frame", "scale": "linear"},
+    "control_median_division_length_px": {
+        "label": "Control median division length (px)", "short": "control median", "scale": "linear",
+    },
+    "rel_cutoff_2x": {"label": "Twice control median (px)", "short": "2× cutoff", "scale": "linear"},
     "max_length_px": {"label": "Max cell length (px)", "short": "max length", "scale": "linear"},
     "filament_duration_h": {"label": "Filament duration (h)", "short": "filament duration", "scale": "linear"},
     "elongation_rate_per_h": {"label": "Elongation rate (/h)", "short": "elongation rate", "scale": "linear"},
@@ -89,7 +100,15 @@ CSV_METRIC_SPECS = {
     "frames_long": {"label": "Frames above filament length", "short": "frames long", "scale": "linear"},
 }
 
+# Frame indices and categories come from the active cache. Keep legacy length CSV enrichment.
+EVENT_CATEGORIES = {
+    "fixed_band": ("Length band (px)", ("100-179", "180-299", "300-400")),
+    "morphology": ("Morphology", ("continuous", "constricted", "chain", "branched")),
+    "relative_2x_control": ("Sustained 2× control", ("yes", "no")),
+}
+
 CSV_SKIP_COLUMNS = {
+    *(key for key in EVENT_FIELDS if key != "max_length_px"),
     "founder_id", "id", "pos", "position", "field", "condition", "strain", "label",
     "decision", "outcome", "event_frame", "lower_frame", "upper_frame",
     "last_identity_frame", "last_single_frame", "last_valid_frame", "division_frame",
@@ -147,7 +166,9 @@ def _time_at(times, frame):
 def record_outcome(rec):
     decision = str(rec.get("decision") or "").strip()
     pi_status = str(rec.get("pi_status") or "").strip()
-    if decision in {"not_grown", "no_division"} and pi_status == "probably_dead":
+    # Older presets fold PI into fate. Unified records expose PI independently.
+    if (not has_event_fields(rec) and decision in {"not_grown", "no_division"}
+            and pi_status == "probably_dead"):
         return "probably dead (PI)"
     return OUTCOME_MAP.get(decision, decision or "unknown")
 
@@ -251,7 +272,9 @@ def _metric_enrichment(path, tracking_by_pos):
         if row is not None:
             for col in columns:
                 text = (row.get(col) or "").strip()
-                if col in values or not text or text.lower() in {"nan", "none", "null"}:
+                if col in values or (col in EVENT_FIELDS and col in rec):
+                    continue
+                if not text or text.lower() in {"nan", "none", "null"}:
                     continue
                 num = _finite_float(text)
                 if num is not None:
@@ -283,7 +306,7 @@ def _raw_record_view(rec):
     raw = dict(rec)
     raw["decision"] = rec["raw_decision"]
     if "raw_division_frame" in rec:
-        raw["division_frame"] = rec["raw_division_frame"]
+        raw["division_frame"] = rec["raw_division_frame"] if raw["decision"] in {"divided", "division"} else None
     if "raw_last_single_frame" in rec:
         raw["last_single_frame"] = rec["raw_last_single_frame"]
     if "raw_last_valid_frame" in rec:
@@ -513,7 +536,8 @@ def build_explorer_bundle(
                 "pi_last": _round_num(pi_last),
                 "pi_ratio": _round_num(pi_ratio),
                 "pi_delta": _round_num(pi_delta),
-                "division_frame": float(div_frame) if div_frame is not None else None,
+                **{key: active.get(key) for key in EVENT_CATEGORIES},
+                "division_frame": div_frame if outcome == "division" else None,
                 "event_frame": float(ev_frame) if ev_frame is not None else None,
                 "last_valid_frame": float(last_valid) if last_valid is not None else None,
                 "x_px": _round_num(_finite_float(rec.get("x"))),
@@ -531,7 +555,10 @@ def build_explorer_bundle(
                 if isinstance(value, str):
                     row.setdefault("_csv_str", {})[col] = value
                 else:
-                    row[col] = _round_num(value)
+                    if col in FRAME_FIELDS:
+                        row[col] = _int_or_none(value)
+                    else:
+                        row[col] = value if col in EVENT_FIELDS else _round_num(value)
             rows.append(row)
 
     rmeta = review_meta or {}
@@ -650,6 +677,20 @@ def build_explorer_bundle(
         }
 
     extra_cat_filters = []
+    for key, (label, preferred) in EVENT_CATEGORIES.items():
+        values = [r.get(key) for r in rows]
+        if not any(v is not None for v in values):
+            continue
+        if key == "relative_2x_control":
+            values = [None if v is None else "yes" if v else "no" for v in values]
+        order = _order_values(values, preferred)
+        if None in values:
+            order.append("Unknown")
+        columns[key] = {
+            "kind": "category", "label": label, "short": label, "order": order,
+            "colors": {v: STRAIN_PALETTE[i % len(STRAIN_PALETTE)] for i, v in enumerate(order)},
+        }
+        extra_cat_filters.append(key)
     for col in extra_pos_cols:
         if col in columns:
             continue
@@ -894,6 +935,8 @@ def build_explorer_bundle(
 
     # Pack columnar arrays
     data_keys = list(columns.keys()) + ["_label", "_pos", "_record_index", "_founder_id", "_event_frame"]
+    if any(map(has_event_fields, all_records)):
+        data_keys.extend(key for key in EVENT_FIELDS if key not in columns)
     data = {k: [r.get(k) for r in rows] for k in data_keys}
     ids = [r["id"] for r in rows]
 
@@ -966,6 +1009,7 @@ def export_founders_csv(
         "founder_type",
         "is_doublet",
         "division_frame",
+        *(key for key in EVENT_FIELDS if key != "division_frame"),
         "last_single_frame",
         "last_valid_frame",
         "event_frame",
@@ -1089,7 +1133,8 @@ def export_founders_csv(
                 "changed_by_review": "yes" if changed else "no",
                 "founder_type": _founder_type(active, fate),
                 "is_doublet": "yes" if active.get("is_doublet") else "no",
-                "division_frame": div_frame if div_frame is not None else "",
+                **{key: active.get(key) for key in EVENT_FIELDS if key in active},
+                "division_frame": div_frame if fate == "division" and div_frame is not None else "",
                 "last_single_frame": last_single if last_single is not None else "",
                 "last_valid_frame": last_valid if last_valid is not None else "",
                 "event_frame": ev_frame if ev_frame is not None else "",
