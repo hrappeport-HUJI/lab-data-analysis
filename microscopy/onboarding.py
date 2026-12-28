@@ -1071,7 +1071,6 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                             placements,
                             (H, W),
                             phase_image=ph_f,
-                            bg_median=bg_f,
                             dark_ratio_max=tcfg.dark_ratio_max,
                             min_cell_area_px=tcfg.min_cell_area_px,
                         )

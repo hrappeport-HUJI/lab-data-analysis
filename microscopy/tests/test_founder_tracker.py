@@ -20,6 +20,7 @@ from microscopy.founder_tracker import (
     compute_focus_score,
     compute_notch_ratio,
     estimate_frame_shift,
+    fast_bg_median,
     filter_phase_dark_labels,
     group_frame0_founders,
     measure_footprint_channels,
@@ -86,10 +87,39 @@ def test_phase_dark_filter_removes_ripples_keeps_dark_cells():
     ph[20:30, 80:100] = 1800.0  # ratio 0.90
     ph[20:24, 80:88] = 600.0  # minority dark artifact pulling mean down to ~0.80
 
-    filtered = filter_phase_dark_labels(lbl, ph, dark_ratio_max=0.85)
+    with pytest.warns(RuntimeWarning, match="dropped 2/3 labels"):
+        filtered = filter_phase_dark_labels(lbl, ph, dark_ratio_max=0.85)
     assert (filtered == 1).sum() == (lbl == 1).sum()
     assert (filtered == 2).sum() == 0
     assert (filtered == 3).sum() == 0
+
+
+def test_dense_phase_filter_uses_unlabelled_background_through_tracking():
+    labels = np.zeros((100, 120), dtype=np.int32)
+    for i in range(4):
+        labels[12:87, 4 + i * 30:26 + i * 30] = i + 1
+    assert np.count_nonzero(labels) / labels.size == 0.55
+    phase = np.where(labels, 1000, 2000).astype(np.uint16)
+    assert fast_bg_median(phase) == 1000
+    assert fast_bg_median(phase, labels=labels) == 2000
+    np.testing.assert_array_equal(filter_phase_dark_labels(labels, phase), labels)
+    tracker = FieldTracker(labels, {"F1": 1}, phase0=phase)
+    tracker.step(1, labels, phase_image=phase, shift_override=(0, 0))
+    result = tracker.finish(recording_last_frame=1)["F1"]
+    assert result.decision == "no_division"
+    assert result.r_0 == result.r_last == -0.5
+
+
+def test_background_fallback_when_sampling_grid_misses_all_background():
+    labels = np.full((80, 80), 17, dtype=np.int32)
+    phase = np.full_like(labels, 1000)
+    labels[1::4] = 0
+    phase[1::4] = 2000
+    assert fast_bg_median(phase, labels=labels) == 2000
+    labels[:] = 17
+    assert fast_bg_median(phase, labels=labels) == 1000
+    with pytest.warns(RuntimeWarning, match="dropped 1/1 labels"):
+        filter_phase_dark_labels(labels, phase)
 
 
 def test_dividing_rod_with_ripple_suppression():
@@ -1053,13 +1083,14 @@ def test_onboarding_masks_dir_skips_merging_unless_cutoff_requested(tmp_path, mo
     pos = raw / "Pos0"
     pos.mkdir(parents=True)
     sharp = _make_bg((48, 48)).astype(np.uint16)
-    for idx in range(3):
-        tifffile.imwrite(pos / f"img_{idx:09d}_Phase_000.tif", sharp)
     masks = tmp_path / "masks"
     masks.mkdir()
     stack = np.zeros((3, 48, 48), np.int32)
     stack[:, 10:20, 10:20] = 1
     stack[:, 10:12, 20:22] = 2  # A 4 px fragment the user's segmentation kept on purpose.
+    sharp[stack[0] > 0] = 1000
+    for idx in range(3):
+        tifffile.imwrite(pos / f"img_{idx:09d}_Phase_000.tif", sharp)
     np.save(masks / "Pos0.npy", stack)
 
     cutoffs = []

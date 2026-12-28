@@ -35,7 +35,6 @@ from microscopy.founder_tracker import (
     FounderResult,
     TrackerConfig,
     merge_small_labels,
-    fast_bg_median,
     filter_phase_dark_labels,
 )
 from microscopy.gpu_lock import gpu_lock, gpu_lock_disabled
@@ -300,15 +299,10 @@ def unpack_mosaic_labels(
 ) -> np.ndarray:
     """Unpack mosaic label tiles back into a global ``(H, W)`` integer array.
 
-    If two active founders' padded ROIs overlap in global frame coordinates,
-    pixels inside the intersection are assigned to whichever tile has its
-    interior closer to the pixel (distance-to-edge priority), avoiding
-    truncating objects near an adjacent tile's margin.
+    Overlapping objects are resolved as a whole by mean distance to the tile edge.
 
     When ``phase_image`` is supplied, phase-darkness ripple filtering runs
-    per tile before copying into the full ``(H, W)`` array, which is
-    mathematically equivalent to whole-frame filtering while avoiding a full
-    ``H x W`` scan on sparse frames.
+    per tile using its unlabelled pixels unless a background estimate is supplied.
     """
     H, W = int(frame_shape[0]), int(frame_shape[1])
     out = np.zeros((H, W), dtype=np.int32)
@@ -329,8 +323,6 @@ def unpack_mosaic_labels(
             break
 
     best_margin = np.full((H, W), -1.0, dtype=np.float32) if has_overlap else None
-    if phase_image is not None and bg_median is None:
-        bg_median = fast_bg_median(phase_image)
     next_lbl = 1
 
     for pl in placements:
@@ -692,7 +684,7 @@ class FastOmniposeRunner:
             t_read0 = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            lo0, hi0, bg0 = normalize_frame_quantiles(ph0)
+            lo0, hi0, _ = normalize_frame_quantiles(ph0)
             norm0 = normalize_array(ph0, lo0, hi0)
             t_norm0 = time.perf_counter() - t0
 
@@ -701,7 +693,7 @@ class FastOmniposeRunner:
             )
 
             t0 = time.perf_counter()
-            l0 = filter_phase_dark_labels(raw_l0, ph0, bg_median=bg0, dark_ratio_max=self.cfg.dark_ratio_max)
+            l0 = filter_phase_dark_labels(raw_l0, ph0, dark_ratio_max=self.cfg.dark_ratio_max)
 
             if founders is None:
                 from skimage.measure import regionprops
@@ -817,7 +809,6 @@ class FastOmniposeRunner:
                     placements,
                     (H, W),
                     phase_image=ph_f,
-                    bg_median=bg_f,
                     dark_ratio_max=self.cfg.dark_ratio_max,
                     min_cell_area_px=self.cfg.min_cell_area_px,
                 )

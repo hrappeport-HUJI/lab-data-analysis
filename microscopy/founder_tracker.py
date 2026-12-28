@@ -45,6 +45,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 from typing import Any, Mapping, Sequence
+import warnings
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -298,7 +299,7 @@ def cell_sharpness(
     image = phase_image.astype(np.float32)
     smooth = ndi.gaussian_filter(image, 1.5)
     dy, dx = np.gradient(smooth)
-    occupied = (labels > 0) | (smooth < dark_ratio_max * fast_bg_median(image))
+    occupied = (labels > 0) | (smooth < dark_ratio_max * fast_bg_median(image, labels=labels))
     empty = ndi.maximum_filter(occupied.view(np.uint8), 31) == 0
     if np.count_nonzero(empty) < 500:
         return {}
@@ -387,12 +388,18 @@ def merge_small_labels(labels: np.ndarray, min_area_px: int, *, drop_isolated: b
     return originals[components]
 
 
-def fast_bg_median(image: np.ndarray, step: int = 4) -> float:
-    """Fast background median via regular strided subsampling."""
+def fast_bg_median(image: np.ndarray, step: int = 4, *, labels: np.ndarray | None = None) -> float:
+    """Sample unlabelled pixels, falling back to the frame median if none exist."""
     h, w = image.shape[:2]
-    if min(h, w) >= step * 16:
-        return float(np.median(image[::step, ::step]))
-    return float(np.median(image))
+    stride = step if min(h, w) >= step * 16 else 1
+    sample = image[::stride, ::stride]
+    if labels is not None:
+        background = sample[labels[::stride, ::stride] == 0]
+        if not background.size and stride > 1:
+            background = image[labels == 0]
+        if background.size:
+            return float(np.median(background))
+    return float(np.median(sample))
 
 
 def filter_phase_dark_labels(
@@ -421,7 +428,7 @@ def filter_phase_dark_labels(
     if max_lbl == 0:
         return labels.copy()
     if bg_median is None:
-        bg_median = fast_bg_median(phase_image)
+        bg_median = fast_bg_median(phase_image, labels=labels)
     if bg_median <= 0.0:
         return labels.copy()
 
@@ -448,6 +455,14 @@ def filter_phase_dark_labels(
             med_ratio = float(np.median(phase_image[box][labels[box] == int(lid)])) / bg_median
             keep[int(lid)] = med_ratio <= dark_ratio_max
 
+    total = int(np.count_nonzero(cnts[1:]))
+    dropped = total - int(np.count_nonzero(keep))
+    if dropped > total / 2:
+        warnings.warn(
+            f"Phase-dark filter dropped {dropped}/{total} labels (more than half). "
+            "Check the phase background and dark_ratio_max.",
+            RuntimeWarning, stacklevel=2,
+        )
     out = labels.copy()
     out[~keep[out]] = 0
     return out
@@ -655,7 +670,7 @@ def score_frame0_founder(
     length_z = (length_px - float(pop_stats["med_len"])) / float(pop_stats["mad_len"])
 
     if bg_phase0 is None:
-        bg_phase0 = fast_bg_median(phase0)
+        bg_phase0 = fast_bg_median(phase0, labels=labels0)
     r0, yfp_net, _, _ = measure_footprint_channels(
         sub_mask,
         phase0[y0:y1, x0:x1],
@@ -810,8 +825,7 @@ def group_frame0_founders(
     raw_ids = [lid for lid, bx in enumerate(raw_boxes, start=1) if bx is not None]
 
     if phase0 is not None and not dark_filter_applied:
-        bg_p0 = fast_bg_median(phase0)
-        l0 = filter_phase_dark_labels(labels0, phase0, bg_median=bg_p0, dark_ratio_max=dark_ratio_max)
+        l0 = filter_phase_dark_labels(labels0, phase0, dark_ratio_max=dark_ratio_max)
     else:
         l0 = labels0
 
@@ -1172,7 +1186,7 @@ class FieldTracker:
         self.last_usable_frame = 0
         self.defocused_after_last_use = False
 
-        bg_p0 = fast_bg_median(phase0) if phase0 is not None else None
+        bg_p0 = fast_bg_median(phase0, labels=labels0) if phase0 is not None else None
         if phase0 is not None and not dark_filter_applied:
             l0 = filter_phase_dark_labels(labels0, phase0, bg_median=bg_p0, dark_ratio_max=self.cfg.dark_ratio_max)
         else:
@@ -1183,7 +1197,7 @@ class FieldTracker:
         self.focus = FocusMonitor(self.cfg, phase0, l0)
 
         pop_stats = compute_frame0_population_stats(l0)
-        bg_pi0 = fast_bg_median(pi0) if pi0 is not None else None
+        bg_pi0 = fast_bg_median(pi0, labels=l0) if pi0 is not None else None
         self.states: dict[str, _FounderState] = {}
 
         for fid, seed_spec in founders.items():
@@ -1534,12 +1548,12 @@ class FieldTracker:
         if phase_image is not None:
             self.prev_phase_bin = _central_binned(phase_image, cfg.drift_bin)[0]
 
-        bg_p = fast_bg_median(phase_image) if phase_image is not None else None
-        bg_pi = fast_bg_median(pi_image) if pi_image is not None else None
+        bg_p = fast_bg_median(phase_image, labels=labels) if phase_image is not None else None
         if phase_image is not None and not dark_filter_applied:
             labs_f = filter_phase_dark_labels(labels, phase_image, bg_median=bg_p, dark_ratio_max=cfg.dark_ratio_max)
         else:
             labs_f = labels
+        bg_pi = fast_bg_median(pi_image, labels=labs_f) if pi_image is not None else None
 
         if phase_image is not None:
             self.focus.accept(labs_f, (self.cum_dy, self.cum_dx))
@@ -1964,7 +1978,7 @@ class FieldTracker:
             and st.r_last is not None
             and self.last_focus_ratio >= cfg.ghost_min_focus_ratio
         ):
-            bg_phase_val = bg_p if (bg_p is not None and bg_p > 0.0) else fast_bg_median(phase_image)
+            bg_phase_val = bg_p if (bg_p is not None and bg_p > 0.0) else fast_bg_median(phase_image, labels=labs_f)
             phase_roi = phase_image[y0:y1, x0:x1]
             r_post = (float(np.median(phase_roi[fm_roi])) - bg_phase_val) / max(bg_phase_val, 1e-6)
             delta_r = r_post - st.r_last
