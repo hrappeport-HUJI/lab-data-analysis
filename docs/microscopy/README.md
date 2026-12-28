@@ -35,6 +35,8 @@ Configuration is a JSON file. See the template from `inspect` and [configuration
 
 A pilot run can restrict fields. A subsequent full `run` creates a new immutable run and starts a separate review history. The pilot's reviews are preserved but **are not automatically transferred** to the new segmentation. Open a particular run with `serve --run-id RUN_ID`. Keep a reviewed run if only changing condition groups or requested analyses; those changes do not need new segmentation.
 
+For a standalone Position Viewer cache, keep `cache_manifest.json` with the cache when moving or copying it. The viewer and review report check the cache ID and tracking metadata against the fingerprint in `--reviews-db`. Use a separate database for each new run. **Open an older, unstamped database with its original cache first.** That first pairing records the fingerprint and preserves history. Earlier cache identity cannot be verified retroactively.
+
 ## Review workflow
 
 The founder list can be filtered by outcome or unreviewed status. Select a founder to see phase, an optional red fluorescence overlay, outlines, a timeline, and seven frames around the candidate event. Jump to the initial frame, event, or loss; play the recording; use arrow keys to step. Full-field view provides context.

@@ -20,6 +20,8 @@ import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
+from .events import first_observation_gap
+
 DEFAULTS = {
     "gap_frames": 2,
     "persist": [2, 3],  # >=2 cells in at least 2 of the 3 frames starting at the candidate
@@ -92,8 +94,9 @@ def _shift(array, dy, dx):
 class ColonyEvents:
     """Feed one field's usable frames in order: start(), then update()/skip(), then finish()."""
 
-    def __init__(self, parameters=None):
+    def __init__(self, parameters=None, *, expected_frame_step=1):
         self.p = {**DEFAULTS, **(parameters or {})}
+        self.expected_frame_step = expected_frame_step
         self.founders = {}
         self.frames = []
 
@@ -125,7 +128,7 @@ class ColonyEvents:
                 "missing": 0,
                 "last_seen": frame,
                 "last_area": node["area_px"],  # last observed area (dropouts and skipped frames keep it)
-                "gap": False,  # an unusable frame fell inside the observed window
+                "gap": bool(founder.get("delayed_start")),
                 "contact": None,
             }
 
@@ -220,10 +223,13 @@ class ColonyEvents:
                 f["areas"].append(sum(a for a, _ in shapes))
                 f["shapes"].append(shapes)
                 f["observations"].append(sorted({i for i in ids if i}))
+                if not f["observations"][-1] or frame - self.frames[-2] != self.expected_frame_step:
+                    f["gap"] = True
                 f["missing"] = 0
                 f["last_seen"] = frame
                 f["last_area"] = f["areas"][-1]
             else:
+                f["gap"] = True
                 f["counts"].append(0)
                 f["areas"].append(0)
                 f["shapes"].append([])
@@ -334,7 +340,14 @@ class ColonyEvents:
                 decision, reason = "lost", stop_reason
                 lower, upper = f["last_seen"], stop_frame
                 end = f["last_seen"]
-            elif f["last_seen"] >= recording_last_frame:
+            elif f["last_seen"] == recording_last_frame and f["gap"]:
+                decision, reason = "lost", "incomplete_window"
+                observed = {fr for fr, ids in zip(frames, f["observations"]) if ids}
+                lower, upper = first_observation_gap(frames, observed, self.expected_frame_step) or (
+                    frames[0], recording_last_frame
+                )
+                end = f["last_seen"]
+            elif f["last_seen"] == recording_last_frame:
                 decision, reason = "no_division", "recording_end"
                 lower = upper = end = recording_last_frame
             else:

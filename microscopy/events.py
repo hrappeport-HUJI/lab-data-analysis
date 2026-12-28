@@ -44,6 +44,20 @@ def quality_map(data):
     return result
 
 
+def first_observation_gap(frames, observed, step=1):
+    """Return the first unsupported interval, using only acquired frame numbers.
+
+    A missing acquisition and a missing accepted observation both break continuity.
+    Frames must be in acquisition order. Several objects may support a single frame.
+    """
+    previous = None
+    for frame in frames:
+        if frame not in observed or (previous is not None and frame - previous != step):
+            return (previous if previous is not None else frame, frame)
+        previous = frame
+    return None
+
+
 def summarize(project, data):
     byid = {n["id"]: n for n in data["observations"]}
     children = defaultdict(list)
@@ -114,11 +128,7 @@ def summarize(project, data):
             end = event["last_identity_frame"]
             reachable = {root, *(i for i in event["observation_ids"] if i in byid)}
             flags = list(event.get("flags", []))
-            has_gap = bool(event.get("contains_gap"))
-            if event["decision"] == "no_division" and (has_gap or founder["delayed_start"]):
-                # Same rule as linked tracks: absence of division needs the complete, continuous window.
-                event = {**event, "decision": "lost", "tracking_end_reason": "incomplete_window"}
-                reason = "incomplete_window"
+            has_gap = bool(event.get("contains_gap") or event.get("contains_defocus_pause") or late)
             if event["decision"] == "division":
                 division = (event["lower_frame"], event["upper_frame"])
         while current:
@@ -159,10 +169,7 @@ def summarize(project, data):
             if division
             else (
                 "no_division"
-                if end == last
-                and reason == "recording_end"
-                and not has_gap
-                and not founder["delayed_start"]
+                if end == last and reason == "recording_end"
                 else "lost"
             )
         )
@@ -172,6 +179,20 @@ def summarize(project, data):
             lower, upper = (
                 division if division else (end, next((f for f in frames if f > end), end))
             )
+        if decision == "no_division":
+            # Recheck even legacy cached events. A final mask alone does not prove
+            # continuous observation. Explicit human judgments are applied below.
+            observed = {
+                n["frame"] for n in (byid[oid] for oid in reachable)
+                if n["field"] == field and n["frame"] <= end
+                and usable.get((field, n["frame"], structure), True)
+                and run_usable.get((field, n["frame"], structure), True)
+            }
+            gap = first_observation_gap(frames, observed, data["config"].get("expected_frame_step", 1))
+            if gap or has_gap or founder["delayed_start"] or end != last or upper != last:
+                has_gap = True
+                decision, reason = "lost", "incomplete_window"
+                lower, upper = gap or (node["frame"], last)
         if data["config"].get("analysis_scope") == "baseline_only":
             decision = "not_assessed"
             reason = "baseline_only"

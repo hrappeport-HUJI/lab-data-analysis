@@ -363,6 +363,8 @@ def test_onboarding_freeform_position_map_and_presets(tmp_path):
         raw_dir, out_raw, position_map=csv_map, presets=["raw_viewer"], frame_interval_s=300.0
     )
     assert Path(m_raw["reviews_db"]).is_file()
+    with pytest.raises(ValueError, match="fingerprint"):
+        StandaloneReviewStore(m_raw["reviews_db"], cache_fingerprint="different")
     pos_json = json.loads((Path(m_raw["primary_cache_dir"]) / "positions.json").read_text(encoding="utf-8"))
     assert pos_json[1]["antibiotic"] == "ampicillin"
 
@@ -418,3 +420,59 @@ def test_onboarding_freeform_position_map_and_presets(tmp_path):
         assert m_custom["results"]["custom_test_preset"]["ok"] is True
     finally:
         PRESETS.pop("custom_test_preset", None)
+
+
+def test_review_fingerprint_is_immutable_and_legacy_history_survives(tmp_path):
+    path = tmp_path / "reviews.sqlite"
+    legacy = StandaloneReviewStore(path)
+    op = {"type": "set_event", "decision": "exclude", "note": "original review"}
+    legacy.save("1", "F1", op, 0)
+    # Existing databases have only the two review tables.
+    with legacy.connect() as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='cache_identity'").fetchone() is None
+    stamped = StandaloneReviewStore(path, cache_fingerprint="first")
+    assert stamped.snapshot() == legacy.snapshot()
+    again = StandaloneReviewStore(path, cache_fingerprint="first")
+    assert again.history() == legacy.history()
+    with pytest.raises(ValueError, match="fingerprint"):
+        StandaloneReviewStore(path, cache_fingerprint="second")
+    again.save("1", "F1", {"type": "clear_event"}, 1)
+    # Even with zero current reviews, the audit history still belongs to the first run.
+    with pytest.raises(ValueError, match="fingerprint"):
+        StandaloneReviewStore(path, cache_fingerprint="second")
+    assert StandaloneReviewStore(path, cache_fingerprint="first").revision() == 2
+
+
+@pytest.mark.parametrize("change", ["run", "manifest", "centroid", "regenerated"])
+def test_standalone_viewer_and_report_reject_reused_founder_ids(tmp_path, change):
+    import shutil
+    from microscopy.position_viewer.server import PositionDataset
+
+    original = _make_sample_cache(tmp_path / "original")
+    if change == "centroid":
+        (original / "cache_manifest.json").unlink()  # legacy cache without a generated ID
+    db = tmp_path / "reviews.sqlite"
+    viewer = PositionDataset([original], reviews_db=db, preload_ram=False)
+    try:
+        viewer.review_store.save("1", "F1", {"type": "set_event", "decision": "exclude"}, 0)
+    finally:
+        viewer.close()
+    # Moving a cache or rebuilding the optional anchors index does not change its identity.
+    copy = shutil.copytree(original, tmp_path / "copy")
+    write_anchors_index(copy / "1")
+    assert generate_cache_report([copy], db)[0]["summary"]["n_reviewed"] == 1
+    if change == "regenerated":
+        copy = _make_sample_cache(tmp_path / "rebuilt")
+    else:
+        path = copy / "1" / "tracking.json"
+        metadata = json.loads(path.read_bytes())
+        if change == "centroid":
+            metadata["records"][0]["x"] += 10
+        else:
+            metadata["run_id" if change == "run" else "manifest_digest"] = "changed"
+        path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="fingerprint"):
+        PositionDataset([copy], reviews_db=db, preload_ram=False)
+    with pytest.raises(ValueError, match="fingerprint"):
+        generate_cache_report([copy], db)
+    assert generate_cache_report([original], db)[0]["summary"]["n_reviewed"] == 1

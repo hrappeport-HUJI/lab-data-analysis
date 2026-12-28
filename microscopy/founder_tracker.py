@@ -28,8 +28,8 @@ colony-wide object graphs. Key mechanisms:
    - ``no_division``: intact single-cell (or paired doublet) lineage followed to
      the end of the recording, annotated with ``growth_ratio``,
      ``elongation_ratio``, and observational ``pi_status``.
-   - ``lost``: ``contact``, ``engulfed``, ``edge``, ``missing``, or
-     ``defocus_truncated``.
+   - ``lost``: ``contact``, ``engulfed``, ``edge``, ``missing``,
+     ``incomplete_window``, or ``defocus_truncated``.
    - ``ghost_lysis`` (opt-in via ``enable_ghost_lysis=True``): abrupt
      phase-neutral/bright transition on loss with empty surroundings.
 6. **Frame-0 founder grouping, paired doublets & debris scoring**:
@@ -53,6 +53,7 @@ from skimage.measure import label as connected_labels, regionprops
 from skimage.registration import phase_cross_correlation
 
 from microscopy.colony import _solidity
+from microscopy.events import first_observation_gap
 
 
 @dataclass
@@ -1176,8 +1177,12 @@ class FieldTracker:
         yfp0: np.ndarray | None = None,
         dark_filter_applied: bool = False,
         cfg: TrackerConfig | None = None,
+        *,
+        expected_frame_step: int = 1,
     ) -> None:
         self.cfg = cfg or TrackerConfig()
+        self.expected_frame_step = expected_frame_step
+        self.frames = [0]
         self.H, self.W = labels0.shape[:2]
         self.cum_dy = 0.0
         self.cum_dx = 0.0
@@ -1512,12 +1517,14 @@ class FieldTracker:
     def pause_defocused(self, frame_idx: int, *, record_defocus: bool = True) -> None:
         """Pause all active founders on a defocused frame without incrementing ``missing``."""
         self.last_frame = max(self.last_frame, frame_idx)
+        self.frames.append(frame_idx)
         if record_defocus and frame_idx not in self.defocused_frames:
             self.defocused_frames.append(frame_idx)
         self.defocused_after_last_use = True
         for st in self.states.values():
             if st.active:
                 st.contains_defocus_pause = True
+                st.contains_gap = True
 
     def step(
         self,
@@ -1541,6 +1548,7 @@ class FieldTracker:
             self.pause_defocused(frame_idx, record_defocus=not is_focused)
             return {}
 
+        self.frames.append(frame_idx)
         self.defocused_after_last_use = False
         self.cum_dy += dy
         self.cum_dx += dx
@@ -2037,15 +2045,23 @@ class FieldTracker:
                 results[fid] = st.result
                 continue
             if self.defocused_after_last_use or st.last_seen < self.last_usable_frame:
-                miss_start = st.first_missing if st.first_missing is not None else min(recording_last_frame, st.last_seen + 1)
+                miss_start = st.first_missing if st.first_missing is not None else next(
+                    (f for f in self.frames if f > st.last_seen), recording_last_frame
+                )
                 reason = "defocus_truncated" if self.defocused_after_last_use and st.first_missing is None else "missing"
                 results[fid] = self._finalize(st, "lost", miss_start, st.last_seen, miss_start, reason)
-            elif st.last_seen >= recording_last_frame or st.last_seen >= self.last_usable_frame:
+            elif st.last_seen != recording_last_frame:
+                st.contains_gap = True
+                results[fid] = self._finalize(
+                    st, "lost", recording_last_frame, st.last_seen, recording_last_frame, "incomplete_window"
+                )
+            elif gap := first_observation_gap(self.frames, st.frame_labels, self.expected_frame_step):
+                st.contains_gap = True
+                results[fid] = self._finalize(st, "lost", gap[1], *gap, "incomplete_window")
+            else:
                 results[fid] = self._finalize(
                     st, "no_division", None, recording_last_frame, recording_last_frame, "recording_end"
                 )
-            else:
-                results[fid] = self._finalize(st, "lost", st.last_seen, st.last_seen, st.last_seen, "missing")
         return results
 
 
@@ -2151,6 +2167,7 @@ class FounderV2Events:
         self.project_root = str(project_root)
         self.field = field
         self.structure_channel = cfg["structure_channel"]
+        self.expected_frame_step = int(cfg.get("expected_frame_step", 1))
         fluor = list(cfg.get("fluorescence_channels", []))
         self.pi_channel = pick_pi_channel(fluor, p.get("pi_channel"))
         yfp = p.get("yfp_channel")
@@ -2161,6 +2178,7 @@ class FounderV2Events:
         self.tracker: FieldTracker | None = None
         self.baseline = 0
         self.founder_obs: dict[str, str] = {}
+        self.delayed: set[str] = set()
         self.node_index: dict[tuple[int, int], str] = {}
 
     def _read_optional(self, frame: int, channel: str | None) -> np.ndarray | None:
@@ -2186,6 +2204,8 @@ class FounderV2Events:
             fid = f["id"]
             oid = f["observation_id"]
             self.founder_obs[fid] = oid
+            if f.get("delayed_start"):
+                self.delayed.add(fid)
             founders_map[fid] = int(node_by_id[oid]["label"])
 
         ph0 = self._read_optional(self.baseline, self.structure_channel)
@@ -2199,6 +2219,7 @@ class FounderV2Events:
             yfp0=yfp0,
             dark_filter_applied=self.dark_filter_applied,
             cfg=self.tcfg,
+            expected_frame_step=self.expected_frame_step,
         )
 
     def update(self, frame: int, labels: np.ndarray, current_nodes: Sequence[Mapping[str, Any]]) -> None:
@@ -2235,16 +2256,19 @@ class FounderV2Events:
         for fid, res in results.items():
             obs_ids: list[str] = []
             seen: set[str] = set()
+            observed: set[int] = set()
             root_oid = self.founder_obs.get(fid)
             if root_oid:
                 obs_ids.append(root_oid)
                 seen.add(root_oid)
+                observed.add(0)
             for rel_f, lids in sorted(res.frame_labels.items()):
                 for lid in lids:
                     oid = self.node_index.get((int(rel_f), int(lid)))
                     if oid and oid not in seen:
                         obs_ids.append(oid)
                         seen.add(oid)
+                        observed.add(rel_f)
             ev_frame = (int(res.event_frame) + self.baseline) if res.event_frame is not None else None
             pi_surge_f = (int(res.pi_surge_frame) + self.baseline) if res.pi_surge_frame is not None else None
             pi_high_f = (int(res.pi_high_frame) + self.baseline) if res.pi_high_frame is not None else None
@@ -2258,6 +2282,7 @@ class FounderV2Events:
                 "initial_count": int(res.initial_count),
                 "is_doublet": bool(res.is_doublet),
                 "contains_gap": bool(res.contains_gap),
+                "contains_defocus_pause": bool(res.contains_defocus_pause),
                 "flags": list(res.flags),
                 "observation_ids": obs_ids,
                 "growth_ratio": res.growth_ratio,
@@ -2276,5 +2301,15 @@ class FounderV2Events:
                 "delta_r": res.delta_r,
                 "frame0_scores": dict(res.frame0_scores),
             }
+            if res.decision == "no_division":
+                # Labels without accepted observation IDs cannot support the export.
+                gap = first_observation_gap(self.tracker.frames, observed, self.expected_frame_step)
+                if gap or fid in self.delayed:
+                    lo, hi = gap or (0, rel_last)
+                    events[fid].update(
+                        decision="lost", tracking_end_reason="incomplete_window", contains_gap=True,
+                        lower_frame=self.baseline + lo, upper_frame=self.baseline + hi,
+                        event_frame=self.baseline + hi,
+                    )
         return events
 

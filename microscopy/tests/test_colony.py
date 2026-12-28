@@ -523,3 +523,35 @@ def test_contact_area_drop_is_not_reliable_split_evidence():
     seq = contact_scene()
     rod(seq[1], 1, 30, 20, 45)
     assert feed(seq)['f0-t0-o1']['decision'] == 'lost'
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_recovered_colony_cannot_prove_full_window_absence(skip):
+    labels = scene(0)
+    seq = [labels, np.zeros_like(labels), labels]
+    event = feed(seq, skip={1} if skip else ())["f0-t0-o1"]
+    assert (event["decision"], event["contains_gap"]) == ("lost", True)
+    assert (event["lower_frame"], event["upper_frame"]) == (0, 1)
+    assert event["last_identity_frame"] == 2  # reacquired
+
+
+@pytest.mark.parametrize("problem", ["missing_id", "unusable", "missing_acquisition", "short", "pause", None])
+def test_summary_checks_cached_negative_against_structure_window(problem):
+    from types import SimpleNamespace
+
+    frames = [4, 6, 8] if problem != "missing_acquisition" else [4, 8]
+    manifest = [dict(field="p", frame=f, channel="phase", time_s=f) for f in frames]
+    project = SimpleNamespace(config={}, manifest=manifest,
+                              frames={("p", r["frame"], "phase"): r for r in manifest})
+    nodes = [dict(field="p", frame=f, id=str(f), x=3, y=4) for f in frames]
+    event = dict(decision="no_division", tracking_end_reason="recording_end",
+                 lower_frame=8, upper_frame=8, last_identity_frame=6 if problem == "short" else 8,
+                 observation_ids=["4", "8"] if problem == "missing_id" else [n["id"] for n in nodes],
+                 contains_gap=False, contains_defocus_pause=problem == "pause")
+    data = dict(observations=nodes, edges=[], config=dict(structure_channel="phase", expected_frame_step=2),
+                quality=[dict(r, usable=not (problem == "unusable" and r["frame"] == 6)) for r in manifest],
+                quality_overrides=[], event_overrides={}, founder_events={"f": event},
+                founders=[dict(id="f", observation_id="4", field="p", delayed_start=False, baseline_frame=4)])
+    row, = summarize(project, data)
+    assert row["raw_decision"] == ("lost" if problem else "no_division")
+    assert row["contains_tracking_gap"] == bool(problem)

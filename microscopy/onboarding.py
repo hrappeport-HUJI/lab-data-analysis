@@ -1415,7 +1415,6 @@ def run_onboarding(
 
     dest.mkdir(parents=True, exist_ok=True)
     reviews_db = dest / "reviews.sqlite"
-    StandaloneReviewStore(reviews_db)
 
     results = {}
     primary_cache_dir = None
@@ -1445,6 +1444,9 @@ def run_onboarding(
         primary_cache_dir = res.get("cache_dir") or primary_cache_dir
         if res.get("metrics_csv"):
             primary_metrics_csv = res["metrics_csv"]
+
+    if primary_cache_dir:
+        StandaloneReviewStore.for_cache(reviews_db, [primary_cache_dir])
 
     serve_cmd = [
         sys.executable, "-m", "microscopy.position_viewer", "serve",

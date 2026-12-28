@@ -316,7 +316,9 @@ def test_focus_qc_pause_does_not_burn_max_gap():
 
     paused = track(focus_drop_ratio=0.6)  # 7 consecutive defocused frames, more than max_gap=5
     assert paused.contains_defocus_pause
-    assert paused.decision == "no_division"
+    assert paused.contains_gap
+    assert (paused.decision, paused.tracking_end_reason) == ("lost", "incomplete_window")
+    assert (paused.lower_frame, paused.upper_frame) == (2, 3)
     assert paused.last_identity_frame == 11
     # Off by default: the blurred frames count as missing.
     unpaused = track()
@@ -1245,3 +1247,27 @@ def test_backdated_lower_bound_is_the_last_observed_single_cell_frame():
     result = track_founder(labels, 60, 100)
     assert (result.decision, result.lower_frame, result.upper_frame) == ("division", 1, 3)
     assert "division_backdated" in result.flags and result.contains_gap
+
+
+@pytest.mark.parametrize("problem", ["defocus", "missing_node", "delayed", None])
+def test_founder_adapter_checks_observation_window(monkeypatch, tmp_path, problem):
+    from microscopy.founder_tracker import FounderV2Events
+
+    monkeypatch.setattr("microscopy.storage.Project", lambda root: None)
+    events = FounderV2Events(project_root=tmp_path, field="p", cfg={"structure_channel": "phase"})
+    labels = np.zeros((90, 90), dtype=np.int32)
+    labels[40:48, 20:55] = 1
+    events.start(4, labels, [{"id": "a", "label": 1}],
+                 [{"id": "f", "observation_id": "a", "delayed_start": problem == "delayed"}])
+    if problem == "defocus":
+        events.skip(5)
+    else:
+        events.update(5, labels, [] if problem == "missing_node" else [{"id": "mid", "label": 1}])
+    events.update(6, labels, [{"id": "b", "label": 1}])
+    event = events.finish(6)["f"]
+    assert event["decision"] == ("lost" if problem else "no_division")
+    assert event["contains_gap"] == bool(problem)
+    assert event["contains_defocus_pause"] == (problem == "defocus")
+    if problem in {"defocus", "missing_node"}:
+        assert event["observation_ids"] == ["a", "b"]
+        assert (event["lower_frame"], event["upper_frame"]) == (4, 5)

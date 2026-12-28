@@ -291,3 +291,25 @@ def test_growth_after_division_is_not_counted():
     same = ("frames", "frames_long", "first_long_frame", "max_frame", "last_frame", "start_h", "max_h",
             "filament_duration_h", "max_length_px", "elongation_rate_per_h", "clean_fraction_long")
     assert {k: track[k] for k in same} == {k: truth[k] for k in same}
+
+
+@pytest.mark.parametrize("problem", ["disappeared", "merged", "gap", "cutoff", "late", "short_run", None])
+def test_viewer_requires_full_window_for_filament_negative(tmp_path, problem):
+    times = [600 * i for i in range(len(GROWING))]
+    result = _filament_movie(GROWING, times)
+    track, = result["tracks"]
+    track["confirmed"] = True
+    if problem in {"disappeared", "merged"}:
+        track["end"] = problem
+    elif problem == "gap":
+        del result["track_frames"][2]
+    elif problem == "cutoff":
+        result["cutoff_frame"] = 6
+    elif problem == "short_run":
+        times.append(4200)  # the viewer recording continues past the analysis prefix
+    elif problem == "late":
+        track["first_frame"] = 1
+        del result["track_frames"][0]
+    cache = fil.build_viewer_cache([result], {"0": times}, tmp_path / "cache")
+    rec, = json.loads((cache / "0" / "tracking.json").read_bytes())["records"]
+    assert rec["decision"] == ("unresolved" if problem else "no_division")
