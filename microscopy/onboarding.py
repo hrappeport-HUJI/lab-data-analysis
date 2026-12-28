@@ -363,14 +363,34 @@ def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
         raise ValueError(f"Expected one mask source for Pos{pos}, found {sources}")
     source = sources[0]
     if source.is_file():
+        plane_frames = None
         if source.suffix == ".npz":
             with np.load(source, allow_pickle=False) as archive:
                 stack = archive["labels"]
+                if "frames" in archive:
+                    plane_frames = archive["frames"]
         else:
             stack = np.load(source, allow_pickle=False)
-        if stack.ndim != 3 or len(stack) < len(frames):
-            raise ValueError(f"Expected a stack of at least {len(frames)} 2-D masks in {source}")
-        return [np.asarray(plane, dtype=np.int32) for plane in stack[:len(frames)]]
+        if stack.ndim != 3:
+            raise ValueError(f"Expected a stack of 2-D masks in {source}, got shape {stack.shape}")
+        if plane_frames is None:
+            if len(stack) != len(frames):
+                raise ValueError(
+                    f"Expected exactly {len(frames)} masks in structure-frame order in {source}, "
+                    f"got {len(stack)}. For indexed stacks supply NPZ arrays 'labels' and 'frames'."
+                )
+            indices = range(len(stack))
+        else:
+            if plane_frames.shape != (len(stack),) or not np.issubdtype(plane_frames.dtype, np.integer):
+                raise ValueError(f"Expected one integer acquisition frame per mask in {source}")
+            by_frame = {int(frame): i for i, frame in enumerate(plane_frames)}
+            if len(by_frame) != len(stack):
+                raise ValueError(f"Duplicate mask frame numbers in {source}")
+            missing = sorted(set(frames) - by_frame.keys())
+            if missing:
+                raise ValueError(f"Missing masks for acquisition frames {missing} in {source}")
+            indices = [by_frame[frame] for frame in frames]
+        return [np.asarray(stack[i], dtype=np.int32) for i in indices]
 
     by_number = defaultdict(list)
     pattern = re.compile(frame_pattern) if frame_pattern else None
