@@ -50,15 +50,15 @@ def check_loadable(path, expansion=6, fraction=0.6):
         )
 
 
-def write_json(path, value):
+@contextmanager
+def atomic_path(path):
+    """Publish a closed sibling file only after its writer succeeds."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    with tempfile.NamedTemporaryFile(prefix=".write-", dir=path.parent, delete=False) as f:
+        temporary = Path(f.name)
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(value, f, indent=2, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
+        yield temporary
         # On Windows, a concurrent progress reader (or virus scanner) can briefly
         # hold the destination without delete sharing. Preserve atomic publication,
         # but allow that reader to close before treating the write as a failure.
@@ -71,8 +71,14 @@ def write_json(path, value):
                     raise
                 time.sleep(0.01 * 2**attempt)
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        temporary.unlink(missing_ok=True)
+
+
+def write_json(path, value, *, indent=2):
+    with atomic_path(path) as temporary, temporary.open("w", encoding="utf-8") as f:
+        json.dump(value, f, indent=indent, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 class Conflict(ValueError):

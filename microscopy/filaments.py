@@ -40,6 +40,7 @@ from scipy.stats import theilslopes
 
 from microscopy.cell_length import area_length, longest_skeleton_path, measure_mask
 from microscopy.colony import field_shift
+from microscopy.storage import atomic_path, write_json
 
 LABEL_OVERLAP_STRIDE = 1 << 20
 
@@ -792,12 +793,10 @@ def combine_positions(results: Sequence[dict]) -> dict:
 
 
 def _write_csv(path: Path, rows: Sequence[Mapping]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        path.write_text("", encoding="utf-8")
-        return
-    cols = list(dict.fromkeys(k for r in rows for k in r))
-    with path.open("w", encoding="utf-8", newline="") as fh:
+    with atomic_path(path) as temporary, temporary.open("w", encoding="utf-8", newline="") as fh:
+        if not rows:
+            return
+        cols = list(dict.fromkeys(k for r in rows for k in r))
         w = csv.DictWriter(fh, cols)
         w.writeheader()
         w.writerows(rows)
@@ -852,7 +851,8 @@ def build_viewer_cache(
                         try:
                             os.link(item, dst_item)
                         except OSError:
-                            shutil.copy2(item, dst_item)
+                            with atomic_path(dst_item) as temporary:
+                                shutil.copy2(item, temporary)
             bt_path = src_dir / "tracking.json"
             if bt_path.is_file():
                 base_tracking = json.loads(bt_path.read_bytes())
@@ -866,9 +866,10 @@ def build_viewer_cache(
             h_img, w_img = int(base_tracking["height"]), int(base_tracking["width"])
             colony_path = pos_dir / "colony.npy"
             if not colony_path.exists():
-                np.lib.format.open_memmap(
-                    colony_path, mode="w+", dtype=np.uint8, shape=(n_viewer_frames, h_img, (w_img + 7) // 8)
-                ).flush()
+                with atomic_path(colony_path) as temporary:
+                    np.lib.format.open_memmap(
+                        temporary, mode="w+", dtype=np.uint8, shape=(n_viewer_frames, h_img, (w_img + 7) // 8)
+                    ).flush()
 
         def _map_frame(f_acq: int | None) -> int | None:
             if f_acq is None:
@@ -962,7 +963,7 @@ def build_viewer_cache(
                 "records": records,
             }
         )
-        (pos_dir / "tracking.json").write_text(json.dumps(tracking_payload), encoding="utf-8")
+        write_json(pos_dir / "tracking.json", tracking_payload, indent=None)
 
         assigned: dict[int, dict[str, list]] = {i: {} for i in range(n_viewer_frames)}
         if label_readers is not None and pos in label_readers:
@@ -998,10 +999,10 @@ def build_viewer_cache(
         previous = [[r["x"], r["y"]] for r in records]
         anchors = []
         for i in range(n_viewer_frames):
-            (pos_dir / f"a-{i}.json").write_text(json.dumps(assigned.get(i, {})), encoding="utf-8")
-            (pos_dir / f"u-{i}.json").write_text("[]", encoding="utf-8")
+            write_json(pos_dir / f"a-{i}.json", assigned.get(i, {}), indent=None)
+            write_json(pos_dir / f"u-{i}.json", [], indent=None)
             anchors.append(_anchors_from_assigned_frame(previous, assigned.get(i, {})))
-        (pos_dir / "anchors.json").write_text(json.dumps(anchors), encoding="utf-8")
+        write_json(pos_dir / "anchors.json", anchors, indent=None)
 
         n_conf = sum(1 for t in tracks if t["confirmed"])
         n_tot = len(tracks)
@@ -1012,6 +1013,6 @@ def build_viewer_cache(
         )
         positions_meta.append({"pos": pos, "condition": cond, "label": label})
 
-    (root / "positions.json").write_text(json.dumps(positions_meta, indent=2), encoding="utf-8")
+    write_json(root / "positions.json", positions_meta)
     _write_csv(root / "explorer_metrics.csv", explorer_rows)
     return root

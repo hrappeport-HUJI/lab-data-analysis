@@ -189,6 +189,29 @@ def test_track_position_keeps_true_filament_and_rejects_fused_chain(tmp_path):
     assert "tracks across 1 position" in bundle["spec"]["subtitle"]
 
 
+def test_interrupted_cache_writes_preserve_previous_files(tmp_path, monkeypatch):
+    result = {"field": "1", "condition": "original"}
+    cache = fil.build_viewer_cache([result], {"1": [5000]}, tmp_path / "cache")
+    tracking = cache / "1" / "tracking.json"
+    before = tracking.read_bytes()
+    with pytest.raises(ValueError, match="JSON"):
+        fil.build_viewer_cache([result], {"1": [float("nan")]}, cache)
+    assert tracking.read_bytes() == before
+
+    path = cache / "explorer_metrics.csv"
+    fil._write_csv(path, [{"pos": 1}])
+    before = path.read_bytes()
+
+    def fail(*args):
+        raise OSError("interrupted after header")
+
+    monkeypatch.setattr(fil.csv.DictWriter, "writerows", fail)
+    with pytest.raises(OSError, match="interrupted"):
+        fil._write_csv(path, [{"pos": 2}])
+    assert path.read_bytes() == before
+    assert not list(cache.rglob(".write-*"))
+
+
 def test_numba_cache_helper_sets_writable_dir(monkeypatch, tmp_path):
     from microscopy.fast_omnipose import _ensure_writable_numba_cache
 

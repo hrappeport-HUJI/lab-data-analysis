@@ -28,6 +28,31 @@ def test_missing_and_ambiguous_masks(tmp_path):
         ob._load_mask_stack(tmp_path, "0", [1, 2])
 
 
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("suffix", [".npy", ".npz"])
+def test_mask_stack_requires_exact_length_without_indices(tmp_path, count, suffix):
+    path = tmp_path / ("Pos0" + suffix)
+    stack = np.zeros((count, 2, 2), dtype=np.int32)
+    if suffix == ".npy":
+        np.save(path, stack)
+    else:
+        np.savez(path, labels=stack)
+    with pytest.raises(ValueError, match=f"exactly 2 masks.*got {count}"):
+        ob._load_mask_stack(tmp_path, "0", [3, 5])
+
+
+def test_indexed_mask_stack_preserves_acquisition_gaps(tmp_path):
+    path = tmp_path / "Pos0.npz"
+    stack = np.array([np.full((2, 2), f) for f in (5, 3, 4)])
+    np.savez(path, labels=stack, frames=[5, 3, 4])
+    masks = ob._load_mask_stack(tmp_path, "0", [3, 5])
+    assert [m[0, 0] for m in masks] == [3, 5]
+    for frames, error in [([5, 3], "one integer"), ([5, 3, 3], "Duplicate"), ([3, 4, 6], "Missing")]:
+        np.savez(path, labels=stack, frames=frames)
+        with pytest.raises(ValueError, match=error):
+            ob._load_mask_stack(tmp_path, "0", [3, 5])
+
+
 def test_acquisition_interval_preserves_gap(tmp_path):
     images(tmp_path, "Phase", [0, 2])
     assert ob.discover_raw_experiment(tmp_path, frame_interval_s=60)["field_data"]["0"]["times"] == [0, 120]
@@ -65,6 +90,7 @@ def test_undefined_colony_net(tmp_path):
 def test_structure_sparse_timeline(tmp_path, preset):
     raw = tmp_path / "raw"
     images(raw, "Phase", [1, 3])
+    images(raw, "Epi-GFP", [1, 3], size=48)
     images(raw, "PI", [0, 2, 4], size=48)
     masks = tmp_path / "masks"
     masks.mkdir()
@@ -86,6 +112,8 @@ def test_structure_sparse_timeline(tmp_path, preset):
             assert [int(r["frame"]) for r in csv.DictReader(handle)] == [1, 3]
     else:
         record, = track["records"]
+        assert track["pi_channel"] == "PI"
+        assert record["pi_0"] is None
         assert record["baseline_frame"] == 1
         assert record["last_valid_frame"] == 3
         assert json.loads((folder / "a-2.json").read_text()) == {}

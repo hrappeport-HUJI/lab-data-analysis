@@ -41,7 +41,9 @@ from skimage.filters import threshold_otsu
 import tifffile
 
 from . import micromanager
-from .founder_tracker import FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels
+from .founder_tracker import (
+    FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels, pick_pi_channel,
+)
 from .position_viewer._format import component, natural_key
 from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _write_position
 from .position_viewer.review_store import StandaloneReviewStore
@@ -361,14 +363,34 @@ def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
         raise ValueError(f"Expected one mask source for Pos{pos}, found {sources}")
     source = sources[0]
     if source.is_file():
+        plane_frames = None
         if source.suffix == ".npz":
             with np.load(source, allow_pickle=False) as archive:
                 stack = archive["labels"]
+                if "frames" in archive:
+                    plane_frames = archive["frames"]
         else:
             stack = np.load(source, allow_pickle=False)
-        if stack.ndim != 3 or len(stack) < len(frames):
-            raise ValueError(f"Expected a stack of at least {len(frames)} 2-D masks in {source}")
-        return [np.asarray(plane, dtype=np.int32) for plane in stack[:len(frames)]]
+        if stack.ndim != 3:
+            raise ValueError(f"Expected a stack of 2-D masks in {source}, got shape {stack.shape}")
+        if plane_frames is None:
+            if len(stack) != len(frames):
+                raise ValueError(
+                    f"Expected exactly {len(frames)} masks in structure-frame order in {source}, "
+                    f"got {len(stack)}. For indexed stacks supply NPZ arrays 'labels' and 'frames'."
+                )
+            indices = range(len(stack))
+        else:
+            if plane_frames.shape != (len(stack),) or not np.issubdtype(plane_frames.dtype, np.integer):
+                raise ValueError(f"Expected one integer acquisition frame per mask in {source}")
+            by_frame = {int(frame): i for i, frame in enumerate(plane_frames)}
+            if len(by_frame) != len(stack):
+                raise ValueError(f"Duplicate mask frame numbers in {source}")
+            missing = sorted(set(frames) - by_frame.keys())
+            if missing:
+                raise ValueError(f"Missing masks for acquisition frames {missing} in {source}")
+            indices = [by_frame[frame] for frame in frames]
+        return [np.asarray(stack[i], dtype=np.int32) for i in indices]
 
     by_number = defaultdict(list)
     pattern = re.compile(frame_pattern) if frame_pattern else None
@@ -830,7 +852,6 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
     allow_fallback = bool(ctx.get("allow_threshold_fallback", False))
 
     fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
-    pi_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("pi", "mcherry", "rfp"))), None)
     yfp_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("yfp", "gfp", "cfp"))), None)
 
     entries = ctx["entries"]
@@ -881,6 +902,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 _check_cancelled(ctx)
                 pos = entry["pos"]
                 finfo = ctx["discovery"]["field_data"][pos]
+                pi_ch = pick_pi_channel([ch for ch in fluor_channels if ch in finfo["channels"]])
                 frames = finfo["channels"].get(structure, [])
                 times = finfo["times"]
                 n_frames = len(frames)
@@ -901,6 +923,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                             "frames": finfo["frames"],
                             "structure_channel": structure,
                             "preset": "founder_v2",
+                            "pi_channel": pi_ch,
                             "pretrained_model": pretrained_model,
                             "min_cell_area_px": tcfg.min_cell_area_px,
                             "min_cell_area_px_source": area_source,
@@ -1048,7 +1071,6 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                             placements,
                             (H, W),
                             phase_image=ph_f,
-                            bg_median=bg_f,
                             dark_ratio_max=tcfg.dark_ratio_max,
                             min_cell_area_px=tcfg.min_cell_area_px,
                         )
@@ -1230,6 +1252,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "frames": finfo["frames"],
                         "structure_channel": structure,
                         "preset": "founder_v2",
+                        "pi_channel": pi_ch,
                         "pretrained_model": pretrained_model,
                         "min_cell_area_px": tcfg.min_cell_area_px,
                         "min_cell_area_px_source": area_source,
