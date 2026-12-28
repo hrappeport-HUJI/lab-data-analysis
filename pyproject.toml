@@ -22,6 +22,7 @@ include = ["microscopy*", "bacounter*"]
 
 [tool.setuptools.package-data]
 bacounter = ["web/*.html"]
+"microscopy.position_viewer" = ["*.sql"]
 microscopy = ["web/*.html", "web/*.js", "web/*.css", "workbench/web/*.html", "workbench/web/*.js", "workbench/web/*.css", "position_viewer/web/*.html", "position_viewer/web/*.js", "position_viewer/web/*.css"]
 
 [tool.pytest.ini_options]
