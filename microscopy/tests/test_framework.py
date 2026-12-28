@@ -271,6 +271,29 @@ def test_import_refuses_stack_and_never_assumes_timing(tmp_path):
         read_frame(p, "1", 0, "phase")
 
 
+def test_import_checks_every_metadata_row_before_using_interval_fallback(tmp_path):
+    raw = tmp_path / "raw"
+    path = raw / "Pos1" / "phase"
+    path.mkdir(parents=True)
+    for frame in range(2):
+        tifffile.imwrite(path / f"img_{frame}.tif", np.zeros((20, 20), dtype=np.uint16))
+    cfg = tmp_path / "cfg.json"
+    meta = tmp_path / "times.csv"
+    write_json(cfg, dict(template(), structure_channel="phase", metadata_csv=meta.name, frame_interval_s=300))
+    header = "field,frame,channel,time_s\n"
+    for first, rate in [("Pos1", "0/2"), ("1", "1/2")]:
+        meta.write_text(header + f"{first},0,phase,0\nPos1,1,phase,777\n")
+        with pytest.raises(ValueError, match=f"{rate} metadata rows.*Pos1"):
+            initialize(raw, cfg, tmp_path / "project")
+        assert not (tmp_path / "project").exists()
+
+    # A sparse CSV is valid when every supplied row belongs to an image.
+    meta.write_text(header + "1,1,phase,777\n")
+    p = initialize(raw, cfg, tmp_path / "project")
+    assert p.config["metadata_match"] == {"matched": 1, "total": 1, "rate": 1.0}
+    assert [r["time_s"] for r in p.manifest] == [0, 777]
+
+
 def test_statistics_use_units_and_only_planned_pairs():
     rows = [
         {

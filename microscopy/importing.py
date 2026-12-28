@@ -148,6 +148,17 @@ def initialize(raw_root, config_path, destination):
                 "sha256": file_digest(path),
             }
         )
+    if metadata:
+        unused = metadata.keys() - keys
+        total = len(metadata)
+        matched = total - len(unused)
+        if unused:
+            raise ValueError(
+                f"Matched {matched}/{total} metadata rows ({matched / total:.1%}) to images. "
+                f"Unmatched (field, frame, channel) keys include {sorted(unused)[:3]}. "
+                "Check metadata_csv against the named groups in file_pattern."
+            )
+        cfg["metadata_match"] = {"matched": matched, "total": total, "rate": matched / total}
     if not records:
         raise ValueError("No images match the configured pattern")
     fields = sorted({r["field"] for r in records})

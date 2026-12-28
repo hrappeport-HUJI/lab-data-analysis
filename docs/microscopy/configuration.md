@@ -11,7 +11,7 @@ Start with `lab-microscopy inspect RAW --config-template CONFIG.json`; do not co
 | `fluorescence_channels` | Explicit channel names, default empty. |
 | `frame_interval_s` | Default null; when supplied, elapsed time is frame index times interval. Use metadata CSV for nonzero/irregular acquisition timestamps. |
 | `exposure_ms` | Channel-to-exposure mapping; default empty/unknown. |
-| `metadata_csv` | Optional CSV, relative to the initial configuration file or absolute. Populates the immutable manifest; changing this file later does not change imported times. Blank fields fall back to the declared interval/channel exposure. |
+| `metadata_csv` | Optional CSV, relative to the initial configuration file or absolute. Populates the immutable manifest; changing this file later does not change imported times. Each supplied row must match an image by exact field, frame and channel. Import reports the match rate in `metadata_match` or lists unmatched keys on failure. Omitted rows and blank values fall back to the declared interval/channel exposure. |
 | `conditions` | Field string → condition label, e.g. `{"1":"A","2":"B"}`. Default `Unassigned`. Never baked into founder IDs. |
 | `biological_replicates` | Field string → independently assigned replicate ID. No implicit inference from field number. |
 | `pixel_size_um` | Optional declaration, currently stored for provenance; exported geometry remains pixels/pixels². |
