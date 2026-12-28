@@ -18,6 +18,10 @@ Built-in presets
   deaths, losses, doublets, and exclusions, writing full founder overlays,
   ``explorer_metrics.csv``, and an initialized ``reviews.sqlite``.
 
+- ``unified``: Track registered founders from paired or single masks supplied
+  with ``--masks-dir``. Without masks, segment full fields with Omnipose.
+  Use ``--expected-frame-step`` for non-unit structure frame numbering.
+
 Agents and scripts can add custom analyses with :func:`register_preset`.
 """
 
@@ -41,6 +45,7 @@ from skimage.filters import threshold_otsu
 import tifffile
 
 from . import micromanager
+from .adapters.mask_source import load_mask_stack as _load_mask_stack
 from .founder_tracker import (
     FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels, pick_pi_channel,
 )
@@ -345,96 +350,6 @@ def discover_raw_experiment(
         "field_data": field_summaries,
         "used_micromanager_metadata": used_mm,
     }
-
-
-def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
-                     numbering: str = "auto", frame_pattern: str | None = None) -> list[np.ndarray] | None:
-    """Resolve the entire position before reading any per-frame masks."""
-    if masks_dir is None or not frames:
-        return None
-    root = Path(masks_dir)
-    sources = []
-    for stem in (f"Pos{pos}", pos):
-        folder = root / stem
-        if folder.is_dir():
-            sources.append(folder)
-        sources.extend(path for ext in (".npz", ".npy") if (path := root / (stem + ext)).is_file())
-    if len(sources) != 1:
-        raise ValueError(f"Expected one mask source for Pos{pos}, found {sources}")
-    source = sources[0]
-    if source.is_file():
-        plane_frames = None
-        if source.suffix == ".npz":
-            with np.load(source, allow_pickle=False) as archive:
-                stack = archive["labels"]
-                if "frames" in archive:
-                    plane_frames = archive["frames"]
-        else:
-            stack = np.load(source, allow_pickle=False)
-        if stack.ndim != 3:
-            raise ValueError(f"Expected a stack of 2-D masks in {source}, got shape {stack.shape}")
-        if plane_frames is None:
-            if len(stack) != len(frames):
-                raise ValueError(
-                    f"Expected exactly {len(frames)} masks in structure-frame order in {source}, "
-                    f"got {len(stack)}. For indexed stacks supply NPZ arrays 'labels' and 'frames'."
-                )
-            indices = range(len(stack))
-        else:
-            if plane_frames.shape != (len(stack),) or not np.issubdtype(plane_frames.dtype, np.integer):
-                raise ValueError(f"Expected one integer acquisition frame per mask in {source}")
-            by_frame = {int(frame): i for i, frame in enumerate(plane_frames)}
-            if len(by_frame) != len(stack):
-                raise ValueError(f"Duplicate mask frame numbers in {source}")
-            missing = sorted(set(frames) - by_frame.keys())
-            if missing:
-                raise ValueError(f"Missing masks for acquisition frames {missing} in {source}")
-            indices = [by_frame[frame] for frame in frames]
-        return [np.asarray(stack[i], dtype=np.int32) for i in indices]
-
-    by_number = defaultdict(list)
-    pattern = re.compile(frame_pattern) if frame_pattern else None
-    if pattern and "frame" not in pattern.groupindex:
-        raise ValueError("Mask frame pattern requires a named group (?P<frame>...)")
-    for path in source.iterdir():
-        if not path.is_file() or path.suffix.lower() not in {".npy", ".tif", ".tiff"}:
-            continue
-        if pattern:
-            match = pattern.fullmatch(path.stem)
-            if match:
-                by_number[int(match["frame"])].append(path)
-            continue
-        # Micro-Manager filenames include both a frame number and a slice.
-        mm = re.fullmatch(r"img_(\d+)_.+_\d+(?:_.*)?", path.stem)
-        numbers = [mm[1]] if mm else re.findall(r"\d+", path.stem)
-        if len(numbers) > 1:
-            raise ValueError(f"Ambiguous mask filename {path.name}. Set --mask-frame-pattern.")
-        if numbers:
-            by_number[int(numbers[0])].append(path)
-    conventions = {"acquisition": frames, "index": range(len(frames))}
-    if numbering not in ("auto", *conventions):
-        raise ValueError(f"Unknown mask numbering {numbering!r}")
-    choices = conventions if numbering == "auto" else {numbering: conventions[numbering]}
-    matches = set()
-    problems = []
-    for name, numbers in choices.items():
-        hits = [by_number[n] for n in numbers]
-        invalid = [fr for fr, paths in zip(frames, hits) if len(paths) != 1]
-        if invalid:
-            problems.append(f"{name}: missing or ambiguous at frames {invalid}")
-            continue
-        paths = tuple(group[0] for group in hits)
-        if len(set(paths)) == len(paths):
-            matches.add(paths)
-        else:
-            problems.append(f"{name}: multiple frames match the same mask")
-    if len(matches) > 1:
-        problems.append("both acquisition and index numbering give complete but different mappings")
-    if len(matches) != 1:
-        raise ValueError(f"Missing or ambiguous mask mapping for Pos{pos}: {problems}. "
-                         "Use --mask-numbering to select a complete convention.")
-    return [np.asarray(np.load(p, allow_pickle=False) if p.suffix.lower() == ".npy"
-                       else tifffile.imread(p), dtype=np.int32) for p in matches.pop()]
 
 
 def _threshold_colony_mask(plane: np.ndarray, *, dark_cells: bool = True) -> np.ndarray:
@@ -1293,6 +1208,153 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
     }
 
 
+def _live_pair(runner, image, ctx):
+    """Segment the full field under the runner's shared GPU session."""
+    from .adapters.mask_source import MaskPair
+
+    options = {"rescale": ctx["rescale"]} if ctx["rescale"] is not None else {}
+    masks = runner._model.eval(image, channels=[0, 0], omni=True, min_size=1, **options)[0]
+    raw = MaskPair.from_planes(masks, image.shape).labels_filtered
+    filtered = merge_small_labels(raw.copy(), ctx["min_cell_area_px_effective"])
+    return MaskPair.from_planes(filtered, image.shape, raw)
+
+
+def _run_unified(ctx):
+    """Track and publish the same canonical observations as a Project run."""
+    from hashlib import sha256
+    from tempfile import TemporaryDirectory
+
+    from .adapters.mask_source import FrameMasks
+    from .engine.bridge import UnifiedEvents, engine_digest
+    from .pipeline import _baseline_founders, _extract_nodes
+    from .position_viewer.cache import _assigned_polygons, _records_and_assignments
+    from .storage import atomic_path, digest, file_digest
+
+    discovery = ctx["discovery"]
+    structure = discovery["structure_channel"]
+    entries = ctx["entries"]
+    field_index = {p: i for i, p in enumerate(sorted(e["pos"] for e in entries))}
+    step = ctx["expected_frame_step"]
+    engine_hash = engine_digest({"step": step})
+    metrics = []
+    manifest, sources_by_pos, mask_hashes = [], {}, {}
+    # Check every requested pair before opening the staging cache or starting tracking.
+    for entry in entries:
+        pos = entry["pos"]
+        info = discovery["field_data"][pos]
+        frames = info["channels"].get(structure, [])
+        timestamps = dict(zip(info["frames"], info["times"]))
+        for channel, paths in info["paths"].items():
+            for frame, path in sorted(paths.items()):
+                _check_cancelled(ctx)
+                manifest.append((pos, channel, frame, timestamps[frame], file_digest(path)))
+        if ctx["masks_dir"] and frames:
+            masks = FrameMasks(ctx["masks_dir"], pos, frames, ctx["mask_numbering"], ctx["mask_frame_pattern"])
+            sources_by_pos[pos] = masks
+            mask_hashes[pos] = {}
+            for frame in frames:
+                _check_cancelled(ctx)
+                with tifffile.TiffFile(info["paths"][structure][frame]) as tif:
+                    shape = tif.series[0].shape
+                masks.read(frame, shape)
+                if masks.legacy is None:
+                    hashes = [file_digest(p) for p in masks.paths[frame]]
+                    value = hashes[0] if len(hashes) == 1 else hashes
+                else:
+                    value = sha256(masks.legacy[frame].tobytes()).hexdigest()
+                mask_hashes[pos][str(frame)] = value
+    manifest_hash = digest(sorted(manifest))
+    methods = {}
+    with ExitStack() as stack:
+        root = stack.enter_context(_new_cache(ctx["cache_dir"]))
+        if not ctx["masks_dir"]:
+            if not ctx["use_omnipose"]:
+                raise ValueError("unified requires --masks-dir or live Omnipose segmentation")
+            from .fast_omnipose import FastOmniposeRunner
+
+            runner = FastOmniposeRunner(pretrained_model=ctx["pretrained_model"])
+            stack.enter_context(runner.gpu_session("Unified full-field segmentation"))
+            runner.load_model()
+        for entry in entries:
+            _check_cancelled(ctx)
+            pos = entry["pos"]
+            fi = field_index[pos]
+            info = discovery["field_data"][pos]
+            timeline = {f: i for i, f in enumerate(info["frames"])}
+            frames = info["channels"].get(structure, [])
+            channels = _build_sources(info, structure)
+            masks = sources_by_pos.get(pos)
+            methods[pos] = masks.layout if masks else "omnipose" if frames else "none"
+            tracker = UnifiedEvents(pos, fi, frames, expected_frame_step=step)
+            nodes, founders = {}, []
+            monitor = FocusMonitor(TrackerConfig())
+            with TemporaryDirectory(dir=root) as tmp:
+                for ordinal, frame in enumerate(frames):
+                    _check_cancelled(ctx)
+                    _emit_progress(ctx, f"Pos {pos}: unified tracking {ordinal+1}/{len(frames)}")
+                    idx = timeline[frame]
+                    image = channels[structure][1](idx)
+                    if masks is not None:
+                        pair = masks.read(frame, image.shape)
+                    else:
+                        pair = _live_pair(runner, image, ctx)
+                        mask_hashes.setdefault(pos, {})[str(frame)] = [
+                            sha256(a.tobytes()).hexdigest() for a in (pair.labels_raw, pair.labels_filtered)
+                        ]
+                    labels = pair.labels_filtered
+                    time_s = info["times"][idx]
+                    current = _extract_nodes(labels, fi, pos, frame, time_s, f"{frame}.npz")
+                    if not ordinal:
+                        monitor = FocusMonitor(TrackerConfig(), image, labels)
+                        founders = _baseline_founders({}, pos, frame, frame, labels, current)
+                        derived, current, _ = tracker.start(frame, pair, image, current, founders)
+                    else:
+                        derived, current, _ = tracker.update(frame, pair, image, current, time_s=time_s)
+                    nodes.update((n["id"], n) for n in current if not ordinal or n["id"] in tracker.accepted)
+                    np.savez_compressed(Path(tmp) / f"{frame}.npz", labels=labels if derived is None else derived)
+                events = tracker.finish(frames[-1]) if frames else {}
+                rows = []
+                for founder in founders:
+                    node = nodes[founder["observation_id"]]
+                    event = events[founder["id"]]
+                    rows.append({**founder, **event, "initial_x": node["x"], "initial_y": node["y"],
+                                 "observation_ids": list(dict.fromkeys([node["id"], *event["observation_ids"]]))})
+                records, assignments = _records_and_assignments(rows, events, timeline, nodes)
+
+                def overlays(idx):
+                    _check_cancelled(ctx)
+                    frame = info["frames"][idx]
+                    if frame not in frames:
+                        return {}, [], None
+                    with np.load(Path(tmp) / f"{frame}.npz", allow_pickle=False) as archive:
+                        return _assigned_polygons(archive["labels"], assignments.get(frame, {}))
+
+                _write_position(root, entry, info["times"], records, channels, overlays, tracking={
+                    "preset": "unified", "structure_channel": structure, "frames": info["frames"],
+                    "manifest_digest": manifest_hash, "engine_digest": engine_hash,
+                    "mask_digest": digest(mask_hashes if masks else mask_hashes.get(pos, {})),
+                    "segmentation_method": methods[pos], "rescale": ctx["rescale"] if not masks else None,
+                    "expected_frame_step": step, "pretrained_model": ctx["pretrained_model"] if not masks else None,
+                    **_cache_focus_metadata(channels, structure, len(timeline), monitor),
+                })
+                _write_json(root / pos / "evidence.json", tracker.evidence())
+                for rec in records:
+                    metrics.append({"pos": pos, "founder_id": rec["founder_id"], "decision": rec["decision"],
+                                    "event_frame": rec["event_frame"], "segmentation_method": methods[pos],
+                                    **{k: rec.get(k) for k in ("area0", "max_area", "last_area", "growth_ratio")}})
+        _check_cancelled(ctx)
+        _write_json(root / "positions.json", entries)
+    output = ctx["out_dir"] / "unified_metrics.csv"
+    if metrics:
+        with atomic_path(output) as tmp, tmp.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(metrics[0]))
+            writer.writeheader()
+            writer.writerows(metrics)
+    return {"preset": "unified", "cache_dir": str(ctx["cache_dir"]), "positions": len(entries),
+            "metrics_csv": str(output) if metrics else None, "total_founders": len(metrics),
+            "segmentation_methods": methods, "used_threshold_fallback": False}
+
+
 register_preset(
     "raw_viewer",
     _run_raw_viewer,
@@ -1307,6 +1369,12 @@ register_preset(
     "founder_v2",
     _run_founder_v2,
     description="Run FieldTracker founder lag-time & fate calling with full viewer overlays + Explorer metrics.",
+    requires_masks=True,
+)
+register_preset(
+    "unified",
+    _run_unified,
+    description="Registered founder tracking with paired masks or full-frame live segmentation.",
     requires_masks=True,
 )
 
@@ -1371,6 +1439,8 @@ def run_onboarding(
     frame_origin: int | None = None,
     z_slice: int | None = None,
     masks_dir: str | Path | None = None,
+    rescale: float | None = None,
+    expected_frame_step: int = 1,
     mask_numbering: str = "auto",
     mask_frame_pattern: str | None = None,
     pretrained_model: str | Path | None = None,
@@ -1384,6 +1454,10 @@ def run_onboarding(
     """Validate inputs, run chosen analysis preset(s), and initialize reviews.sqlite."""
     raw_root = Path(raw_dir).resolve()
     pretrained_model, min_cell_area_px = validate_model_options(pretrained_model, min_cell_area_px)
+    if rescale is not None and (not np.isfinite(rescale) or rescale <= 0):
+        raise ValueError("rescale must be positive and finite")
+    if type(expected_frame_step) is not int or expected_frame_step < 1:
+        raise ValueError("expected_frame_step must be a positive integer")
     # Keep the request separate: user-supplied masks skip merging unless a cutoff was requested.
     effective_area, area_source = effective_min_cell_area(min_cell_area_px, masks_dir)
     dest = Path(out_dir).resolve()
@@ -1428,6 +1502,8 @@ def run_onboarding(
             "entries": check["selected_entries"],
             "discovery": check["discovery"],
             "mask_numbering": mask_numbering,
+            "expected_frame_step": expected_frame_step,
+            "rescale": rescale,
             "mask_frame_pattern": mask_frame_pattern,
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
             "pretrained_model": pretrained_model,
@@ -1506,6 +1582,8 @@ def main(argv=None):
     run.add_argument("--structure-channel")
     run.add_argument("--frame-interval-s", type=float)
     run.add_argument("--masks-dir", type=Path, help="Optional folder of precomputed label masks")
+    run.add_argument("--rescale", type=float, help="Rescale for live unified Omnipose segmentation")
+    run.add_argument("--expected-frame-step", type=int, default=1, help="Unified structure frame cadence")
     run.add_argument("--no-omnipose", action="store_false", dest="use_omnipose", default=True,
                      help="Disable Omnipose GPU segmentation and use CPU phase thresholding")
     run.add_argument("--allow-threshold-fallback", action="store_true",
@@ -1546,6 +1624,7 @@ def main(argv=None):
         file_pattern=args.file_pattern,
         structure_channel=args.structure_channel,
         frame_interval_s=args.frame_interval_s, frame_origin=args.frame_origin, z_slice=args.z_slice,
+        expected_frame_step=args.expected_frame_step, rescale=args.rescale,
         masks_dir=args.masks_dir, mask_numbering=args.mask_numbering, mask_frame_pattern=args.mask_frame_pattern,
         pretrained_model=args.pretrained_model,
         min_cell_area_px=args.min_cell_area_px,
