@@ -762,7 +762,7 @@ json.dump(result, sys.stdout, allow_nan=False)
             review_mode=review_mode,
         )
 
-    def save_review(self, payload):
+    def _validate_review(self, payload, *, actor=None):
         if not self.review_enabled:
             raise PermissionError(
                 "This viewer is read-only; start with --reviews-db or --project-dir to persist reviews"
@@ -808,7 +808,8 @@ json.dump(result, sys.stdout, allow_nan=False)
                 return idx
             return None
 
-        actor = str(payload.get("actor") or "").strip()[:64] or self._actor
+        if actor is None:
+            actor = str(payload.get("actor") or "").strip()[:64] or self._actor
 
         if action == "clear_event":
             op = {
@@ -850,6 +851,19 @@ json.dump(result, sys.stdout, allow_nan=False)
                 if opt_key in payload and payload[opt_key] is not None:
                     op[opt_key] = payload[opt_key]
 
+        if self.project is None and action == "set_event" and op["decision"] in {"division", "lost"}:
+            lo, up = op.get("lower_frame"), op.get("upper_frame")
+            base_fr = rec.get("baseline_frame", 0)
+            if isinstance(frames, list) and isinstance(base_fr, int) and 0 <= base_fr < len(frames):
+                min_fr = int(frames[base_fr])
+            else:
+                min_fr = int(base_fr or 0)
+            if type(lo) is not int or type(up) is not int or lo >= up or lo < min_fr:
+                raise ValueError("Event needs a valid frame within the movie range")
+        return pos, founder_id, op, expected_revision
+
+    def save_review(self, payload):
+        pos, founder_id, op, expected_revision = self._validate_review(payload)
         try:
             if self.project is not None:
                 saved = self.project.save_review(
@@ -860,15 +874,6 @@ json.dump(result, sys.stdout, allow_nan=False)
                 )
                 new_revision = int(saved["revision"])
             else:
-                if action == "set_event" and op["decision"] in {"division", "lost"}:
-                    lo, up = op.get("lower_frame"), op.get("upper_frame")
-                    base_fr = rec.get("baseline_frame", 0)
-                    if isinstance(frames, list) and isinstance(base_fr, int) and 0 <= base_fr < len(frames):
-                        min_fr = int(frames[base_fr])
-                    else:
-                        min_fr = int(base_fr or 0)
-                    if type(lo) is not int or type(up) is not int or lo >= up or lo < min_fr:
-                        raise ValueError("Event needs a valid frame within the movie range")
                 new_revision = self.review_store.save(pos, founder_id, op, expected_revision)
         except Conflict as exc:
             current_rev = self._current_review_revision()
@@ -884,11 +889,7 @@ json.dump(result, sys.stdout, allow_nan=False)
                 "founder": current_rec,
             }
 
-        with self._review_lock:
-            self._review_state_cache = None
-        self._position_data_cache.invalidate()
-        self._explorer_cache.invalidate()
-
+        self._invalidate_reviews()
         meta, _ = self.position_data(pos)
         updated_rec = next(
             (r for r in meta["records"] if str(r.get("founder_id")) == founder_id),
@@ -900,6 +901,12 @@ json.dump(result, sys.stdout, allow_nan=False)
             "pos": pos,
             "founder": updated_rec,
         }
+
+    def _invalidate_reviews(self):
+        with self._review_lock:
+            self._review_state_cache = None
+        self._position_data_cache.invalidate()
+        self._explorer_cache.invalidate()
 
     def _array(self, pos, filename):
         path = self.pixel_path(pos, filename)

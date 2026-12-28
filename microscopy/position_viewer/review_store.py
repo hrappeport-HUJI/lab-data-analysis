@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from hashlib import sha256
+from importlib import resources
 import json
 from pathlib import Path
 import sqlite3
@@ -57,6 +58,24 @@ def cache_fingerprint(cache_dirs, positions_file=None):
     return "v1:" + identity.hexdigest()
 
 
+def ensure_proposal_schema(db):
+    """Install the optional proposal tables without committing a caller's work."""
+    if db.in_transaction:
+        raise ValueError("Install the proposal schema outside a transaction")
+    if sqlite3.sqlite_version_info < (3, 38):
+        raise ValueError("Machine proposals require SQLite 3.38 or newer")
+    try:
+        db.execute("SELECT json_valid('{}'), json_type('[]'), json_array_length('[]')").fetchone()
+    except sqlite3.OperationalError as exc:
+        raise ValueError("Machine proposals require SQLite JSON support") from exc
+    sql = resources.files(__package__).joinpath("proposal_store_schema.sql").read_text(encoding="utf-8")
+    try:
+        db.executescript(sql)
+    except sqlite3.Error:
+        db.rollback()
+        raise
+
+
 class StandaloneReviewStore:
     """Append-only audited SQLite review store keyed by (pos, founder_id).
 
@@ -67,10 +86,16 @@ class StandaloneReviewStore:
 
     @classmethod
     def for_cache(cls, path, cache_dirs, positions_file=None):
-        return cls(path, cache_fingerprint=cache_fingerprint(cache_dirs, positions_file))
+        roots = tuple(Path(d).resolve() for d in cache_dirs)
+        index = Path(positions_file).resolve() if positions_file is not None else None
+        store = cls(path, cache_fingerprint=cache_fingerprint(roots, index))
+        store.cache_sources = (roots, index)
+        return store
 
     def __init__(self, path, *, cache_fingerprint=None):
         """Bind a cache once. A bare path remains usable for history and hub counts."""
+        self._proposal_schema_ready = False
+        self.cache_sources = None
         self.cache_fingerprint = cache_fingerprint
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,6 +121,8 @@ class StandaloneReviewStore:
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA recursive_triggers=ON")
         db.execute("PRAGMA journal_mode=WAL")
         db.execute(
             """
@@ -125,6 +152,17 @@ class StandaloneReviewStore:
                 yield db
         finally:
             db.close()
+
+    @contextmanager
+    def proposal_connection(self):
+        if self.cache_sources is None:
+            raise ValueError("Machine proposals require StandaloneReviewStore.for_cache")
+        with self.connect() as db:
+            if not self._proposal_schema_ready:
+                ensure_proposal_schema(db)
+                self._proposal_schema_ready = True
+            db.row_factory = sqlite3.Row
+            yield db
 
     def revision(self):
         with self.connect() as db:
@@ -176,6 +214,13 @@ class StandaloneReviewStore:
         ]
 
     def save(self, pos, founder_id, operation, expected_revision):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._save_in_transaction(db, pos, founder_id, operation, expected_revision)
+
+    def _save_in_transaction(self, db, pos, founder_id, operation, expected_revision):
+        if not db.in_transaction:
+            raise ValueError("Saving a review requires an active transaction")
         pos = str(pos)
         founder_id = str(founder_id)
         if not pos or not founder_id:
@@ -193,41 +238,39 @@ class StandaloneReviewStore:
 
         encoded = json.dumps(clean, separators=(",", ":"), allow_nan=False)
         now = utc()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
-            current_rev = int(row[0]) if row else 0
-            if type(expected_revision) is not int or expected_revision != current_rev:
-                raise Conflict("Reviews changed in another tab. Reload before saving.")
-            if kind == "clear_event":
-                existing = db.execute(
-                    "SELECT 1 FROM current_reviews WHERE pos=? AND founder_id=?",
-                    (pos, founder_id),
-                ).fetchone()
-                if existing is None:
-                    raise ValueError("This founder has no saved review to revert")
-            cur = db.execute(
-                "INSERT INTO revisions (pos, founder_id, operation, created_at) VALUES (?,?,?,?)",
-                (pos, founder_id, encoded, now),
+        row = db.execute("SELECT COALESCE(MAX(revision), 0) FROM revisions").fetchone()
+        current_rev = int(row[0]) if row else 0
+        if type(expected_revision) is not int or expected_revision != current_rev:
+            raise Conflict("Reviews changed in another tab. Reload before saving.")
+        if kind == "clear_event":
+            existing = db.execute(
+                "SELECT 1 FROM current_reviews WHERE pos=? AND founder_id=?",
+                (pos, founder_id),
+            ).fetchone()
+            if existing is None:
+                raise ValueError("This founder has no saved review to revert")
+        cur = db.execute(
+            "INSERT INTO revisions (pos, founder_id, operation, created_at) VALUES (?,?,?,?)",
+            (pos, founder_id, encoded, now),
+        )
+        new_rev = int(cur.lastrowid)
+        if kind == "clear_event":
+            db.execute(
+                "DELETE FROM current_reviews WHERE pos=? AND founder_id=?",
+                (pos, founder_id),
             )
-            new_rev = int(cur.lastrowid)
-            if kind == "clear_event":
-                db.execute(
-                    "DELETE FROM current_reviews WHERE pos=? AND founder_id=?",
-                    (pos, founder_id),
-                )
-            else:
-                db.execute(
-                    """
-                    INSERT INTO current_reviews (pos, founder_id, operation, revision, updated_at)
-                    VALUES (?,?,?,?,?)
-                    ON CONFLICT(pos, founder_id) DO UPDATE SET
-                        operation=excluded.operation,
-                        revision=excluded.revision,
-                        updated_at=excluded.updated_at
-                    """,
-                    (pos, founder_id, encoded, new_rev, now),
-                )
+        else:
+            db.execute(
+                """
+                INSERT INTO current_reviews (pos, founder_id, operation, revision, updated_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(pos, founder_id) DO UPDATE SET
+                    operation=excluded.operation,
+                    revision=excluded.revision,
+                    updated_at=excluded.updated_at
+                """,
+                (pos, founder_id, encoded, new_rev, now),
+            )
         return new_rev
 
 
