@@ -358,6 +358,7 @@ function outcome(r) {
 }
 function kind(r) {
   const label = outcome(r);
+  if (Object.hasOwn(r, "first_kink_frame")) return label;
   return label === "no division" && r.pi_status === "probably_dead" ? "probably dead (PI)" : label;
 }
 function when(r) {
@@ -1110,6 +1111,25 @@ function card() {
   if (r.raw_decision && r.raw_decision !== r.decision) {
     line("p", "Auto: " + (outcomes[r.raw_decision] || r.raw_decision));
   }
+  if (!editing && Object.hasOwn(r, "first_kink_frame")) {
+    const markers = document.createElement("div");
+    markers.className = "card-actions";
+    for (const [label, title, frame] of [
+      ["K", "First kink", r.first_kink_frame],
+      ["S", "Visible septum", r.visible_septum_frame],
+      ["P", "Physical separation", r.physical_separation_frame],
+      ["Consensus", "Automatic division estimate", r.raw_division_frame],
+      ["Confirmed", "Confirming observation", r.confirmation_frame],
+    ]) {
+      if (!Number.isInteger(frame) || frame < 0 || frame > maxFrame()) continue;
+      const marker = button(label + " · f " + frame, () => jump({ i: chosen, t: frame }).catch(failure), markers);
+      marker.title = title + " · frame " + frame;
+      marker.ariaLabel = marker.title;
+    }
+    if (markers.children.length) el.append(markers);
+    const flags = (r.flags || []).filter(flag => ["edge_centroid", "small_f0"].includes(flag));
+    if (flags.length) line("p", "Review flags · " + flags.join(", "));
+  }
   if (r.note) line("p", "Comment: " + r.note);
   if (Array.isArray(r.failure_tags) && r.failure_tags.length) {
     line("p", "Tags: " + r.failure_tags.map((t) => (t === r.primary_tag ? "★ " + t : t)).join(", "));
@@ -1333,6 +1353,8 @@ function card() {
     if (v === "division") {
       r.division_frame = up;
       r.last_single_frame = lo;
+    } else {
+      r.division_frame = r.last_single_frame = null;
     }
     if (v === "loss") r.last_valid_frame = lo;
     if (doubletOverride !== null) r.is_doublet = doubletOverride;

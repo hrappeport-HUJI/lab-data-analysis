@@ -324,6 +324,12 @@ function bootViewer(B, opts = {}) {
   const ROWS = Array.from({ length: N }, (_, i) => {
     const r = { i, id: B.ids[i] };
     for (const k in B.data) r[k] = B.data[k][i];
+    // Keep missing classifications selectable in mixed caches and blank in downloads.
+    for (const k of ["fixed_band", "morphology", "relative_2x_control"]) {
+      if (COLS[k]?.kind !== "category") continue;
+      if (r[k] == null) r[k] = "Unknown";
+      else if (typeof r[k] === "boolean") r[k] = r[k] ? "yes" : "no";
+    }
     return r;
   });
   const ROW_BY_ID = new Map(ROWS.map(r => [r.id, r]));
@@ -937,7 +943,7 @@ function bootViewer(B, opts = {}) {
         };
         const lines = [headers.map(esc).join(",")];
         for (const r of filtered) {
-          lines.push(colKeys.map(k => esc(r[k])).join(","));
+          lines.push(colKeys.map(k => esc(B.data[k][r.i])).join(","));
         }
         const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
         const url = URL.createObjectURL(blob);
@@ -1049,7 +1055,7 @@ function bootViewer(B, opts = {}) {
       execute: () => ({
         rows: N,
         columns: Object.fromEntries(Object.entries(COLS).map(([k, m]) => {
-          const v = B.data[k];
+          const v = ROWS.map(r => r[k]);
           if (m.kind === "category") return [k, { label: m.label, kind: "category", counts: Object.fromEntries(m.order.map(o => [o, v.filter(x => x === o).length])) }];
           const nums = v.filter(ok);
           return [k, { label: m.label, kind: "number", n: nums.length, min: Math.min(...nums), median: median(nums), max: Math.max(...nums) }];

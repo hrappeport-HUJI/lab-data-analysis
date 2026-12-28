@@ -279,7 +279,7 @@ def apply_standalone_review(rec, op, frames=None, *, n_frames=None):
     merged = dict(rec)
     raw_dec = rec.get("decision")
     merged["raw_decision"] = raw_dec
-    merged["raw_division_frame"] = rec.get("division_frame")
+    merged["raw_division_frame"] = rec.get("raw_division_frame", rec.get("division_frame"))
     merged["raw_last_single_frame"] = rec.get("last_single_frame")
     merged["raw_last_valid_frame"] = rec.get("last_valid_frame")
     merged["raw_event_frame"] = rec.get("event_frame")

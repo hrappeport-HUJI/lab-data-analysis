@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from .engine.contract import has_event_fields, project_event
+
 # Every decision a founder can have in a run or a review. Readers (workbench, analysis) must cover all.
 DECISIONS = (
     "division",
@@ -107,12 +109,16 @@ def summarize(project, data):
         if not usable.get((field, end, structure), True):
             current = set()
             reason = "baseline_unusable"
-        event = colony_events.get(founder["id"]) if current else None
+        evidence = colony_events.get(founder["id"])
+        event = evidence if current else None
         if event is not None:
+            through = event.get("confirmation_frame")
+            if through is None:
+                through = event["upper_frame"]
             late = sorted(
                 q["frame"] for q in data["quality_overrides"]
                 if q["field"] == field and q["channel"] == structure and not q["usable"]
-                and node["frame"] <= q["frame"] <= event["upper_frame"]
+                and node["frame"] <= q["frame"] <= through
                 and run_usable.get((field, q["frame"], structure), True)
             )
             if late:
@@ -270,5 +276,7 @@ def summarize(project, data):
             "review_source": override.get("source_viewer", "") if override else "",
             "review_required": not bool(override),
         }
+        if data.get("graph_scope") == "unified" or has_event_fields(evidence or {}):
+            row.update(project_event(evidence or {}, decision, upper))
         output.append(row)
     return output

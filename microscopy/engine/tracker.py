@@ -9,6 +9,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 from skimage.feature import match_template
 
+from .contract import consensus, event_scalars
 from .faint_recovery import cell_optics, crop, darkness, early, gate, phase_support, recover
 from .registration import Shift, optical_qc, prepare, register
 from .septum_filament import agar, band, could_be_long, profile
@@ -85,17 +86,12 @@ class PositionResult:
             row = asdict(event)
             row.pop("observations")
             accepted = [o for o in event.observations if o.area]
-            lengths = [o.length for o in accepted if o.morphology == "continuous" and o.outcome == "continue"]
-            peak = max(lengths, default=None)
-            row.update(founder_id=f"Pos{self.field}-F{event.founder_id}", division_frame=event.upper_frame,
+            row.update(founder_id=f"Pos{self.field}-F{event.founder_id}",
                        first_kink_or_constriction=event.div_frame_kink, visible_septum=event.div_frame_septum,
                        physical_separation=event.div_frame_separation, contains_gap=bool(event.gaps),
                        observed_frames=[o.frame for o in accepted], is_doublet="f0_doublet" in event.flags,
-                       last_identity_frame=event.last_valid_frame, max_length_px=peak,
-                       fixed_band=None if peak is None else band(peak),
-                       control_median_division_length_px=self.control_median_division_length,
-                       relative_2x_control=None if self.control_median_division_length is None
-                       else event.filament_onset is not None)
+                       last_identity_frame=event.last_valid_frame,
+                       **event_scalars(event, self.control_median_division_length))
             yield row
 
 
@@ -298,7 +294,7 @@ def _division(e):
         if e.div_frame_septum is None and o.ridges:
             e.div_frame_septum = o.frame
     dates = [e.div_frame_kink, e.div_frame_septum, split]
-    e.upper_frame = split if e.div_frame_kink is None else min(e.div_frame_kink + 2*e.expected_frame_step, split)
+    e.upper_frame = consensus(e.div_frame_kink, split, e.expected_frame_step)
     e.lower_frame = max((o.frame for o in obs if o.frame < e.upper_frame and
                          o.source == "filtered" and o.outcome == "continue"), default=None)
     for key, a, b in [("septum_minus_kink", 1, 0), ("separation_minus_kink", 2, 0),
@@ -379,7 +375,8 @@ def _observe(track, parts, ids, source, frame, image, background, raw, shift, co
     rel = None if control is None else bool(single and g.length >= 2*control)
     o = Observation(frame, outcome, ids, source, int(mask.sum()), g.length, g.waist, g.solidity,
                     g.prominence, g.ridges, g.morphology, band(g.length) if single else None, rel)
-    if rel and obs and obs[-1].relative and e.filament_onset is None:
+    if (rel and obs and obs[-1].relative and frame - obs[-1].frame == e.expected_frame_step
+            and e.filament_onset is None):
         e.filament_onset = obs[-1].frame
     obs.append(o)
     if source != "filtered":
@@ -581,12 +578,15 @@ class PositionTracker:
     """One field in acquisition order. Only the most recent planes remain resident."""
 
     def __init__(self, field="", *, control_median_division_length=None, adapter: Adapter = associate,
-                 grid=4, expected_frame_step=1):
+                 grid=4, expected_frame_step=1, edge_margin_px=10):
         control = control_median_division_length
         if control is not None and (not np.isfinite(control) or control <= 0):
             raise ValueError("need a positive control length")
         if expected_frame_step < 1 or grid < 1:
             raise ValueError("need a positive frame step and grid size")
+        if not np.isfinite(edge_margin_px) or edge_margin_px < 0:
+            raise ValueError("need a non-negative edge margin")
+        self.edge_margin_px = edge_margin_px
         self.result = PositionResult(str(field), [], [], [], [], control)
         self.step, self.grid, self.adapter = expected_frame_step, grid, adapter
         self.reference, self.active, self.founders = {}, {}, {}
@@ -717,6 +717,10 @@ class PositionTracker:
             _pair_verdicts(founders, active, frame)
         # Discover long objects independently even after founder tracking has stopped.
         minimum = min(100, 2*control) if control else 100
+        if not index and areas.any():
+            log_areas = np.log(areas[areas > 0])
+            median = np.median(log_areas)
+            small_limit = median - 3 * 1.4826 * np.median(np.abs(log_areas - median))
         for k, box in enumerate(boxes, 1):
             if box is None or k in used:
                 continue
@@ -736,6 +740,11 @@ class PositionTracker:
             t = -(len(result.filaments)+1) if index else k
             y, x = centers[k]
             e = Event(result.field, t, k, float(x), float(y), expected_frame_step=self.step)
+            if not index:
+                if min(x, y, labels.shape[1] - 1 - x, labels.shape[0] - 1 - y) < self.edge_margin_px:
+                    e.flag("edge_centroid")
+                if np.log(areas[k]) < small_limit:
+                    e.flag("small_f0")
             (result.filaments if index else result.founders).append(e)
             tr = Track(e, [p])
             if status != "usable":
@@ -772,10 +781,11 @@ class PositionTracker:
 
 def run_position(frames, labels_raw, labels_filtered, phase_loader, *, field="",
                  control_median_division_length=None, adapter: Adapter = associate,
-                 bad_frames=(), grid=4, shifts=None, expected_frame_step=1) -> PositionResult:
+                 bad_frames=(), grid=4, shifts=None, expected_frame_step=1, edge_margin_px=10) -> PositionResult:
     """Replay arrays or loaders indexed by acquisition number, optionally with shared shifts."""
     tracker = PositionTracker(field, control_median_division_length=control_median_division_length,
-                              adapter=adapter, grid=grid, expected_frame_step=expected_frame_step)
+                              adapter=adapter, grid=grid, expected_frame_step=expected_frame_step,
+                              edge_margin_px=edge_margin_px)
     for frame in map(int, frames):
         image = np.asarray(_load(phase_loader, frame))
         labels = np.asarray(_load(labels_filtered, frame))

@@ -539,8 +539,8 @@ class PositionDataset:
                 raw_dec = CANONICAL_TO_VIEWER_DECISION.get(row["raw_decision"], row["raw_decision"])
                 eff_dec = CANONICAL_TO_VIEWER_DECISION.get(row["decision"], row["decision"])
                 merged["raw_decision"] = raw_dec
-                merged["raw_division_frame"] = (
-                    to_idx(row["raw_upper_frame"]) if raw_dec == "divided" else None
+                merged["raw_division_frame"] = rec.get(
+                    "raw_division_frame", to_idx(row["raw_upper_frame"]) if raw_dec == "divided" else None
                 )
                 merged["raw_last_single_frame"] = (
                     to_idx(row["raw_lower_frame"]) if raw_dec == "divided" else None
@@ -552,7 +552,8 @@ class PositionDataset:
 
                 merged["decision"] = eff_dec
                 merged["reviewed"] = bool(row["reviewed"])
-                if row["reviewed"]:
+                # A structure-frame exclusion can invalidate an unreviewed automatic call.
+                if row["reviewed"] or ("raw_division_frame" in rec and eff_dec != rec.get("decision")):
                     if eff_dec == "divided":
                         merged["last_single_frame"] = to_idx(row["lower_frame"])
                         merged["division_frame"] = to_idx(row["upper_frame"])

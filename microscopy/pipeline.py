@@ -272,7 +272,9 @@ def _prepare_frame(job, *, state=None):
 
 def _baseline_founders(cfg, field, frame, first_frame, labels, current):
     founders = []
-    margin = cfg.get("founders", {}).get("edge_margin_px", 3)
+    # Unified tracks carry centroid and size review flags from the baseline plane.
+    unified = cfg.get("tracking", {}).get("events") == "unified"
+    margin = 0 if unified else cfg.get("founders", {}).get("edge_margin_px", 3)
     radius = cfg.get("founders", {}).get("isolation_px", 0)
     for node in current:
         x0, y0, x1, y1 = node["bbox"]
@@ -411,6 +413,10 @@ def _follow_field(job):
                 "total": len(records), "updated": utc()})
     print(f"Processed field {field} ({fi+1}/{n_selected})", flush=True)
     events = colony.finish(records[-1]["frame"]) if colony_started else {}
+    if unified:
+        # Keep the worker return tuple small and avoid rereading full observation histories.
+        write_json(directory / "prepared" / f"{fi:04}_filaments.json",
+                   list(colony.filament_tracks()))
     if colony_started:
         # Keep only what the founder events refer to (plus every baseline object). Storing every
         # object of every frame made one 24-field run.json 5.9 GB, too large to load in 16 GB RAM.
@@ -708,7 +714,13 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
             result["graph_scope"] = "founder_colonies" if tp["events"] == "colony" else tp["events"]
             if tp["events"] == "unified":
                 from .engine.bridge import engine_digest
+                from .engine.contract import ENGINE_SCHEMA, write_filament_tracks
 
+                result["engine_schema"] = ENGINE_SCHEMA
+                write_filament_tracks(directory / "filament_tracks.csv", (
+                    row for fi in range(len(selected))
+                    for row in json.loads((directory / "prepared" / f"{fi:04}_filaments.json").read_bytes())
+                ))
                 result["engine_digest"] = engine_digest({"step": int(cfg.get("expected_frame_step", 1)),
                                                          **tp.get("unified", {})})
                 result["mask_digest"] = digest(inputs["frames"] or {

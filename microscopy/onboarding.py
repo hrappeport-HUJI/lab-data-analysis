@@ -1226,6 +1226,7 @@ def _run_unified(ctx):
 
     from .adapters.mask_source import FrameMasks
     from .engine.bridge import UnifiedEvents, engine_digest
+    from .engine.contract import ENGINE_SCHEMA, EVENT_FIELDS, write_filament_tracks
     from .pipeline import _baseline_founders, _extract_nodes
     from .position_viewer.cache import _assigned_polygons, _records_and_assignments
     from .storage import atomic_path, digest, file_digest
@@ -1235,8 +1236,10 @@ def _run_unified(ctx):
     entries = ctx["entries"]
     field_index = {p: i for i, p in enumerate(sorted(e["pos"] for e in entries))}
     step = ctx["expected_frame_step"]
-    engine_hash = engine_digest({"step": step})
-    metrics = []
+    options = {key: ctx[key] for key in ("control_median_division_length", "edge_margin_px")
+               if ctx.get(key) is not None}
+    engine_hash = engine_digest({"step": step, **options})
+    metrics, tracks = [], []
     manifest, sources_by_pos, mask_hashes = [], {}, {}
     # Check every requested pair before opening the staging cache or starting tracking.
     for entry in entries:
@@ -1285,7 +1288,7 @@ def _run_unified(ctx):
             channels = _build_sources(info, structure)
             masks = sources_by_pos.get(pos)
             methods[pos] = masks.layout if masks else "omnipose" if frames else "none"
-            tracker = UnifiedEvents(pos, fi, frames, expected_frame_step=step)
+            tracker = UnifiedEvents(pos, fi, frames, expected_frame_step=step, **options)
             nodes, founders = {}, []
             monitor = FocusMonitor(TrackerConfig())
             with TemporaryDirectory(dir=root) as tmp:
@@ -1306,7 +1309,8 @@ def _run_unified(ctx):
                     current = _extract_nodes(labels, fi, pos, frame, time_s, f"{frame}.npz")
                     if not ordinal:
                         monitor = FocusMonitor(TrackerConfig(), image, labels)
-                        founders = _baseline_founders({}, pos, frame, frame, labels, current)
+                        founders = _baseline_founders({"tracking": {"events": "unified"}}, pos, frame,
+                                                      frame, labels, current)
                         derived, current, _ = tracker.start(frame, pair, image, current, founders)
                     else:
                         derived, current, _ = tracker.update(frame, pair, image, current, time_s=time_s)
@@ -1331,6 +1335,7 @@ def _run_unified(ctx):
 
                 _write_position(root, entry, info["times"], records, channels, overlays, tracking={
                     "preset": "unified", "structure_channel": structure, "frames": info["frames"],
+                    "engine_schema": ENGINE_SCHEMA,
                     "manifest_digest": manifest_hash, "engine_digest": engine_hash,
                     "mask_digest": digest(mask_hashes if masks else mask_hashes.get(pos, {})),
                     "segmentation_method": methods[pos], "rescale": ctx["rescale"] if not masks else None,
@@ -1338,12 +1343,16 @@ def _run_unified(ctx):
                     **_cache_focus_metadata(channels, structure, len(timeline), monitor),
                 })
                 _write_json(root / pos / "evidence.json", tracker.evidence())
+                tracks.extend(tracker.filament_tracks())
                 for rec in records:
                     metrics.append({"pos": pos, "founder_id": rec["founder_id"], "decision": rec["decision"],
                                     "event_frame": rec["event_frame"], "segmentation_method": methods[pos],
+                                    **{k: rec.get(k) for k in EVENT_FIELDS},
                                     **{k: rec.get(k) for k in ("area0", "max_area", "last_area", "growth_ratio")}})
         _check_cancelled(ctx)
         _write_json(root / "positions.json", entries)
+    tracks_path = ctx["out_dir"] / "filament_tracks.csv"
+    write_filament_tracks(tracks_path, tracks)
     output = ctx["out_dir"] / "unified_metrics.csv"
     if metrics:
         with atomic_path(output) as tmp, tmp.open("w", encoding="utf-8", newline="") as stream:
@@ -1352,6 +1361,7 @@ def _run_unified(ctx):
             writer.writerows(metrics)
     return {"preset": "unified", "cache_dir": str(ctx["cache_dir"]), "positions": len(entries),
             "metrics_csv": str(output) if metrics else None, "total_founders": len(metrics),
+            "filament_tracks_csv": str(tracks_path),
             "segmentation_methods": methods, "used_threshold_fallback": False}
 
 
@@ -1441,6 +1451,8 @@ def run_onboarding(
     masks_dir: str | Path | None = None,
     rescale: float | None = None,
     expected_frame_step: int = 1,
+    control_median_division_length: float | None = None,
+    edge_margin_px: float | None = None,
     mask_numbering: str = "auto",
     mask_frame_pattern: str | None = None,
     pretrained_model: str | Path | None = None,
@@ -1503,6 +1515,8 @@ def run_onboarding(
             "discovery": check["discovery"],
             "mask_numbering": mask_numbering,
             "expected_frame_step": expected_frame_step,
+            "control_median_division_length": control_median_division_length,
+            "edge_margin_px": edge_margin_px,
             "rescale": rescale,
             "mask_frame_pattern": mask_frame_pattern,
             "masks_dir": Path(masks_dir).resolve() if masks_dir else None,
@@ -1584,6 +1598,9 @@ def main(argv=None):
     run.add_argument("--masks-dir", type=Path, help="Optional folder of precomputed label masks")
     run.add_argument("--rescale", type=float, help="Rescale for live unified Omnipose segmentation")
     run.add_argument("--expected-frame-step", type=int, default=1, help="Unified structure frame cadence")
+    run.add_argument("--control-median-division-length", type=float,
+                     help="Independent control median division length in pixels for unified tracking")
+    run.add_argument("--edge-margin-px", type=float, help="Unified centroid review margin (default 10 px)")
     run.add_argument("--no-omnipose", action="store_false", dest="use_omnipose", default=True,
                      help="Disable Omnipose GPU segmentation and use CPU phase thresholding")
     run.add_argument("--allow-threshold-fallback", action="store_true",
@@ -1625,6 +1642,7 @@ def main(argv=None):
         structure_channel=args.structure_channel,
         frame_interval_s=args.frame_interval_s, frame_origin=args.frame_origin, z_slice=args.z_slice,
         expected_frame_step=args.expected_frame_step, rescale=args.rescale,
+        control_median_division_length=args.control_median_division_length, edge_margin_px=args.edge_margin_px,
         masks_dir=args.masks_dir, mask_numbering=args.mask_numbering, mask_frame_pattern=args.mask_frame_pattern,
         pretrained_model=args.pretrained_model,
         min_cell_area_px=args.min_cell_area_px,

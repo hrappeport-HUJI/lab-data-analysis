@@ -1,5 +1,7 @@
 """Frozen result snapshots, founder summaries, descriptive plots, planned tests."""
 
+import shutil
+
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
@@ -43,9 +45,19 @@ def analyze(project, run_id=None, reviewed_only=False):
         {"run_id": run_id, "reviewed_only": bool(reviewed_only), **review},
     )
     write_json(out / "config_snapshot.json", p.config)
-    pd.DataFrame(
+    table = pd.DataFrame(
         [{k: v for k, v in r.items() if k != "observation_ids"} for r in selected]
-    ).to_csv(out / "founders.csv", index=False)
+    )
+    if data.get("graph_scope") == "unified":
+        from .engine.contract import FRAME_FIELDS
+
+        for key in FRAME_FIELDS:
+            if key in table:
+                table[key] = table[key].astype("Int64")
+        tracks = p.run_path(run_id) / "filament_tracks.csv"
+        if tracks.is_file():
+            shutil.copyfile(tracks, out / tracks.name)
+    table.to_csv(out / "founders.csv", index=False)
     pd.DataFrame(data["observations"]).to_csv(out / "observations.csv", index=False)
     pd.DataFrame(measurements).to_csv(out / "measurements.csv", index=False)
     values = []
