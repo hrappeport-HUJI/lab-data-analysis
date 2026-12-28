@@ -91,7 +91,7 @@ def _collect_from_project(project_dir, run_id=None):
 
 def _collect_from_cache(cache_dirs, reviews_db, positions_file=None):
     roots = [Path(d).resolve() for d in cache_dirs]
-    store = StandaloneReviewStore(reviews_db)
+    store = StandaloneReviewStore.for_cache(reviews_db, roots, positions_file)
     revision, ops_by_key = store.snapshot()
 
     default_pos = roots[0] / "positions.json"

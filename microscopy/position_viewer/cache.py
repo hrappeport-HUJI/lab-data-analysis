@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from operator import index
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import numpy as np
 from scipy import ndimage
@@ -25,6 +26,11 @@ def _write_json(path, data):
                                separators=(",", ":")), encoding="utf-8")
 
 
+def _write_cache_identity(root):
+    """Even identical ordinal records from separate runs need distinct reviews."""
+    _write_json(root / "cache_manifest.json", {"cache_id": uuid4().hex})
+
+
 @contextmanager
 def _new_cache(output_dir):
     """Publish a complete cache on the same filesystem, keeping existing caches intact."""
@@ -36,6 +42,7 @@ def _new_cache(output_dir):
         root = Path(staging) / "cache"
         root.mkdir()
         yield root
+        _write_cache_identity(root)
         if output.is_dir():
             output.rmdir()  # fails safely if another process populated the destination
         root.rename(output)

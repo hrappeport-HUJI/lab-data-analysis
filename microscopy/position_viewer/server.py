@@ -236,7 +236,9 @@ class PositionDataset:
         if project_dir is not None:
             self._bind_project(project_dir, run_id)
         elif reviews_db is not None:
-            self.review_store = StandaloneReviewStore(reviews_db)
+            self.review_store = StandaloneReviewStore.for_cache(
+                reviews_db, self.cache_roots, self.positions_file
+            )
 
     @staticmethod
     def _default_actor():

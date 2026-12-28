@@ -825,7 +825,7 @@ def build_viewer_cache(
     import os
     import shutil
     from skimage.measure import find_contours
-    from microscopy.position_viewer.cache import _anchors_from_assigned_frame
+    from microscopy.position_viewer.cache import _anchors_from_assigned_frame, _write_cache_identity
 
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -1031,4 +1031,5 @@ def build_viewer_cache(
 
     (root / "positions.json").write_text(json.dumps(positions_meta, indent=2), encoding="utf-8")
     _write_csv(root / "explorer_metrics.csv", explorer_rows)
+    _write_cache_identity(root)
     return root

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
 
 from ..review import _normalize_event_metadata
 from ..storage import Conflict, utc
+from ._format import component
 
 CANONICAL_TO_VIEWER_DECISION = {
     "division": "divided",
@@ -20,6 +22,41 @@ CANONICAL_TO_VIEWER_DECISION = {
 }
 
 
+def cache_fingerprint(cache_dirs, positions_file=None):
+    """Identify the effective tracking inputs, independent of their absolute paths.
+
+    Match viewer/report precedence for overlapping roots. Legacy caches without a
+    cache ID are identified by their tracking metadata, including the run, manifest,
+    frame map and founder records. Ignore presentation labels and derived indexes.
+    """
+    roots = [Path(d) for d in cache_dirs]
+    if not roots:
+        raise ValueError("A cache directory is required")
+    index = Path(positions_file) if positions_file is not None else roots[0] / "positions.json"
+    if positions_file is not None or index.is_file():
+        positions = {component(str(p["pos"])) for p in json.loads(index.read_bytes())}
+    else:
+        positions = {p.name for root in roots if root.is_dir() for p in root.iterdir() if p.is_dir()}
+    identity = sha256()
+    found = False
+    for pos in sorted(positions):
+        for root in roots:
+            path = root / pos / "tracking.json"
+            if not path.is_file():
+                continue
+            meta = json.loads(path.read_bytes())
+            for key in ("condition", "strain", "label"):
+                meta.pop(key, None)
+            manifest = root / "cache_manifest.json"
+            record = (pos, json.loads(manifest.read_bytes()) if manifest.is_file() else None, meta)
+            identity.update(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+            found = True
+            break
+    if not found:
+        raise ValueError("Cannot fingerprint a cache without tracking metadata")
+    return "v1:" + identity.hexdigest()
+
+
 class StandaloneReviewStore:
     """Append-only audited SQLite review store keyed by (pos, founder_id).
 
@@ -28,11 +65,33 @@ class StandaloneReviewStore:
     concurrency via integer revisions) with :class:`microscopy.storage.Project`.
     """
 
-    def __init__(self, path):
+    @classmethod
+    def for_cache(cls, path, cache_dirs, positions_file=None):
+        return cls(path, cache_fingerprint=cache_fingerprint(cache_dirs, positions_file))
+
+    def __init__(self, path, *, cache_fingerprint=None):
+        """Bind a cache once. A bare path remains usable for history and hub counts."""
+        self.cache_fingerprint = cache_fingerprint
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect():
-            pass
+        with self.connect() as db:
+            if cache_fingerprint is not None:
+                if not isinstance(cache_fingerprint, str) or not cache_fingerprint.strip():
+                    raise ValueError("A nonempty cache fingerprint is required")
+                # Serialize concurrent first opens, including adoption of an unstamped
+                # legacy database. Never change the binding, even after a clear_event.
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS cache_identity ("
+                    "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), cache_fingerprint TEXT NOT NULL)"
+                )
+                db.execute("INSERT OR IGNORE INTO cache_identity VALUES (1, ?)", (cache_fingerprint,))
+                stored = db.execute("SELECT cache_fingerprint FROM cache_identity WHERE singleton=1").fetchone()
+                if stored[0] != cache_fingerprint:
+                    raise ValueError(
+                        f"Cache fingerprint mismatch for {self.path}. "
+                        "Use the original tracking cache or a separate reviews database for this run."
+                    )
 
     @contextmanager
     def connect(self):
