@@ -40,6 +40,7 @@ from scipy.stats import theilslopes
 
 from microscopy.cell_length import area_length, longest_skeleton_path, measure_mask
 from microscopy.colony import field_shift
+from microscopy.events import first_observation_gap
 
 LABEL_OVERLAP_STRIDE = 1 << 20
 
@@ -747,6 +748,7 @@ def track_position(
         "pop_median_length_px": round(pop_med_len, 2),
         "length_threshold_px": round(length_threshold, 2),
         "cutoff_frame": cutoff_frame,
+        "num_frames": num_frames,
         "n_usable_frames": len(usable_frames),
         "frame_quality": frame_rows,
         "tracks": track_rows,
@@ -881,6 +883,15 @@ def build_viewer_cache(
 
         records: list[dict] = []
         track_to_rec: dict[int, int] = {}
+        # An analysis prefix can end before the viewer recording. Both the
+        # acquisition and the analysis must support a full-window negative.
+        window = range(max(res.get("num_frames", 0), n_viewer_frames,
+                           int(acq_frames[-1]) + 1 if acq_frames else 0))
+        usable = {q["frame"] for q in res.get("frame_quality", ()) if q["usable"]}
+        observed: dict[int, set[int]] = {}
+        for row in tframes:
+            if row["frame"] in usable:
+                observed.setdefault(row["track"], set()).add(row["frame"])
         for idx, tr in enumerate(tracks):
             track_to_rec[int(tr["track"])] = idx
             if not tr["confirmed"]:
@@ -889,9 +900,15 @@ def build_viewer_cache(
             elif tr["end"] == "divided":
                 decision = "divided"
                 ev_acq = tr["division_frame"] if tr["division_frame"] is not None else tr["last_frame"]
-            else:
+            elif (tr["end"] == "cutoff" and res.get("cutoff_frame") is None
+                  and tr["birth"] == "founder" and tr["first_frame"] == 0
+                  and tr["last_frame"] == len(window) - 1
+                  and first_observation_gap(window, observed.get(tr["track"], set())) is None):
                 decision = "no_division"
-                ev_acq = tr["max_frame"]
+                ev_acq = tr["last_frame"]
+            else:
+                decision = "unresolved"
+                ev_acq = tr["last_frame"]
 
             f_base = _map_frame(tr["first_frame"])
             f_div = _map_frame(tr["division_frame"]) if decision == "divided" else None

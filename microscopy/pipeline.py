@@ -282,7 +282,7 @@ def _follow_field(job):
     threshold_used = plan["threshold_used"]
     events_mode = tp.get("events")
     if events_mode == "colony":
-        colony = ColonyEvents(tp.get("colony"))
+        colony = ColonyEvents(tp.get("colony"), expected_frame_step=cfg.get("expected_frame_step", 1))
     elif events_mode == "founder_v2":
         colony = FounderV2Events(tp.get("founder_v2"), project_root=project_root, field=field, cfg=cfg)
     else:
