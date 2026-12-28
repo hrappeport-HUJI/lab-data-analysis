@@ -491,3 +491,26 @@ def test_pair_support_follows_registered_positions_and_can_repeat_after_one_miss
     for e in r.founders:
         assert e.decision == "no_division" and e.partner_id is not None
         assert [vote["partner"] for vote in e.phase_votes] == [e.partner_id, None, e.partner_id]
+
+
+def test_fragmented_clipped_split_is_excluded_even_if_daughters_enter_later():
+    from microscopy.engine.registration import Shift
+    labels, _ = division_movie()
+    clipped = [m[64:] for m in labels]
+    clipped[4][:, 111:][clipped[4][:, 111:] == 2] = 3
+    clipped[5:] = [np.roll(m, 8, axis=0) for m in clipped[5:]]
+    shifts = [Shift() for _ in clipped]
+    shifts[5] = Shift(dy=-8)
+    e, = replay(clipped, shifts=shifts).founders
+    assert e.decision == "exclude" and "fragmented_split" in e.flags
+
+
+def test_consensus_counts_two_structure_steps():
+    from microscopy.engine.tracker import Event, Observation, finalize
+    e = Event("", 1, 1, 0, 0, decision="division", expected_frame_step=3)
+    for frame in range(2, 20, 3):
+        e.observations.append(Observation(frame, "divide" if frame >= 14 else "continue",
+                                         area=100 if frame == 2 else 150, length=30,
+                                         waist=.5 if frame == 5 else 1., solidity=.9))
+    finalize(e)
+    assert (e.div_frame_kink, e.upper_frame, e.div_frame_separation) == (5, 11, 14)
