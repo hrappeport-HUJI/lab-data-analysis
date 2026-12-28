@@ -41,6 +41,7 @@ from skimage.filters import threshold_otsu
 import tifffile
 
 from . import micromanager
+from .adapters.mask_source import load_mask_stack as _load_mask_stack
 from .founder_tracker import (
     FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels, pick_pi_channel,
 )
@@ -345,96 +346,6 @@ def discover_raw_experiment(
         "field_data": field_summaries,
         "used_micromanager_metadata": used_mm,
     }
-
-
-def _load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
-                     numbering: str = "auto", frame_pattern: str | None = None) -> list[np.ndarray] | None:
-    """Resolve the entire position before reading any per-frame masks."""
-    if masks_dir is None or not frames:
-        return None
-    root = Path(masks_dir)
-    sources = []
-    for stem in (f"Pos{pos}", pos):
-        folder = root / stem
-        if folder.is_dir():
-            sources.append(folder)
-        sources.extend(path for ext in (".npz", ".npy") if (path := root / (stem + ext)).is_file())
-    if len(sources) != 1:
-        raise ValueError(f"Expected one mask source for Pos{pos}, found {sources}")
-    source = sources[0]
-    if source.is_file():
-        plane_frames = None
-        if source.suffix == ".npz":
-            with np.load(source, allow_pickle=False) as archive:
-                stack = archive["labels"]
-                if "frames" in archive:
-                    plane_frames = archive["frames"]
-        else:
-            stack = np.load(source, allow_pickle=False)
-        if stack.ndim != 3:
-            raise ValueError(f"Expected a stack of 2-D masks in {source}, got shape {stack.shape}")
-        if plane_frames is None:
-            if len(stack) != len(frames):
-                raise ValueError(
-                    f"Expected exactly {len(frames)} masks in structure-frame order in {source}, "
-                    f"got {len(stack)}. For indexed stacks supply NPZ arrays 'labels' and 'frames'."
-                )
-            indices = range(len(stack))
-        else:
-            if plane_frames.shape != (len(stack),) or not np.issubdtype(plane_frames.dtype, np.integer):
-                raise ValueError(f"Expected one integer acquisition frame per mask in {source}")
-            by_frame = {int(frame): i for i, frame in enumerate(plane_frames)}
-            if len(by_frame) != len(stack):
-                raise ValueError(f"Duplicate mask frame numbers in {source}")
-            missing = sorted(set(frames) - by_frame.keys())
-            if missing:
-                raise ValueError(f"Missing masks for acquisition frames {missing} in {source}")
-            indices = [by_frame[frame] for frame in frames]
-        return [np.asarray(stack[i], dtype=np.int32) for i in indices]
-
-    by_number = defaultdict(list)
-    pattern = re.compile(frame_pattern) if frame_pattern else None
-    if pattern and "frame" not in pattern.groupindex:
-        raise ValueError("Mask frame pattern requires a named group (?P<frame>...)")
-    for path in source.iterdir():
-        if not path.is_file() or path.suffix.lower() not in {".npy", ".tif", ".tiff"}:
-            continue
-        if pattern:
-            match = pattern.fullmatch(path.stem)
-            if match:
-                by_number[int(match["frame"])].append(path)
-            continue
-        # Micro-Manager filenames include both a frame number and a slice.
-        mm = re.fullmatch(r"img_(\d+)_.+_\d+(?:_.*)?", path.stem)
-        numbers = [mm[1]] if mm else re.findall(r"\d+", path.stem)
-        if len(numbers) > 1:
-            raise ValueError(f"Ambiguous mask filename {path.name}. Set --mask-frame-pattern.")
-        if numbers:
-            by_number[int(numbers[0])].append(path)
-    conventions = {"acquisition": frames, "index": range(len(frames))}
-    if numbering not in ("auto", *conventions):
-        raise ValueError(f"Unknown mask numbering {numbering!r}")
-    choices = conventions if numbering == "auto" else {numbering: conventions[numbering]}
-    matches = set()
-    problems = []
-    for name, numbers in choices.items():
-        hits = [by_number[n] for n in numbers]
-        invalid = [fr for fr, paths in zip(frames, hits) if len(paths) != 1]
-        if invalid:
-            problems.append(f"{name}: missing or ambiguous at frames {invalid}")
-            continue
-        paths = tuple(group[0] for group in hits)
-        if len(set(paths)) == len(paths):
-            matches.add(paths)
-        else:
-            problems.append(f"{name}: multiple frames match the same mask")
-    if len(matches) > 1:
-        problems.append("both acquisition and index numbering give complete but different mappings")
-    if len(matches) != 1:
-        raise ValueError(f"Missing or ambiguous mask mapping for Pos{pos}: {problems}. "
-                         "Use --mask-numbering to select a complete convention.")
-    return [np.asarray(np.load(p, allow_pickle=False) if p.suffix.lower() == ".npy"
-                       else tifffile.imread(p), dtype=np.int32) for p in matches.pop()]
 
 
 def _threshold_colony_mask(plane: np.ndarray, *, dark_cells: bool = True) -> np.ndarray:

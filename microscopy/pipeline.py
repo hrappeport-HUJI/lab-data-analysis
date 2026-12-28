@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 from . import __version__
-from .adapters import get_adapter
+from .adapters import get_adapter, mask_source
 from .colony import ColonyEvents
 from .founder_tracker import FounderV2Events
 from .images import read_frame, quality
@@ -170,11 +170,13 @@ def _sidecar(directory, fi, frame):
     return directory / "prepared" / f"{fi:04}_{frame:09}.json"
 
 
-def _save_labels_npz(stream, labels):
-    array = labels.astype(np.uint16) if labels.max(initial=0) < 65536 else labels
+def _save_labels_npz(stream, labels, **extra):
     with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        with archive.open("labels.npy", "w") as entry:
-            np.lib.format.write_array(entry, array, allow_pickle=False)
+        for name, array in {"labels": labels, **extra}.items():
+            if array.max(initial=0) < 65536:
+                array = array.astype(np.uint16)
+            with archive.open(name + ".npy", "w") as entry:
+                np.lib.format.write_array(entry, array, allow_pickle=False)
 
 
 def _extract_nodes(labels, fi, field, frame, time_s, label_file):
@@ -230,28 +232,27 @@ def _prepare_frame(job, *, state=None):
     q["usable"] = minimum is None or q["focus_score"] >= minimum
     q["reason"] = "" if q["usable"] else "focus_below_configured_threshold"
     saved = reuse / f"{frame:09}.npz" if reuse is not None else None
-    if q["usable"] and saved is not None and saved.exists():
-        # Resuming: this frame was segmented by an earlier, identically configured run.
-        with np.load(saved) as stored:
-            labels = validate_labels(stored["labels"], image.shape)
-    else:
-        labels = (
-            validate_labels(
-                segmenter.segment(image, context=record, parameters=fsp),
-                image.shape,
-            )
-            if q["usable"]
-            else None
-        )
+    paired = fsp.get("layout") in {"paired", "phoenix"}
+    pair = None
+    if q["usable"]:
+        if saved is not None and saved.exists():
+            with np.load(saved, allow_pickle=False) as stored:
+                pair = mask_source.MaskPair.restore(stored, image.shape, paired)
+        elif paired:
+            pair = segmenter.segment_pair(image, context=record, parameters=fsp)
+        else:
+            labels = segmenter.segment(image, context=record, parameters=fsp)
+            pair = mask_source.MaskPair(validate_labels(labels, image.shape))
 
     label_file = f"labels/{fi:04}_{frame:09}.npz"
     current = []
-    if labels is not None:
+    if pair is not None:
+        labels = pair.labels_filtered
         check_disk(directory)
         fd, temporary = tempfile.mkstemp(prefix=".labels-", suffix=".npz", dir=directory / "labels")
         try:
             with os.fdopen(fd, "wb") as stream:
-                _save_labels_npz(stream, labels)
+                _save_labels_npz(stream, labels, **pair.arrays())
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, directory / label_file)
@@ -259,6 +260,9 @@ def _prepare_frame(job, *, state=None):
             if os.path.exists(temporary):
                 os.unlink(temporary)
         current = _extract_nodes(labels, fi, field, frame, record["time_s"], label_file)
+        if paired:
+            for node in current:
+                node.update(source="filtered", original_label=int(pair.filtered_ids[node["label"]]))
     # These sidecars are produced afresh for this run, never trusted across resumes.
     # A completion marker is published only after its atomic label-plane replacement.
     write_json(_sidecar(directory, fi, frame),
@@ -426,13 +430,17 @@ def _segmentation_inputs(cfg, segmenter, records_by_field):
     files = {name: file_digest(path) for name, path in found}
     frames = {}
     input_path = getattr(segmenter, "input_path", None)
-    if input_path is not None:
-        for field, records in records_by_field.items():
-            paths = {r["frame"]: Path(input_path(r, sp)) for r in records}
-            frames[field] = {
-                str(frame): file_digest(path) if path.is_file() else None for frame, path in paths.items()
-            }
+    input_paths = getattr(segmenter, "input_paths", None)
     code = {}
+    if input_paths is not None:
+        code[mask_source.__name__] = file_digest(mask_source.__file__)
+    if input_paths is not None or input_path is not None:
+        for field, records in records_by_field.items():
+            frames[field] = {}
+            for record in records:
+                paths = input_paths(record, sp) if input_paths else [Path(input_path(record, sp))]
+                hashes = [file_digest(path) if path.is_file() else None for path in paths]
+                frames[field][str(record["frame"])] = hashes[0] if len(hashes) == 1 else hashes
     for cls in type(segmenter).__mro__[:-1]:
         name = f"{cls.__module__}.{cls.__qualname__}"
         try:
@@ -554,6 +562,9 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
                             or type(tracker).__name__ not in {"OverlapTracker", "CentroidTracker", "CellLineageTracker"}):
             raise ValueError("Parallel segmentation requires stateless reference adapters")
         plans = [_field_plan(p, cfg, baseline_only, field) for field in selected]
+        if hasattr(segmenter, "preflight"):
+            for plan in plans:
+                segmenter.preflight(plan["records"], plan["parameters"])
         write_json(directory / "field_plan.json", plans)
         for folder in ("progress", "labels", "prepared"):
             (directory / folder).mkdir(exist_ok=True)
