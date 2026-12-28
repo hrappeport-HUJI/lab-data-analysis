@@ -311,6 +311,31 @@ def _label_polygons(labels):
         yield label, polygons
 
 
+def _records_and_assignments(rows, events, timeline, nodes):
+    records = []
+    assignments = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        idx = len(records)
+        event = events.get(row["id"], {})
+        obs_list = [nodes[oid] for oid in row["observation_ids"] if oid in nodes]
+        records.append(_record(row, event, timeline, obs_list))
+        for node in obs_list:
+            assignments[node["frame"]][node["label"]].append(idx)
+
+    return records, assignments
+
+
+def _assigned_polygons(labels, owners):
+    assigned, unassigned = defaultdict(list), []
+    for label, polygons in _label_polygons(labels):
+        if label in owners:
+            for idx in owners[label]:
+                assigned[idx].extend(polygons)
+        else:
+            unassigned.extend(polygons)
+    return assigned, unassigned, labels
+
+
 def _project_position(root, project, run, field, rows, manifest, nodes):
     run_id = run["run_id"]
     structure = run["config"]["structure_channel"]
@@ -332,17 +357,8 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
         acquired = sorted(timeline[f] for f in by_channel[ch])
         channels[ch] = (acquired, lambda idx, ch=ch: read_frame(project, field, frames[idx], ch))
 
-    records = []
-    assignments = defaultdict(lambda: defaultdict(list))
     paths = {n["frame"]: n["labels_file"] for n in nodes.values()}
-    for row in rows:
-        idx = len(records)
-        event = run.get("founder_events", {}).get(row["id"], {})
-        obs_list = [nodes[oid] for oid in row["observation_ids"] if oid in nodes]
-        records.append(_record(row, event, timeline, obs_list))
-        for node in obs_list:
-            assignments[node["frame"]][node["label"]].append(idx)
-
+    records, assignments = _records_and_assignments(rows, run.get("founder_events", {}), timeline, nodes)
     field_index = run["fields"].index(field)
 
     def overlays(idx):
@@ -355,19 +371,12 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
                 return {}, [], None
             file = candidate
         labels = label_image(project, run_id, {"labels_file": file})
-        assigned, unassigned = defaultdict(list), []
-        owners = assignments.get(frame, {})
-        for label, polygons in _label_polygons(labels):
-            if label in owners:
-                for idx in owners[label]:
-                    assigned[idx].extend(polygons)
-            else:
-                unassigned.extend(polygons)
-        return assigned, unassigned, labels
+        return _assigned_polygons(labels, assignments.get(frame, {}))
 
     entry = _entry(field, project.config.get("conditions", {}).get(field, ""))
     _write_position(root, entry, times, records, channels, overlays, tracking={
         "run_id": run_id,
+        **{key: run[key] for key in ("mask_digest", "engine_digest") if key in run},
         "manifest_digest": project.config["manifest_digest"],
         "frames": frames,
         "structure_channel": structure,

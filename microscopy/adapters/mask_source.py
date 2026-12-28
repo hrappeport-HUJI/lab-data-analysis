@@ -45,11 +45,13 @@ class MaskPair:
     @classmethod
     def restore(cls, archive, shape, paired):
         """Validate both planes and their reversible maps before reuse."""
+        if archive.files.count("labels") != 1:
+            raise ValueError("Missing or ambiguous saved labels")
         labels = _validated(archive["labels"], shape)
         if not paired:
             return cls(labels)
         required = {"labels_raw", "filtered_ids", "raw_ids"}
-        if not required.issubset(archive.files):
+        if any(archive.files.count(key) != 1 for key in required):
             raise ValueError("Incomplete saved mask pair")
         raw = _validated(archive["labels_raw"], shape)
         maps = []
@@ -57,7 +59,8 @@ class MaskPair:
             ids = archive[key]
             if (ids.ndim != 1 or ids.dtype.kind not in "iu" or not ids.size or ids[0] != 0
                     or np.any(ids[1:] <= ids[:-1]) or ids[-1] > np.iinfo(np.int32).max
-                    or not np.array_equal(np.union1d(plane, [0]), np.arange(len(ids)))):
+                    or int(plane.max(initial=0)) + 1 != len(ids)
+                    or not np.bincount(plane.ravel())[1:].all()):
                 raise ValueError(f"Invalid saved mask map {key}")
             maps.append(ids.astype(np.int32))
         return cls(labels, raw, *maps)
@@ -203,3 +206,42 @@ def load_mask_stack(masks_dir: Path | None, pos: str, frames: list[int],
         data = np.load(path, allow_pickle=False) if path.suffix.lower() == ".npy" else tifffile.imread(path)
         planes.append(_legacy_plane(data))
     return planes
+
+
+class FrameMasks:
+    """Resolve onboarding inputs once, without loading a whole paired movie into RAM."""
+
+    def __init__(self, root, field, frames, numbering="auto", frame_pattern=None):
+        self.paths = {}
+        self.legacy = None
+        root = Path(root)
+        halves = [root / name / f"Pos{field}" for name in ("labels_raw", "labels_filtered")]
+        folder = root / f"Pos{field}"
+        remote = any(path.is_dir() for path in halves)
+        archives = folder.is_dir() and any(folder.glob("*.npz"))
+        if remote or archives:
+            other = [root / field, *(root / (stem + ext) for stem in (field, folder.name)
+                                    for ext in (".npy", ".npz"))]
+            if (any(p.exists() for p in other) or (remote and folder.exists())
+                    or (archives and any(p.suffix.lower() in {".npy", ".tif", ".tiff"} for p in folder.iterdir()))):
+                raise ValueError(f"Ambiguous mask sources for Pos{field}")
+            self.layout = "phoenix" if remote else "paired"
+            for frame in frames:
+                paths = input_paths(root, field, frame, self.layout)
+                for path in paths:
+                    if not path.is_file():
+                        raise FileNotFoundError(f"Missing mask for Pos{field} frame {frame}: {path}")
+                self.paths[frame] = paths
+            if archives:
+                with np.load(self.paths[frames[0]][0], allow_pickle=False) as archive:
+                    if not {"labels_filtered", "labels_raw"}.intersection(archive.files):
+                        self.layout = "legacy"
+        else:
+            self.layout = "legacy"
+            stack = load_mask_stack(root, field, frames, numbering, frame_pattern)
+            self.legacy = dict(zip(frames, stack))
+
+    def read(self, frame, shape):
+        if self.legacy is not None:
+            return MaskPair.from_planes(self.legacy[frame], shape)
+        return read_pair(self.paths[frame], shape, self.layout)

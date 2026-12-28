@@ -19,7 +19,7 @@ from .adapters import get_adapter, mask_source
 from .colony import ColonyEvents
 from .founder_tracker import FounderV2Events
 from .images import read_frame, quality
-from .storage import Project, utc, write_json, digest, file_digest
+from .storage import Project, atomic_path, utc, write_json, digest, file_digest
 from .system import lower_priority
 from importlib.metadata import version, PackageNotFoundError
 import platform
@@ -270,6 +270,38 @@ def _prepare_frame(job, *, state=None):
     return fi, frame
 
 
+def _baseline_founders(cfg, field, frame, first_frame, labels, current):
+    founders = []
+    margin = cfg.get("founders", {}).get("edge_margin_px", 3)
+    radius = cfg.get("founders", {}).get("isolation_px", 0)
+    for node in current:
+        x0, y0, x1, y1 = node["bbox"]
+        reason = (
+            "edge"
+            if min(x0, y0, labels.shape[1] - x1, labels.shape[0] - y1)
+            < margin
+            else ""
+        )
+        if radius > 0:
+            mask = labels == node["label"]
+            nearby = ndimage.binary_dilation(
+                mask, iterations=int(radius)
+            )
+            if np.any(nearby & (labels > 0) & ~mask):
+                reason = "not_isolated"
+        founders.append(
+            {
+                "id": node["id"],
+                "observation_id": node["id"],
+                "field": field,
+                "baseline_frame": frame,
+                "delayed_start": frame != first_frame,
+                "excluded_reason": reason,
+            }
+        )
+    return founders
+
+
 def _follow_field(job):
     if len(job) == 7:
         cfg, tracker, directory, n_selected, fi, plan, project_root = job
@@ -285,14 +317,24 @@ def _follow_field(job):
     baseline = None
     threshold_used = plan["threshold_used"]
     events_mode = tp.get("events")
-    if events_mode == "colony":
+    unified = events_mode == "unified"
+    planes = {}
+    if unified:
+        from .engine.bridge import UnifiedEvents
+
+        project = Project(project_root)
+        colony = UnifiedEvents(field, fi, [r["frame"] for r in records],
+                               expected_frame_step=int(cfg.get("expected_frame_step", 1)),
+                               baseline_only=cfg.get("analysis_scope") == "baseline_only",
+                               **tp.get("unified", {}))
+    elif events_mode == "colony":
         colony = ColonyEvents(tp.get("colony"), expected_frame_step=cfg.get("expected_frame_step", 1))
     elif events_mode == "founder_v2":
         colony = FounderV2Events(tp.get("founder_v2"), project_root=project_root, field=field, cfg=cfg)
     else:
         colony = None
     colony_started = False
-    default_skip = events_mode == "founder_v2"
+    default_skip = events_mode in {"founder_v2", "unified"}
     skip_links = colony is not None and bool(tp.get("skip_pairwise_links", default_skip))
 
     for record in records:
@@ -309,41 +351,29 @@ def _follow_field(job):
             if colony_started:
                 colony.skip(frame)
             continue
-        with np.load(directory / f"labels/{fi:04}_{frame:09}.npz") as stored:
-            labels = validate_labels(stored["labels"], prepared["shape"])
+        paired = cfg.get("segmentation", {}).get("layout") in {"paired", "phoenix"}
+        with np.load(directory / f"labels/{fi:04}_{frame:09}.npz", allow_pickle=False) as stored:
+            pair = mask_source.MaskPair.restore(stored, prepared["shape"], paired)
+        labels = pair.labels_filtered
         can_start = frame == records[0]["frame"] or cfg.get("founders", {}).get(
             "allow_delayed_start", False
         )
         if baseline is None and can_start:
             baseline = frame
-            margin = cfg.get("founders", {}).get("edge_margin_px", 3)
-            radius = cfg.get("founders", {}).get("isolation_px", 0)
-            for node in current:
-                x0, y0, x1, y1 = node["bbox"]
-                reason = (
-                    "edge"
-                    if min(x0, y0, labels.shape[1] - x1, labels.shape[0] - y1)
-                    < margin
-                    else ""
-                )
-                if radius > 0:
-                    mask = labels == node["label"]
-                    nearby = ndimage.binary_dilation(
-                        mask, iterations=int(radius)
-                    )
-                    if np.any(nearby & (labels > 0) & ~mask):
-                        reason = "not_isolated"
-                founders.append(
-                    {
-                        "id": node["id"],
-                        "observation_id": node["id"],
-                        "field": field,
-                        "baseline_frame": frame,
-                        "delayed_start": frame != records[0]["frame"],
-                        "excluded_reason": reason,
-                    }
-                )
-        if colony is not None:
+            founders = _baseline_founders(cfg, field, frame, records[0]["frame"], labels, current)
+        if unified and (colony_started or baseline == frame):
+            image = read_frame(project, field, frame, cfg["structure_channel"])
+            if colony_started:
+                derived, current, optical = colony.update(frame, pair, image, current, time_s=record["time_s"])
+            else:
+                derived, current, optical = colony.start(frame, pair, image, current, founders)
+                colony_started = True
+            q["optical"] = optical
+            if derived is not None:
+                with atomic_path(directory / current[0]["labels_file"]) as temp, temp.open("wb") as stream:
+                    _save_labels_npz(stream, derived)
+                labels = derived
+        elif colony is not None:
             if colony_started:
                 colony.update(frame, labels, current)
             elif baseline == frame:
@@ -364,7 +394,13 @@ def _follow_field(job):
                 )
             elif type(tracker).__name__ == "CellLineageTracker":
                 tracker.reset()
-        observations.extend(current)
+        if unified:
+            planes[f"{field}|{frame}"] = (current[0]["labels_file"] if current
+                                           else f"labels/{fi:04}_{frame:09}.npz")
+        if unified and colony_started and frame != baseline:
+            observations.extend(n for n in current if n["id"] in colony.accepted)
+        else:
+            observations.extend(current)
         # Heartbeat: lets a person or agent see that a long run is progressing (or has stalled).
         write_json(directory / "progress" / f"{fi:04}.json",
                    {"field": field, "frame": frame, "done": len(qc), "total": len(records), "updated": utc()})
@@ -375,12 +411,14 @@ def _follow_field(job):
                 "total": len(records), "updated": utc()})
     print(f"Processed field {field} ({fi+1}/{n_selected})", flush=True)
     events = colony.finish(records[-1]["frame"]) if colony_started else {}
-    planes = {}
     if colony_started:
         # Keep only what the founder events refer to (plus every baseline object). Storing every
         # object of every frame made one 24-field run.json 5.9 GB, too large to load in 16 GB RAM.
         # Label planes stay on disk and are listed so measurements still see all cells.
-        planes = {f"{o['field']}|{o['frame']}": o["labels_file"] for o in observations}
+        planes.update({f"{o['field']}|{o['frame']}": o["labels_file"] for o in observations})
+        if unified:
+            write_json(directory / "prepared" / f"{fi:04}_evidence.json",
+                       colony.evidence(), indent=None)
         keep = {f["observation_id"] for f in founders}
         for event in events.values():
             keep.update(event["observation_ids"])
@@ -420,7 +458,7 @@ def _segmentation_inputs(cfg, segmenter, records_by_field):
     """Fingerprint of what the label planes depend on besides the images and the settings.
 
     ``files``: model weights and other files named by the segmentation settings or held by the segmenter.
-    ``frames``: per field, one file per frame for segmenters that read them (null: not there yet).
+    ``frames``: per field, one or more files per frame for file-backed segmenters (null if missing).
     ``code``: source of the segmenter's classes, as whole modules except for a class defined in the
     launching script, which is itself edited to add ``resume_from``. ``code_commit`` is recorded for information only,
     so that a run which failed in tracking can be resumed after a fix that leaves segmentation alone.
@@ -664,10 +702,18 @@ def run(project, *, segmenter=None, tracker=None, fields=None, baseline_only=Fal
             "founders": founders,
             "quality": qc,
         }
-        if tp.get("events") in {"colony", "founder_v2"}:
+        if tp.get("events") in {"colony", "founder_v2", "unified"}:
             result["founder_events"] = founder_events
             result["label_planes"] = label_planes
-            result["graph_scope"] = "founder_v2" if tp.get("events") == "founder_v2" else "founder_colonies"
+            result["graph_scope"] = "founder_colonies" if tp["events"] == "colony" else tp["events"]
+            if tp["events"] == "unified":
+                from .engine.bridge import engine_digest
+
+                result["engine_digest"] = engine_digest({"step": int(cfg.get("expected_frame_step", 1)),
+                                                         **tp.get("unified", {})})
+                result["mask_digest"] = digest(inputs["frames"] or {
+                    path.name: file_digest(path) for path in (directory / "labels").glob("*.npz")
+                })
         if field_thresholds:
             result["field_thresholds"] = field_thresholds
         if resume_from:

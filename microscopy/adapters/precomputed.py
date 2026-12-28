@@ -1,4 +1,11 @@
-"""Import a single filtered plane or a raw/filtered pair by acquisition frame."""
+"""Import by acquisition frame under segmentation.labels_dir.
+
+Legacy Pos{field}/{frame:09d}.npz reads labels and applies min_area_px.
+Layout "paired" reads labels_raw and labels_filtered from a single archive
+with the same name or an img_ prefix. Layout "phoenix" reads labels from
+separate labels_raw and labels_filtered trees, each using the img_ prefix.
+Paired layouts never refilter either plane.
+"""
 import numpy as np
 
 from . import mask_source, register_segmenter
