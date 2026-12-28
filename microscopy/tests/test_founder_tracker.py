@@ -634,6 +634,23 @@ def test_mosaic_no_tile_seam_split_and_full_frame_fallback():
     assert ff_canvas.shape == (H, W)
 
 
+def test_interrupted_npz_write_preserves_previous_labels(tmp_path, monkeypatch):
+    path = tmp_path / "labels.npz"
+    original = np.ones((8, 8), dtype=np.int32)
+    save_npz_zlib1(path, original)
+
+    def fail(fh, *args, **kwargs):
+        fh.write(b"partial")
+        raise OSError("write interrupted")
+
+    monkeypatch.setattr(np.lib.format, "write_array", fail)
+    with pytest.raises(OSError, match="interrupted"):
+        save_npz_zlib1(path, original * 2)
+    with np.load(path) as archive:
+        np.testing.assert_array_equal(archive["labels"], original)
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_pipeline_founder_v2_end_to_end(tmp_path):
     """End-to-end pipeline.run with tracking.events='founder_v2' + summarize + workbench."""
     import json

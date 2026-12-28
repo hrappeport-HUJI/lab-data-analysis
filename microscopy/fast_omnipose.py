@@ -38,6 +38,7 @@ from microscopy.founder_tracker import (
     filter_phase_dark_labels,
 )
 from microscopy.gpu_lock import gpu_lock, gpu_lock_disabled
+from microscopy.storage import atomic_path
 
 # Network shape of bact_phase_omni (boundary-field Omnipose model, 2 input channels, 2D).
 # cellpose_omni sets these itself only when given model_type, so a custom file needs them spelled out.
@@ -402,11 +403,11 @@ def unpack_mosaic_labels(
 
 def save_npz_zlib1(path: str | Path, labels: np.ndarray) -> None:
     """Write ``labels`` to an ``.npz`` archive with fast zlib level-1 compression."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     max_val = int(labels.max()) if labels.size else 0
     arr = labels.astype(np.uint16 if max_val < 65535 else np.uint32, copy=False)
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+    with atomic_path(path) as temporary, zipfile.ZipFile(
+        temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as zf:
         with zf.open("labels.npy", "w", force_zip64=True) as fh:
             np.lib.format.write_array(fh, arr, allow_pickle=False)
 
