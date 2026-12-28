@@ -13,6 +13,7 @@ import numpy as np
 from scipy import ndimage
 from skimage.measure import find_contours
 
+from ..engine.contract import ENGINE_SCHEMA, has_event_fields, project_event
 from ..events import summarize
 from ..images import read_frame
 from ..review import label_image
@@ -265,6 +266,9 @@ def _record(row, event, timeline, obs_list=()):
         delayed_start=bool(row.get("delayed_start")),
         flags=list(event.get("flags") or ()),
     )
+    evidence = row if has_event_fields(row) else event
+    if has_event_fields(evidence):
+        rec.update(project_event(evidence, row["decision"], row["upper_frame"], timeline=timeline))
     for key in _EVENT_NUMERIC_FIELDS:
         val = _finite_number(event.get(key))
         if val is not None:
@@ -377,6 +381,7 @@ def _project_position(root, project, run, field, rows, manifest, nodes):
     _write_position(root, entry, times, records, channels, overlays, tracking={
         "run_id": run_id,
         **{key: run[key] for key in ("mask_digest", "engine_digest") if key in run},
+        **({"engine_schema": ENGINE_SCHEMA} if run.get("graph_scope") == "unified" else {}),
         "manifest_digest": project.config["manifest_digest"],
         "frames": frames,
         "structure_channel": structure,

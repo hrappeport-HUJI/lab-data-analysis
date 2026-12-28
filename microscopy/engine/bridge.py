@@ -7,6 +7,7 @@ import numpy as np
 
 from ..events import first_observation_gap
 from ..storage import digest, file_digest
+from .contract import filament_rows, project_event
 from .tracker import Action, PositionTracker, associate
 
 
@@ -133,6 +134,9 @@ class UnifiedEvents:
                 self.accepted.update(accepted)
         return derived, nodes, asdict(quality)
 
+    def filament_tracks(self):
+        return filament_rows(self.tracker.result)
+
     def evidence(self):
         result = self.tracker.result
         return dict(quality=[asdict(q) for q in result.quality], seed_audit=result.seed_audit,
@@ -185,11 +189,7 @@ class UnifiedEvents:
                 last_area=areas[-1] if areas else None,
                 growth_ratio=round(max(areas)/areas[0], 4) if areas else None,
                 div_frame_kink=row["div_frame_kink"], div_frame_septum=row["div_frame_septum"],
-                div_frame_separation=row["div_frame_separation"], confirmation_frame=row["confirmation_frame"],
-                division_frame=row["division_frame"] if decision == "division" else None,
-                filament_onset=row["filament_onset"],
-                max_length_px=row["max_length_px"], fixed_band=row["fixed_band"],
-                relative_2x_control=row["relative_2x_control"],
-                control_median_division_length_px=row["control_median_division_length_px"],
+                div_frame_separation=row["div_frame_separation"], filament_onset=row["filament_onset"],
+                **project_event(row, decision, upper),
             )
         return events
