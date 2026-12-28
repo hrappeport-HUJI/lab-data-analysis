@@ -43,6 +43,7 @@ colony-wide object graphs. Key mechanisms:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -2096,14 +2097,18 @@ def track_founder(
     )[founder_id]
 
 
-def _pick_channel(explicit: Any, fluorescence: Sequence[str], keywords: tuple[str, ...]) -> str | None:
+def pick_pi_channel(fluorescence: Sequence[str], explicit: Any = None) -> str | None:
+    """Prefer a PI token over red-channel aliases, preserving the original name."""
     if explicit is not None:
         return str(explicit) if explicit else None
+    fallback = None
     for ch in fluorescence:
-        low = str(ch).lower()
-        if any(k in low for k in keywords):
-            return str(ch)
-    return None
+        tokens = set(re.split(r"[\W_]+", ch.casefold()))
+        if "pi" in tokens:
+            return ch
+        if fallback is None and tokens & {"mcherry", "mcherrydapi", "rfp"}:
+            fallback = ch
+    return fallback
 
 
 class FounderV2Events:
@@ -2133,12 +2138,11 @@ class FounderV2Events:
         self.field = field
         self.structure_channel = cfg["structure_channel"]
         fluor = list(cfg.get("fluorescence_channels", []))
-        self.pi_channel = _pick_channel(
-            p.get("pi_channel") if "pi_channel" in p else None, fluor, ("mcherry", "pi")
-        )
-        self.yfp_channel = _pick_channel(
-            p.get("yfp_channel") if "yfp_channel" in p else None, fluor, ("yfp",)
-        )
+        self.pi_channel = pick_pi_channel(fluor, p.get("pi_channel"))
+        yfp = p.get("yfp_channel")
+        if yfp is None:
+            yfp = next((ch for ch in fluor if "yfp" in ch.lower()), None)
+        self.yfp_channel = str(yfp) if yfp else None
         self._project = None
         self.tracker: FieldTracker | None = None
         self.baseline = 0
@@ -2244,6 +2248,7 @@ class FounderV2Events:
                 "observation_ids": obs_ids,
                 "growth_ratio": res.growth_ratio,
                 "elongation_ratio": res.elongation_ratio,
+                "pi_channel": self.pi_channel,
                 "pi_0": res.pi_0,
                 "pi_max": res.pi_max,
                 "pi_last": res.pi_last,

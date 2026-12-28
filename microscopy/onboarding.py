@@ -41,7 +41,9 @@ from skimage.filters import threshold_otsu
 import tifffile
 
 from . import micromanager
-from .founder_tracker import FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels
+from .founder_tracker import (
+    FieldTracker, FocusMonitor, TrackerConfig, group_frame0_founders, merge_small_labels, pick_pi_channel,
+)
 from .position_viewer._format import component, natural_key
 from .position_viewer.cache import _label_polygons, _new_cache, _write_json, _write_position
 from .position_viewer.review_store import StandaloneReviewStore
@@ -830,7 +832,6 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
     allow_fallback = bool(ctx.get("allow_threshold_fallback", False))
 
     fluor_channels = [ch for ch in ctx["discovery"]["channels"] if ch != structure]
-    pi_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("pi", "mcherry", "rfp"))), None)
     yfp_ch = next((ch for ch in fluor_channels if any(k in ch.lower() for k in ("yfp", "gfp", "cfp"))), None)
 
     entries = ctx["entries"]
@@ -881,6 +882,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                 _check_cancelled(ctx)
                 pos = entry["pos"]
                 finfo = ctx["discovery"]["field_data"][pos]
+                pi_ch = pick_pi_channel([ch for ch in fluor_channels if ch in finfo["channels"]])
                 frames = finfo["channels"].get(structure, [])
                 times = finfo["times"]
                 n_frames = len(frames)
@@ -901,6 +903,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                             "frames": finfo["frames"],
                             "structure_channel": structure,
                             "preset": "founder_v2",
+                            "pi_channel": pi_ch,
                             "pretrained_model": pretrained_model,
                             "min_cell_area_px": tcfg.min_cell_area_px,
                             "min_cell_area_px_source": area_source,
@@ -1230,6 +1233,7 @@ def _run_founder_v2(ctx: dict[str, Any], *, pretrained_model: str | Path | None 
                         "frames": finfo["frames"],
                         "structure_channel": structure,
                         "preset": "founder_v2",
+                        "pi_channel": pi_ch,
                         "pretrained_model": pretrained_model,
                         "min_cell_area_px": tcfg.min_cell_area_px,
                         "min_cell_area_px_source": area_source,

@@ -24,6 +24,7 @@ from microscopy.founder_tracker import (
     group_frame0_founders,
     measure_footprint_channels,
     merge_small_labels,
+    pick_pi_channel,
     score_frame0_founder,
     track_field,
     track_founder,
@@ -292,6 +293,14 @@ def test_focus_qc_pause_does_not_burn_max_gap():
     assert TrackerConfig().focus_drop_ratio == 0
     assert not unpaused.contains_defocus_pause
     assert (unpaused.decision, unpaused.tracking_end_reason) == ("lost", "missing")
+
+
+def test_pi_channel_requires_whole_tokens_and_prefers_pi():
+    assert pick_pi_channel(["Epi-GFP", "spindle", "DAPI"]) is None
+    assert pick_pi_channel(["Epi-GFP", "mCherry"]) == "mCherry"
+    assert pick_pi_channel(["Epi-GFP", "mCherry", "Epi_PI-1"]) == "Epi_PI-1"
+    assert pick_pi_channel(["PI"], explicit="Red") == "Red"
+    assert pick_pi_channel(["PI"], explicit=False) is None
 
 
 def test_pi_positive_death_in_track_vs_healthy_high_baseline_decay():
@@ -674,6 +683,7 @@ def test_pipeline_founder_v2_end_to_end(tmp_path):
 
     # Non-circular PI default: PI-surging founder is tracked to recording end and annotated
     events_by_fid = res["founder_events"]
+    assert {ev["pi_channel"] for ev in events_by_fid.values()} == {"mCherryDAPI"}
     statuses = sorted(ev["pi_status"] for ev in events_by_fid.values())
     assert statuses == ["divided", "low_pi", "probably_dead"]
     pi_ev = next(ev for ev in events_by_fid.values() if ev["pi_status"] == "probably_dead")

@@ -31,6 +31,8 @@ Use a fresh project to change acquisition semantics (channels/time/manifest). Ch
 
 ## Fluorescence recipes
 
+For `founder_v2`, the tracker and onboarding look for a case-insensitive `PI` token first, then the first `mCherry`, `mCherryDAPI` or `RFP` token. Punctuation and underscores separate tokens, so `Epi-GFP` alone supplies no PI signal. Check the recorded `pi_channel` in each project event or the position's `tracking.json`. In project mode, set `tracking.founder_v2.pi_channel` to the exact channel name to override detection or to `false` to disable it.
+
 ```json
 {
   "measurements": [

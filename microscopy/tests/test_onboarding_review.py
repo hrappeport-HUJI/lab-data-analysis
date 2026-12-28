@@ -65,6 +65,7 @@ def test_undefined_colony_net(tmp_path):
 def test_structure_sparse_timeline(tmp_path, preset):
     raw = tmp_path / "raw"
     images(raw, "Phase", [1, 3])
+    images(raw, "Epi-GFP", [1, 3], size=48)
     images(raw, "PI", [0, 2, 4], size=48)
     masks = tmp_path / "masks"
     masks.mkdir()
@@ -86,6 +87,8 @@ def test_structure_sparse_timeline(tmp_path, preset):
             assert [int(r["frame"]) for r in csv.DictReader(handle)] == [1, 3]
     else:
         record, = track["records"]
+        assert track["pi_channel"] == "PI"
+        assert record["pi_0"] is None
         assert record["baseline_frame"] == 1
         assert record["last_valid_frame"] == 3
         assert json.loads((folder / "a-2.json").read_text()) == {}
