@@ -11,7 +11,7 @@ Start with `lab-microscopy inspect RAW --config-template CONFIG.json`; do not co
 | `fluorescence_channels` | Explicit channel names, default empty. |
 | `frame_interval_s` | Default null; when supplied, elapsed time is frame index times interval. Use metadata CSV for nonzero/irregular acquisition timestamps. |
 | `exposure_ms` | Channel-to-exposure mapping; default empty/unknown. |
-| `metadata_csv` | Optional CSV, relative to the initial configuration file or absolute. Populates the immutable manifest; changing this file later does not change imported times. Blank fields fall back to the declared interval/channel exposure. |
+| `metadata_csv` | Optional CSV, relative to the initial configuration file or absolute. Populates the immutable manifest; changing this file later does not change imported times. Each supplied row must match an image by exact field, frame and channel. Import reports the match rate in `metadata_match` or lists unmatched keys on failure. Omitted rows and blank values fall back to the declared interval/channel exposure. |
 | `conditions` | Field string → condition label, e.g. `{"1":"A","2":"B"}`. Default `Unassigned`. Never baked into founder IDs. |
 | `biological_replicates` | Field string → independently assigned replicate ID. No implicit inference from field number. |
 | `pixel_size_um` | Optional declaration, currently stored for provenance; exported geometry remains pixels/pixels². |
@@ -30,6 +30,8 @@ Use a fresh project to change acquisition semantics (channels/time/manifest). Ch
 `founders`: `edge_margin_px=3`, `isolation_px=0`, `allow_delayed_start=false`. Candidates are components in the first acquired structure frame; edge candidates remain visible but excluded. Isolation filtering is off by default because a universal separation threshold would be unjustified. If enabled, components with a neighbor within the dilation radius are excluded. Connected components can contain two cells; use the split editor. Delayed start uses the first usable structure image, labels the founder as delayed, and cannot establish no division over the whole recording.
 
 ## Fluorescence recipes
+
+For `founder_v2`, the tracker and onboarding look for a case-insensitive `PI` token first, then the first `mCherry`, `mCherryDAPI` or `RFP` token. Punctuation and underscores separate tokens, so `Epi-GFP` alone supplies no PI signal. Check the recorded `pi_channel` in each project event or the position's `tracking.json`. In project mode, set `tracking.founder_v2.pi_channel` to the exact channel name to override detection or to `false` to disable it.
 
 ```json
 {
@@ -73,6 +75,8 @@ For `python -m microscopy.onboarding validate` and `run`, Micro-Manager metadata
 
 The viewer includes every acquired frame. Colony and founder analyses use the frames with the structure channel. Viewer record indices and the colony CSV's `frame_idx` refer to the full viewer timeline. The cache's `tracking.json` maps these indices to acquisition frame numbers and elapsed seconds. The colony CSV also includes the acquisition frame and time directly.
 
-Under `--masks-dir`, supply one stack or one directory per analyzed position. A stack's planes follow structure-frame order. In a directory, use a distinct numbered NPY or TIFF per structure frame (e.g. `mask_0002.npy`). Micro-Manager-style names such as `img_000000002_Phase_000.npy` use the frame number after `img_`. For other names containing several numbers, use `--mask-frame-pattern` with a regex matching the whole filename stem, for example `Pos\d+_mask_(?P<frame>\d+)`. Onboarding checks acquisition numbers and zero-based structure-frame indices across the whole position. If both give different complete mappings, select `--mask-numbering acquisition` or `--mask-numbering index`.
+Under `--masks-dir`, supply one stack or one directory per analyzed position. An NPY stack or NPZ `labels` array needs exactly one plane per structure frame, in structure-frame order. To include extra planes or use a different order, add a one-dimensional integer `frames` array to the NPZ with one unique acquisition frame number per plane. Onboarding selects planes by number and rejects missing structure frames.
+
+In a directory, use a distinct numbered NPY or TIFF per structure frame (e.g. `mask_0002.npy`). Micro-Manager-style names such as `img_000000002_Phase_000.npy` use the frame number after `img_`. For other names containing several numbers, use `--mask-frame-pattern` with a regex matching the whole filename stem, for example `Pos\d+_mask_(?P<frame>\d+)`. Onboarding checks acquisition numbers and zero-based structure-frame indices across the whole position. If both give different complete mappings, select `--mask-numbering acquisition` or `--mask-numbering index`.
 
 Colony fluorescence exports retain area when a net intensity is undefined. The channel's status is `empty_mask` for zero area, `background_unavailable` when dilation leaves no background pixels, and `ok` for a measured net intensity. Undefined net values are blank in CSV. Founder plots label a numeric observation endpoint only when exported no-division founders share a known structure-frame follow-up time.
