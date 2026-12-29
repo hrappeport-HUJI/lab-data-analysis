@@ -35,7 +35,7 @@ GPU jobs from all accounts must use the same lock. Windows defaults to `%Program
 
 ## Windows-specific traps
 
-- **`.js` served as `text/plain`.** Python's `mimetypes` reads the Windows registry, which on this PC maps `.js` to `text/plain`. Browsers then refuse the viewer's scripts and the page sits at "Connecting...". The viewer now sets content types explicitly. **Check web changes in a real browser**: tests that fetch files with `urllib` did not catch this.
+- **`.js` served as `text/plain`.** Python's `mimetypes` reads the Windows registry, which on this PC maps `.js` to `text/plain`. Browsers then refuse the viewer's scripts and the page sits at "Connecting...". The viewer now sets content types explicitly. Run `python microscopy/tools/drive_viewer.py check` to verify web changes in a real browser (use `doctor` to inspect browser availability).
 - **`-ErrorAction SilentlyContinue` hides "Access denied".** A non-administrator cannot read firewall rules, so a check for the viewer's rule reported "missing" when it existed. Check the error rather than suppressing it, or ask the user to check from an administrator shell.
 - **PowerShell variable names are case-insensitive.** `$S` and `$s` are the same variable.
 - **Symlinks need Developer Mode or administrator rights.** One test skips without them.
