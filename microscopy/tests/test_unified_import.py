@@ -290,3 +290,65 @@ def test_standalone_gap_cannot_publish_a_negative(tmp_path):
     rec, = read_json(tmp_path / "out/cache/1/tracking.json")["records"]
     assert rec["decision"] == "unresolved"
     assert (rec["last_valid_frame"], rec["event_frame"]) == (0, 1)
+
+
+def test_compare_runs_checks_derived_masks_and_missing_planes(tmp_path):
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    m = rod()
+    z = np.zeros_like(m)
+    orphan = np.roll(m, 35, axis=0)
+    data = [(phase(m), m, m), (phase(m), m * 71, orphan * 71), (phase(m), z, z)]
+    p = project(tmp_path / "src", data, frames=[0, 2, 4], expected_frame_step=2)
+    result = run(p)
+    run_dir = p.run_path(result["run_id"])
+    derived_rel = result["label_planes"]["1|2"]
+    assert derived_rel.startswith("derived/")
+
+    ref = tmp_path / "ref_run"
+    cand_same = tmp_path / "cand_same"
+    cand_derived_diff = tmp_path / "cand_derived_diff"
+    ref_missing = tmp_path / "ref_missing"
+    cand_missing = tmp_path / "cand_missing"
+    for dest in (ref, cand_same, cand_derived_diff, ref_missing, cand_missing):
+        shutil.copytree(run_dir, dest)
+
+    script = Path(__file__).resolve().parents[1] / "tools" / "compare_runs.py"
+
+    # 1. Identical copies -> exit 0, valid JSON on stdout, includes derived count & scope
+    r_same = subprocess.run([sys.executable, str(script), str(ref), str(cand_same), "--json"],
+                            capture_output=True, text=True)
+    assert r_same.returncode == 0
+    s_same = json.loads(r_same.stdout)
+    assert s_same["equivalent"] is True and s_same["incomplete"] is False
+    assert s_same["derived_label_planes"] >= 1
+    assert "filament_tracks.csv" in s_same["excluded_from_verdict"]
+
+    # 2. Mutate one pixel in the derived mask only -> exit 1 (must NOT certify equivalent)
+    derived_path = cand_derived_diff / derived_rel
+    with np.load(derived_path, allow_pickle=False) as archive:
+        arrays = {k: archive[k].copy() for k in archive.files}
+    arrays["labels"][0, 0] ^= 1
+    np.savez(derived_path, **arrays)
+    r_diff = subprocess.run([sys.executable, str(script), str(ref), str(cand_derived_diff), "--json"],
+                            capture_output=True, text=True)
+    assert r_diff.returncode == 1
+    s_diff = json.loads(r_diff.stdout)
+    assert s_diff["equivalent"] is False and s_diff["incomplete"] is False
+    assert s_diff["differences"] >= 1
+    assert derived_rel in r_diff.stderr
+
+    # 3. Delete the referenced derived plane from BOTH copies -> exit 2 (incomplete evidence)
+    (ref_missing / derived_rel).unlink()
+    (cand_missing / derived_rel).unlink()
+    r_miss = subprocess.run([sys.executable, str(script), str(ref_missing), str(cand_missing), "--json"],
+                            capture_output=True, text=True)
+    assert r_miss.returncode == 2
+    s_miss = json.loads(r_miss.stdout)
+    assert s_miss["equivalent"] is False and s_miss["incomplete"] is True
+    assert derived_rel in s_miss["missing_files"]["reference"]
+    assert derived_rel in s_miss["missing_files"]["candidate"]
+    assert derived_rel in r_miss.stderr
