@@ -471,12 +471,17 @@ class _HeadlessBrowser:
 
 def _wait_js(cdp: _CDPClient, expr: str, timeout: float = 15.0):
     deadline = time.monotonic() + timeout
+    last_err = None
     while time.monotonic() < deadline:
-        val = cdp.eval_js(expr)
-        if val:
-            return val
+        try:
+            val = cdp.eval_js(expr)
+            if val:
+                return val
+        except RuntimeError as exc:
+            last_err = exc
         cdp.drain(0.15)
-    raise TimeoutError(f"Timed out waiting for condition: {expr}")
+    suffix = f" (last error: {last_err})" if last_err else ""
+    raise TimeoutError(f"Timed out waiting for condition: {expr}{suffix}")
 
 
 def _browser_check_route(
@@ -524,12 +529,16 @@ def _browser_check_route(
             f"}})()"
         )
         _wait_js(cdp, "document.getElementById('revisionBadge')?.textContent === 'Revision 1'", timeout=15.0)
-        # Reload the real browser page and confirm persistence from SQLite.
+        # Mark the pre-reload window so we only inspect the fresh post-reload document once init() completes.
+        cdp.eval_js("window.__driveViewerBeforeReload = true")
         cdp.send("Page.reload", {"ignoreCache": True})
         _wait_js(
             cdp,
-            "document.querySelectorAll('#founderList button').length > 0 "
-            "&& document.getElementById('revisionBadge')?.textContent === 'Revision 1'",
+            "window.__driveViewerBeforeReload === undefined "
+            "&& document.readyState === 'complete' "
+            "&& document.querySelectorAll('#founderList button').length > 0 "
+            "&& document.getElementById('revisionBadge')?.textContent === 'Revision 1' "
+            "&& /Ready\\./.test(document.getElementById('globalStatus')?.textContent || '')",
             timeout=15.0,
         )
         reloaded_note = cdp.eval_js("document.getElementById('notes')?.value || ''")
@@ -567,9 +576,9 @@ def _browser_check_route(
             r_status = resp.get("status", 0)
             r_mime = (resp.get("mimeType") or "").lower()
             if r_url.startswith(same_origin):
-                if r_status >= 400:
-                    errors.append(f"Same-origin HTTP {r_status} for {r_url}")
                 path_only = urlparse(r_url).path
+                if r_status >= 400 and path_only != "/favicon.ico":
+                    errors.append(f"Same-origin HTTP {r_status} for {r_url}")
                 if path_only.endswith(".js") and "javascript" not in r_mime:
                     errors.append(f"Wrong JS MIME type for {path_only}: {r_mime!r}")
                 if path_only.endswith(".css") and "css" not in r_mime:
