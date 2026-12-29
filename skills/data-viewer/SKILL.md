@@ -103,4 +103,4 @@ Before sharing, check that the page holds no unpublished data the person did not
 
 ## Check
 
-`python -m pytest skills/data-viewer/tests`. With Chrome installed, the tests also open built pages from disk headless and check that the plot, statistics, click card and agent tools work; without Chrome that check is skipped, so after changing the page code open a built page in a real browser yourself.
+`python -m pytest skills/data-viewer/tests` (and `python microscopy/tools/drive_viewer.py check` for microscopy viewers). With Chrome/Chromium installed, these checks open built pages headless and verify plots, scripts, MIME types, and interactions; run `python microscopy/tools/drive_viewer.py doctor` if browser checks report blocked.

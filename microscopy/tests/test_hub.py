@@ -1266,13 +1266,10 @@ def test_wizard_map_controls_in_browser(tmp_path):
     from pathlib import Path
     import shutil
     import subprocess
+    from microscopy.tools.drive_viewer import find_chromium
 
     node = shutil.which("node")
-    browser = next((p for p in (
-        shutil.which("chromium"), shutil.which("google-chrome"),
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    ) if p and Path(p).is_file()), None)
+    browser = find_chromium()
     if not node or not browser:
         pytest.skip("Map interaction check requires Node.js and a Chromium browser")
 

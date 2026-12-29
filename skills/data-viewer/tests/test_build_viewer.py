@@ -108,13 +108,15 @@ def test_page_code_parses(tmp_path):
 
 
 def _chrome():
-    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
-        if shutil.which(name):
-            return shutil.which(name)
-    for p in (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"):
-        if Path(p).exists():
-            return p
-    return None
+    try:
+        from microscopy.tools.drive_viewer import find_chromium
+
+        return find_chromium()
+    except ImportError:
+        for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+            if shutil.which(name):
+                return shutil.which(name)
+        return None
 
 
 PROBE = """<script>setTimeout(() => { const o = document.createElement('pre'); o.id = 'probe';
